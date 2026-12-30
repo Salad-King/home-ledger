@@ -67,20 +67,20 @@ class TestParser(unittest.TestCase):
         res = parse_email_regex(
             "onlinesbicard@sbicard.com",
             "Transaction Alert from SBI Card",
-            "Dear Cardholder, We wish to inform you that Rs.5,000.00 spent on SBI Credit Card ending 4359 at HOTEL THE FAME on 16-01-2024.",
+            "Dear Cardholder, We wish to inform you that Rs.5,000.00 spent on SBI Credit Card ending 9876 at GRAND HOTEL on 16-01-2024.",
         )
         self.assertEqual(res.kind, "transaction")
         assert res.transaction is not None
         self.assertEqual(res.transaction.amount, 5000.0)
-        self.assertEqual(res.transaction.merchant, "HOTEL THE FAME")
-        self.assertEqual(res.transaction.account_identifier, "4359")
+        self.assertEqual(res.transaction.merchant, "GRAND HOTEL")
+        self.assertEqual(res.transaction.account_identifier, "9876")
 
     def test_autopay_detected_and_predebit_skipped(self):
         # Completed autopay / e-mandate -> parsed as debit expense tagged [Autopay]
         res = parse_email_regex(
             "alerts@axisbank.com",
             "Autopay executed successfully",
-            "Your Autopay mandate of INR 649.00 for Netflix on card ending XX3823 has been processed on 2026-12-05.",
+            "Your Autopay mandate of INR 649.00 for Netflix on card ending XX5678 has been processed on 2026-12-05.",
         )
         self.assertEqual(res.kind, "transaction")
         assert res.transaction is not None
@@ -92,7 +92,7 @@ class TestParser(unittest.TestCase):
         res_si = parse_email_regex(
             "alerts@axisbank.com",
             "Standing Instruction executed",
-            "E-Mandate of INR 299.00 for YouTube on card ending XX3823 has been processed on 2026-12-06.",
+            "E-Mandate of INR 299.00 for YouTube on card ending XX5678 has been processed on 2026-12-06.",
         )
         self.assertEqual(res_si.kind, "transaction")
         assert res_si.transaction is not None
@@ -102,7 +102,7 @@ class TestParser(unittest.TestCase):
         pre = parse_email_regex(
             "alerts@axisbank.com",
             "Pre-debit notification for Autopay",
-            "INR 649.00 will be debited from your card XX3823 for Netflix on 2026-12-05.",
+            "INR 649.00 will be debited from your card XX5678 for Netflix on 2026-12-05.",
         )
         self.assertNotEqual(pre.kind, "transaction")
 
@@ -679,8 +679,8 @@ class TestOpenRouterFallbackAndBilling(unittest.TestCase):
                     "INSERT INTO transactions(account_id, owner_user_id, txn_date, amount, currency, direction, "
                     "category_type, category, merchant, description, dedup_hash, is_shared, split_mode, home_share_pct, "
                     "source, parse_method, created_at, updated_at) "
-                    "VALUES (?, ?, '2026-12-29', 17417.0, 'INR', 'debit', 'expense', 'Rent & Home', "
-                    "'SBI Cards and Payme', 'INR 17417.00 was debited from your A/c no. XX4421.', 'h-bank-17417', "
+                    "VALUES (?, ?, '2026-12-29', 15000.0, 'INR', 'debit', 'expense', 'Rent & Home', "
+                    "'SBI Cards and Payme', 'INR 15000.00 was debited from your A/c no. XX4421.', 'h-bank-15000', "
                     "0, 'joint_covered', 100.0, 'email', 'regex', '2026-12-29T00:00:00Z', '2026-12-29T00:00:00Z')",
                     (bank_id, u1),
                 ).lastrowid
@@ -688,14 +688,14 @@ class TestOpenRouterFallbackAndBilling(unittest.TestCase):
                     "INSERT INTO transactions(account_id, owner_user_id, txn_date, amount, currency, direction, "
                     "category_type, category, merchant, description, dedup_hash, is_shared, split_mode, home_share_pct, "
                     "source, parse_method, created_at, updated_at) "
-                    "VALUES (?, ?, '2026-12-29', 17417.0, 'INR', 'debit', 'bill_payment', 'Credit Card Payment', "
-                    "'SBI Card', 'Payment success acknowledgment', 'h-card-17417', "
+                    "VALUES (?, ?, '2026-12-29', 15000.0, 'INR', 'debit', 'bill_payment', 'Credit Card Payment', "
+                    "'SBI Card', 'Payment success acknowledgment', 'h-card-15000', "
                     "0, 'joint_covered', 100.0, 'email', 'regex', '2026-12-29T00:00:00Z', '2026-12-29T00:00:00Z')",
                     (cc_id, u1),
                 ).lastrowid
 
             pairs = reconcile_internal_transfers(db)
-            self.assertTrue(any(p["transfer_kind"] == "card_payment" and p["amount"] == 17417.0 for p in pairs))
+            self.assertTrue(any(p["transfer_kind"] == "card_payment" and p["amount"] == 15000.0 for p in pairs))
             with db.read() as conn:
                 b_row = conn.execute("SELECT direction, category_type, transfer_kind, transfer_pair_id FROM transactions WHERE id = ?", (b_tid,)).fetchone()
                 c_row = conn.execute("SELECT direction, category_type, transfer_kind, transfer_pair_id FROM transactions WHERE id = ?", (c_tid,)).fetchone()
@@ -977,36 +977,36 @@ class TestEndToEndAPIAndPrivacy(unittest.TestCase):
         # Mark an expense as Refunded -> record stays visible, amount removed from spends!
         _, ref_txn = self._req(
             "POST", "/api/transactions",
-            {"account_id": u1_bank["id"], "amount": 141588, "txn_date": date.today().isoformat(), "direction": "debit", "category_type": "expense", "merchant": "Amazon Pay"},
+            {"account_id": u1_bank["id"], "amount": 12000, "txn_date": date.today().isoformat(), "direction": "debit", "category_type": "expense", "merchant": "Example Store"},
             token=u1_tok,
         )
         _, dash_with_amz = self._req("GET", "/api/dashboard", token=u1_tok)
-        self.assertAlmostEqual(dash_with_amz["personal"]["spends"] - dash_post_story["personal"]["spends"], 141588.0, places=2)
+        self.assertAlmostEqual(dash_with_amz["personal"]["spends"] - dash_post_story["personal"]["spends"], 12000.0, places=2)
         st_ref, ref_res = self._req("POST", f"/api/transactions/{ref_txn['id']}/category-type", {"category_type": "refunded"}, token=u1_tok)
         self.assertEqual(st_ref, 200)
         self.assertEqual(ref_res["category_type"], "refunded")
         _, dash_after_ref = self._req("GET", "/api/dashboard", token=u1_tok)
         self.assertAlmostEqual(dash_after_ref["personal"]["spends"], dash_post_story["personal"]["spends"], places=2)
-        _, amz_list = self._req("GET", "/api/transactions?q=Amazon+Pay", token=u1_tok)
+        _, amz_list = self._req("GET", "/api/transactions?q=Example+Store", token=u1_tok)
         self.assertTrue(any(t["id"] == ref_txn["id"] and t["category_type"] == "refunded" for t in amz_list["transactions"]))
 
-        # Exact-amount home share split (REEBOK ₹5,977.70 -> ₹2,500.00 Home)
-        _, dash_pre_reebok = self._req("GET", "/api/dashboard", token=u2_tok)
-        _, reebok = self._req(
+        # Exact-amount home share split (Sample Store ₹6,000.00 -> ₹2,500.00 Home)
+        _, dash_pre_store = self._req("GET", "/api/dashboard", token=u2_tok)
+        _, store_txn = self._req(
             "POST", "/api/transactions",
-            {"account_id": u1_bank["id"], "amount": 5977.70, "txn_date": date.today().isoformat(), "direction": "debit", "category_type": "expense", "merchant": "REEBOK"},
+            {"account_id": u1_bank["id"], "amount": 6000.00, "txn_date": date.today().isoformat(), "direction": "debit", "category_type": "expense", "merchant": "Sample Store"},
             token=u1_tok,
         )
         st_sp, sp_res = self._req(
-            "POST", f"/api/transactions/{reebok['id']}/share",
+            "POST", f"/api/transactions/{store_txn['id']}/share",
             {"is_shared": True, "split_mode": "custom", "home_share_amount": 2500.00},
             token=u1_tok,
         )
         self.assertEqual(st_sp, 200)
         self.assertEqual(sp_res["home_share_amount"], 2500.00)
-        _, dash_post_reebok = self._req("GET", "/api/dashboard", token=u2_tok)
+        _, dash_post_store = self._req("GET", "/api/dashboard", token=u2_tok)
         self.assertAlmostEqual(
-            dash_post_reebok["home"]["total_expenses"] - dash_pre_reebok["home"]["total_expenses"],
+            dash_post_store["home"]["total_expenses"] - dash_pre_store["home"]["total_expenses"],
             2500.00,
             places=2,
         )

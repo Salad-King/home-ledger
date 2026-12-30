@@ -23,8 +23,8 @@ The system SHALL expose `POST /api/accounts/{id}/mark-paid` requiring a valid `p
 
 #### Scenario: Record manual card payment
 - **GIVEN** User 1 owns a credit card account with a pending bill linked to it
-- **WHEN** User 1 calls `POST /api/accounts/{id}/mark-paid` with `paid_date: "2026-12-30"` and `amount: 17417.00`
-- **THEN** a `manual` `bill_payment` transaction is inserted for `17417.00` on `2026-12-30`, the linked pending bill transitions to `paid`, and the card's payment health updates to `green`
+- **WHEN** User 1 calls `POST /api/accounts/{id}/mark-paid` with `paid_date: "2026-12-30"` and `amount: 5000.00`
+- **THEN** a `manual` `bill_payment` transaction is inserted for `5000.00` on `2026-12-30`, the linked pending bill transitions to `paid`, and the card's payment health updates to `green`
 
 #### Scenario: Missing amount or date rejected
 - **GIVEN** User 1 has a credit card account

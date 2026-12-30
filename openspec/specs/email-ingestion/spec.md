@@ -43,7 +43,7 @@ The system SHALL tag completed auto-pay / e-mandate / standing-instruction debit
 - **THEN** it does not classify the email as a `transaction`
 
 #### Scenario: Processed e-mandate autopay email
-- **GIVEN** an email confirms `"Auto Pay for e-mandate of INR 10.97 for GOOGLECLOUD has been processed"`
+- **GIVEN** an email confirms `"Auto Pay for e-mandate of INR 250.00 for CLOUDSVC has been processed"`
 - **WHEN** the parser processes the email
 - **THEN** it records a debit transaction and triggers bill matching against pending bills
 

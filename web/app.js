@@ -771,7 +771,7 @@ async function openPickTransactionForSplitModal() {
     "Add Transaction to Splits",
     `<form class="form-stack">
        <label>Search by merchant, amount, date, card, or note
-         <input id="split-txn-search" type="search" placeholder="e.g. 5977, Reebok, dinner, 3823..." autofocus autocomplete="off" />
+         <input id="split-txn-search" type="search" placeholder="e.g. 1500, groceries, dinner, 1234..." autofocus autocomplete="off" />
        </label>
        <div id="split-txn-results" style="max-height:280px;overflow-y:auto;border:1px solid var(--border);border-radius:10px;background:var(--bg);padding:4px;display:flex;flex-direction:column;gap:4px">
          <div class="muted small center" style="padding:12px">Loading...</div>
@@ -1698,7 +1698,7 @@ function openMarkCardPaidModal(acctId) {
     `<p class="muted small">Records a manual bill payment for <strong>${esc(a.name)}</strong>${a.identifier ? ` (••${esc(a.identifier)})` : ""}, resets its payment health to <strong>green</strong>, and marks any pending bills on this card as paid.</p>
      <form id="mark-card-paid-form" class="form-stack">
        <label>Payment Date <input name="paid_date" type="date" required value="${today}" /></label>
-       <label>Amount Paid (${esc(a.currency || state.currency)}) <input name="amount" type="number" step="0.01" min="0.01" required placeholder="e.g. 17417.00" autofocus /></label>
+       <label>Amount Paid (${esc(a.currency || state.currency)}) <input name="amount" type="number" step="0.01" min="0.01" required placeholder="e.g. 5000.00" autofocus /></label>
        <div class="row-actions">
          <button type="button" class="btn btn-ghost" onclick="closeModal()">Cancel</button>
          <button type="submit" class="btn btn-primary">Mark Paid</button>

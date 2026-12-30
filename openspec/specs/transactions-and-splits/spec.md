@@ -39,7 +39,7 @@ The system SHALL calculate each partner's personal-covered Home Expenses plus jo
 
 #### Scenario: Search by exact amount or card last-4
 - **GIVEN** transactions exist across multiple cards
-- **WHEN** the user queries `GET /api/transactions?q=3823` or `GET /api/transactions?q=5977.7`
+- **WHEN** the user queries `GET /api/transactions?q=1234` or `GET /api/transactions?q=2500.5`
 - **THEN** matching visible transactions are returned
 
 ### Requirement: Date Dividers and Local Transaction Times
