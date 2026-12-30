@@ -481,6 +481,36 @@ class TestOpenRouterFallbackAndBilling(unittest.TestCase):
             self.assertEqual(res["items"][0]["parse"]["kind"], "transaction")
             db.close()
 
+    def test_openrouter_null_content_does_not_crash(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            settings = _make_settings(tmp)
+            db = Database(settings.db_path)
+            seed_demo_data(db, settings)
+            null_resp = json.dumps(
+                {"model": "z-ai/glm-5.3-flash", "usage": {"total_tokens": 400}, "choices": [{"message": {"content": None, "reasoning": "thinking..."}}]}
+            ).encode("utf-8")
+
+            class FakeResp:
+                status = 200
+                def __enter__(self): return self
+                def __exit__(self, *args): return False
+                def read(self): return null_resp
+
+            with patch("urllib.request.urlopen", return_value=FakeResp()):
+                res = process_email_message(
+                    db, settings,
+                    sender="alerts@bank.example",
+                    subject="Unusual statement wording",
+                    body="Please review your balance of Rs 1500 rupees.",
+                    received_at="2026-12-30",
+                    owner_type="personal",
+                    owner_user_id=1,
+                )
+            self.assertEqual(res["status"], "failed")
+            self.assertEqual(res["reason"], "openrouter_empty_or_invalid_json")
+            db.close()
+
 
 class TestEndToEndAPIAndPrivacy(unittest.TestCase):
     def setUp(self) -> None:

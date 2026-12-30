@@ -61,8 +61,12 @@ JSON schema:
 }"""
 
 
-def _extract_json_object(content: str) -> dict[str, Any] | None:
+def _extract_json_object(content: str | None) -> dict[str, Any] | None:
+    if not content or not isinstance(content, str):
+        return None
     text = content.strip()
+    if not text:
+        return None
     if text.startswith("```"):
         lines = text.splitlines()
         if lines and lines[0].startswith("```"):
@@ -141,7 +145,7 @@ def parse_email_with_openrouter(
     payload = {
         "model": model_to_use,
         "temperature": 0,
-        "max_tokens": 450,
+        "max_tokens": 900,
         "response_format": {"type": "json_object"},
         "messages": [
             {"role": "system", "content": SYSTEM_PROMPT},
@@ -174,7 +178,10 @@ def parse_email_with_openrouter(
 
     try:
         outer = json.loads(raw)
-        content = outer["choices"][0]["message"]["content"]
+        msg_obj = outer["choices"][0]["message"]
+        content = msg_obj.get("content")
+        if not content:
+            content = msg_obj.get("reasoning") or ""
         tokens = int(outer.get("usage", {}).get("total_tokens", 0) or 0)
         model_used = outer.get("model") or model_to_use
     except Exception as exc:
@@ -184,7 +191,7 @@ def parse_email_with_openrouter(
     if not data:
         return ParseResult(
             kind="unknown",
-            reason="openrouter_invalid_json",
+            reason="openrouter_empty_or_invalid_json",
             llm_model=model_used,
             llm_tokens=tokens,
         )
@@ -347,7 +354,7 @@ def _openrouter_chat_json(
     system_prompt: str,
     user_prompt: str,
     model_override: str = "",
-    max_tokens: int = 500,
+    max_tokens: int = 900,
 ) -> tuple[dict[str, Any] | None, str, int, str]:
     """Low-level OpenRouter JSON chat call. Returns (parsed_dict, model_used, tokens, error_reason)."""
     if not settings.openrouter_api_key:
@@ -386,14 +393,17 @@ def _openrouter_chat_json(
         return None, model_to_use, 0, f"openrouter_error:{exc}"
     try:
         outer = json.loads(raw)
-        content = outer["choices"][0]["message"]["content"]
+        msg_obj = outer["choices"][0]["message"]
+        content = msg_obj.get("content")
+        if not content:
+            content = msg_obj.get("reasoning") or ""
         tokens = int(outer.get("usage", {}).get("total_tokens", 0) or 0)
         model_used = outer.get("model") or model_to_use
     except Exception as exc:
         return None, model_to_use, 0, f"openrouter_bad_response:{exc}"
     data = _extract_json_object(content)
     if not data:
-        return None, model_used, tokens, "openrouter_invalid_json"
+        return None, model_used, tokens, "openrouter_empty_or_invalid_json"
     return data, model_used, tokens, ""
 
 

@@ -637,40 +637,44 @@ def sync_mailbox(db: Database, settings: Settings, mailbox_id: int) -> dict[str,
             if not raw_bytes:
                 continue
             summary["fetched"] += 1
-            msg = email.message_from_bytes(raw_bytes)
-            sender = _decode_mime(msg.get("From"))
-            subject = _decode_mime(msg.get("Subject"))
-            msg_id = (msg.get("Message-ID") or "").strip()
-            received_at = ""
-            if msg.get("Date"):
-                try:
-                    received_at = parsedate_to_datetime(msg["Date"]).isoformat(timespec="seconds")
-                except Exception:
-                    received_at = ""
-            body = extract_email_text(msg)
-            if not email_matches_filters(
-                subject,
-                body,
-                mailbox.get("subject_filter") or "",
-                mailbox.get("body_filter") or "",
-                mailbox.get("filter_match") or "any",
-            ):
-                summary["skipped"] += 1
-                continue
-            res = process_email_message(
-                db,
-                settings,
-                sender=sender,
-                subject=subject,
-                body=body,
-                received_at=received_at,
-                message_id=msg_id,
-                mailbox=mailbox,
-                imap_uid=uid,
-            )
-            st_key = res.get("status", "failed")
-            if st_key in summary:
-                summary[st_key] += 1
+            try:
+                msg = email.message_from_bytes(raw_bytes)
+                sender = _decode_mime(msg.get("From"))
+                subject = _decode_mime(msg.get("Subject"))
+                msg_id = str(msg.get("Message-ID") or "").strip()
+                received_at = ""
+                if msg.get("Date"):
+                    try:
+                        received_at = parsedate_to_datetime(msg["Date"]).isoformat(timespec="seconds")
+                    except Exception:
+                        received_at = ""
+                body = extract_email_text(msg)
+                if not email_matches_filters(
+                    subject,
+                    body,
+                    mailbox.get("subject_filter") or "",
+                    mailbox.get("body_filter") or "",
+                    mailbox.get("filter_match") or "any",
+                ):
+                    summary["skipped"] += 1
+                    continue
+                res = process_email_message(
+                    db,
+                    settings,
+                    sender=sender,
+                    subject=subject,
+                    body=body,
+                    received_at=received_at,
+                    message_id=msg_id,
+                    mailbox=mailbox,
+                    imap_uid=uid,
+                )
+                st_key = res.get("status", "failed")
+                if st_key in summary:
+                    summary[st_key] += 1
+            except Exception as email_exc:
+                logger.warning("Failed processing email UID %s in %s: %s", uid, mailbox["label"], email_exc)
+                summary["failed"] += 1
 
         with db.write() as conn:
             conn.execute(
