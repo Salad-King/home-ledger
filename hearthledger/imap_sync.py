@@ -210,7 +210,10 @@ def process_email_message(
     )
 
     if result.kind == "unknown" and use_llm_fallback and settings.openrouter_api_key:
-        llm_res = parse_email_with_openrouter(sender, subject, body, settings, fallback_date=fallback_date)
+        active_model = db.get_setting("openrouter_model", "").strip() or settings.openrouter_model
+        llm_res = parse_email_with_openrouter(
+            sender, subject, body, settings, fallback_date=fallback_date, model_override=active_model
+        )
         result = llm_res
 
     if dry_run:

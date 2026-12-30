@@ -85,17 +85,50 @@ def _extract_json_object(content: str) -> dict[str, Any] | None:
     return None
 
 
+def fetch_openrouter_models(settings: Settings, limit: int = 120) -> list[dict[str, Any]]:
+    """Fetch live OpenRouter models sorted cheapest-first (no auth required)."""
+    url = f"{settings.openrouter_base_url}/models"
+    req = urllib.request.Request(url, method="GET", headers={"X-Title": settings.openrouter_app_name})
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    rows: list[dict[str, Any]] = []
+    for m in data.get("data", []):
+        mid = str(m.get("id") or "")
+        if not mid or ":batch" in mid or "image" in mid:
+            continue
+        pricing = m.get("pricing") or {}
+        try:
+            in_pm = float(pricing.get("prompt", 0) or 0) * 1_000_000
+            out_pm = float(pricing.get("completion", 0) or 0) * 1_000_000
+        except (TypeError, ValueError):
+            continue
+        if in_pm < 0 or out_pm < 0:
+            continue
+        rows.append(
+            {
+                "id": mid,
+                "name": str(m.get("name") or mid),
+                "input_per_m": round(in_pm, 4),
+                "output_per_m": round(out_pm, 4),
+            }
+        )
+    rows.sort(key=lambda r: (r["input_per_m"] + r["output_per_m"], r["id"]))
+    return rows[:limit]
+
+
 def parse_email_with_openrouter(
     sender: str,
     subject: str,
     body: str,
     settings: Settings,
     fallback_date: str | None = None,
+    model_override: str = "",
 ) -> ParseResult:
     """Call OpenRouter (cheap model) as worst-case fallback when regex cannot parse."""
     if not settings.openrouter_api_key:
         return ParseResult(kind="unknown", reason="openrouter_not_configured")
 
+    model_to_use = (model_override or settings.openrouter_model).strip()
     clean_body = strip_html(body)[:5000]
     user_prompt = (
         f"Sender: {sender}\n"
@@ -106,7 +139,7 @@ def parse_email_with_openrouter(
     )
 
     payload = {
-        "model": settings.openrouter_model,
+        "model": model_to_use,
         "temperature": 0,
         "max_tokens": 450,
         "response_format": {"type": "json_object"},
@@ -133,17 +166,17 @@ def parse_email_with_openrouter(
             raw = resp.read().decode("utf-8")
     except urllib.error.HTTPError as exc:
         err_body = exc.read().decode("utf-8", errors="replace")[:300]
-        logger.warning("OpenRouter HTTP %s: %s", exc.code, err_body)
-        return ParseResult(kind="unknown", reason=f"openrouter_http_{exc.code}")
+        logger.warning("OpenRouter HTTP %s (%s): %s", exc.code, model_to_use, err_body)
+        return ParseResult(kind="unknown", reason=f"openrouter_http_{exc.code}", llm_model=model_to_use)
     except Exception as exc:
-        logger.warning("OpenRouter request failed: %s", exc)
-        return ParseResult(kind="unknown", reason=f"openrouter_error:{exc}")
+        logger.warning("OpenRouter request failed (%s): %s", model_to_use, exc)
+        return ParseResult(kind="unknown", reason=f"openrouter_error:{exc}", llm_model=model_to_use)
 
     try:
         outer = json.loads(raw)
         content = outer["choices"][0]["message"]["content"]
         tokens = int(outer.get("usage", {}).get("total_tokens", 0) or 0)
-        model_used = outer.get("model") or settings.openrouter_model
+        model_used = outer.get("model") or model_to_use
     except Exception as exc:
         return ParseResult(kind="unknown", reason=f"openrouter_bad_response:{exc}")
 

@@ -380,6 +380,13 @@ class TestEndToEndAPIAndPrivacy(unittest.TestCase):
         _, rem_res2 = self._req("POST", "/api/bills/run-reminders", {"force": True}, token=u2_tok)
         self.assertIn(bescom["id"], {s["bill_id"] for s in rem_res2["sent"]})
 
+        # OpenRouter model can be overridden live from UI settings (no restart required)
+        st_llm, llm_res = self._req("POST", "/api/settings/llm", {"openrouter_model": "z-ai/glm-5.3-flash"}, token=u1_tok)
+        self.assertEqual(st_llm, 200)
+        self.assertEqual(llm_res["openrouter_model"], "z-ai/glm-5.3-flash")
+        _, auth_st = self._req("GET", "/api/auth/status", token=u1_tok)
+        self.assertEqual(auth_st["openrouter_model"], "z-ai/glm-5.3-flash")
+
         # PWA assets served cleanly
         with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/") as resp:
             self.assertEqual(resp.status, 200)

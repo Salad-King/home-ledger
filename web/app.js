@@ -585,8 +585,10 @@ async function renderSettings() {
   }
 
   $("#llm-status-box").innerHTML = state.openrouterConfigured
-    ? `OpenRouter fallback: <strong>Enabled</strong> · model <code>${esc(state.openrouterModel)}</code>`
-    : `OpenRouter fallback: <strong>Not configured</strong> (set <code>OPENROUTER_API_KEY</code> in <code>.env</code>; default model <code>${esc(state.openrouterModel)}</code>).`;
+    ? `OpenRouter fallback: <strong>Enabled</strong> · active model <code>${esc(state.openrouterModel)}</code> (changes apply immediately, no restart needed)`
+    : `OpenRouter fallback: <strong>Not configured</strong> (add <code>OPENROUTER_API_KEY</code> via <code>secrets.env</code> / <code>pass</code>; active model <code>${esc(state.openrouterModel)}</code>).`;
+  const lf = $("#llm-form");
+  if (lf) lf.openrouter_model.value = state.openrouterModel || "";
 
   const mbs = mbRes.mailboxes || [];
   $("#mailbox-list").innerHTML = mbs.length
@@ -912,6 +914,29 @@ function wireEvents() {
     const fd = new FormData(e.target);
     await api("/api/profile/notifications", { method: "POST", body: Object.fromEntries(fd.entries()) });
     toast("Alert settings saved");
+  };
+  $("#llm-form").onsubmit = async (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    const res = await api("/api/settings/llm", {
+      method: "POST",
+      body: { openrouter_model: String(fd.get("openrouter_model") || "").trim() },
+    });
+    state.openrouterModel = res.openrouter_model;
+    toast(`Model saved: ${res.openrouter_model}`);
+    await renderSettings();
+  };
+  $("#btn-fetch-models").onclick = async () => {
+    try {
+      const res = await api("/api/settings/llm/models");
+      const dl = $("#openrouter-model-list");
+      dl.innerHTML = (res.models || [])
+        .map((m) => `<option value="${esc(m.id)}">${esc(m.id)} ($${m.input_per_m}/$${m.output_per_m} per 1M)</option>`)
+        .join("");
+      toast(`Loaded ${(res.models || []).length} live OpenRouter models`);
+    } catch (err) {
+      toast(err.message);
+    }
   };
   $("#add-user-form").onsubmit = async (e) => {
     e.preventDefault();

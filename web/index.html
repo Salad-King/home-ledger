@@ -271,7 +271,24 @@
               <button type="submit" class="btn btn-primary btn-sm">Save Alert Settings</button>
             </form>
             <hr class="sep" />
-            <div id="llm-status-box" class="small muted"></div>
+            <div id="llm-status-box" class="small muted" style="margin-bottom:8px"></div>
+            <form id="llm-form" class="form-stack">
+              <label>OpenRouter Fallback Model
+                <input name="openrouter_model" list="openrouter-model-list" placeholder="z-ai/glm-5.3-flash" autocomplete="off" />
+                <datalist id="openrouter-model-list">
+                  <option value="z-ai/glm-5.3-flash">z-ai/glm-5.3-flash ($0.075/$0.25 per 1M)</option>
+                  <option value="z-ai/glm-4.7-flash">z-ai/glm-4.7-flash ($0.0605/$0.40 per 1M)</option>
+                  <option value="google/gemini-2.5-flash-lite">google/gemini-2.5-flash-lite ($0.10/$0.40 per 1M)</option>
+                  <option value="openai/gpt-5-nano">openai/gpt-5-nano ($0.05/$0.40 per 1M)</option>
+                  <option value="openai/gpt-4o-mini">openai/gpt-4o-mini ($0.15/$0.60 per 1M)</option>
+                  <option value="z-ai/glm-5.3:free">z-ai/glm-5.3:free (free, rate-limited)</option>
+                </datalist>
+              </label>
+              <div class="row-actions">
+                <button type="button" id="btn-fetch-models" class="btn btn-ghost btn-sm">Fetch Live Models</button>
+                <button type="submit" class="btn btn-primary btn-sm">Save Model</button>
+              </div>
+            </form>
           </div>
         </div>
 

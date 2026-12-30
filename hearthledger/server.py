@@ -17,6 +17,7 @@ from .config import Settings
 from .db import Database, utc_now
 from .demo import seed_demo_data
 from .imap_sync import process_email_message, sync_all_mailboxes, sync_mailbox
+from .llm import fetch_openrouter_models
 from .parser import compute_bill_dedup_hash, compute_txn_dedup_hash
 
 SESSION_COOKIE = "hl_session"
@@ -162,13 +163,34 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                         "user": user,
                         "default_currency": ctx.settings.default_currency,
                         "openrouter_configured": bool(ctx.settings.openrouter_api_key),
-                        "openrouter_model": ctx.settings.openrouter_model,
+                        "openrouter_model": ctx.db.get_setting("openrouter_model", "").strip() or ctx.settings.openrouter_model,
                     },
                 )
                 return
 
             user = self._require_user()
             if not user:
+                return
+
+            if path == "/api/settings/llm":
+                saved = ctx.db.get_setting("openrouter_model", "").strip()
+                self._send_json(
+                    200,
+                    {
+                        "openrouter_configured": bool(ctx.settings.openrouter_api_key),
+                        "openrouter_model": saved or ctx.settings.openrouter_model,
+                        "env_default_model": ctx.settings.openrouter_model,
+                        "is_overridden": bool(saved),
+                    },
+                )
+                return
+
+            if path == "/api/settings/llm/models":
+                try:
+                    models = fetch_openrouter_models(ctx.settings, limit=150)
+                    self._send_json(200, {"models": models})
+                except Exception as exc:
+                    self._send_error(502, f"Could not fetch OpenRouter models: {exc}")
                 return
 
             if path == "/api/users":
@@ -475,6 +497,18 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                     self._send_json(201, {"ok": True, "id": uid})
                 except Exception:
                     self._send_error(409, "Username already exists")
+                return
+
+            if path == "/api/settings/llm":
+                model = str(body.get("openrouter_model") or "").strip()
+                if not model:
+                    with ctx.db.write() as conn:
+                        conn.execute("DELETE FROM app_settings WHERE key = 'openrouter_model'")
+                    effective = ctx.settings.openrouter_model
+                else:
+                    ctx.db.set_setting("openrouter_model", model[:120])
+                    effective = model[:120]
+                self._send_json(200, {"ok": True, "openrouter_model": effective, "is_overridden": bool(model)})
                 return
 
             if path == "/api/profile/notifications":
