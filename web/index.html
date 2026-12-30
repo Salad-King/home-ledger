@@ -257,7 +257,7 @@
                     </select>
                   </label>
                 </div>
-                <p class="muted small" style="margin:0">Provide <strong>at least one</strong> of Subject filter or Body filter (comma-separated keywords).</p>
+                <p class="muted small" style="margin:0">Both filters are optional (comma-separated keywords). Leave blank to pull all emails from the selected folder/label.</p>
                 <button type="submit" class="btn btn-primary btn-sm">Save Mailbox</button>
               </form>
             </details>
@@ -307,7 +307,7 @@
           <div class="card-head">
             <h3>Batch Preview from Mailbox (Pull 5+ Matching Emails)</h3>
           </div>
-          <p class="muted small">Fetches recent matching emails using your optional Subject and/or Body filters (at least one required) and shows the exact email contents being parsed.</p>
+          <p class="muted small">Fetches recent emails from your folder/label (Subject &amp; Body filters are both optional) and shows the exact email contents being parsed.</p>
           <form id="batch-preview-form" class="form-stack">
             <div class="grid-3">
               <label>Mailbox <select name="mailbox_id" id="preview-mailbox-select" required></select></label>

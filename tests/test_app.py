@@ -586,14 +586,15 @@ class TestEndToEndAPIAndPrivacy(unittest.TestCase):
         _, rem_res2 = self._req("POST", "/api/bills/run-reminders", {"force": True}, token=u2_tok)
         self.assertIn(bescom["id"], {s["bill_id"] for s in rem_res2["sent"]})
 
-        # Mailbox creation requires at least one of subject_filter or body_filter
-        st_mb_err, _ = self._req(
+        # Mailbox creation works with BOTH subject_filter and body_filter blank (label-only mode)
+        st_mb_blank, mb_blank = self._req(
             "POST",
             "/api/mailboxes",
-            {"label": "Bad", "imap_user": "u@example.com", "subject_filter": "", "body_filter": ""},
+            {"label": "LabelOnly", "imap_user": "u@example.com", "folder": "bank-alerts", "subject_filter": "", "body_filter": ""},
             token=u1_tok,
         )
-        self.assertEqual(st_mb_err, 400)
+        self.assertEqual(st_mb_blank, 201)
+        self.assertIn("id", mb_blank)
         st_mb_ok, mb_res = self._req(
             "POST",
             "/api/mailboxes",

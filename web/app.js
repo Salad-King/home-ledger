@@ -620,7 +620,7 @@ async function renderSettings() {
             <div class="txn-main">
               <div class="txn-title">${esc(m.label)} <span class="pill ${m.owner_type === "joint" ? "pill-shared" : "pill-private"}">${esc(m.owner_type)}</span></div>
               <div class="txn-meta">${esc(m.imap_user)} @ ${esc(m.imap_host)} · folder <code>${esc(m.folder)}</code> · last UID ${m.last_uid}${m.last_synced_at ? ` · synced ${esc(m.last_synced_at)}` : ""}</div>
-              <div class="txn-meta">Filters: ${filtersDesc || '<span style="color:var(--warn)">none set — click Edit Filters</span>'}</div>
+              <div class="txn-meta">Filters: ${filtersDesc || '<span class="muted">all emails in folder/label</span>'}</div>
               ${m.last_error ? `<div class="small" style="color:var(--danger)">${esc(m.last_error)}</div>` : ""}
             </div>
             <div style="display:flex;gap:6px">
@@ -631,7 +631,7 @@ async function renderSettings() {
           }
         )
         .join("")
-    : `<p class="muted small">No IMAP mailboxes connected yet. Connect one below (Subject and/or Body filter required).</p>`;
+    : `<p class="muted small">No IMAP mailboxes connected yet. Use the form below to connect your email label/folder.</p>`;
 
   $$("[data-edit-mb]").forEach((btn) => {
     btn.onclick = () => {
@@ -652,7 +652,7 @@ async function renderSettings() {
                <option value="all" ${m.filter_match === "all" ? "selected" : ""}>ALL (subject AND body)</option>
              </select>
            </label>
-           <p class="muted small" style="margin:0">Provide <strong>at least one</strong> of Subject filter or Body filter.</p>
+           <p class="muted small" style="margin:0">Both filters are optional. Leave blank to pull all emails from this folder/label.</p>
            <div class="row-actions">
              <button type="button" class="btn btn-ghost" onclick="closeModal()">Cancel</button>
              <button type="submit" class="btn btn-primary">Save Filters</button>
@@ -664,10 +664,6 @@ async function renderSettings() {
         const fd = new FormData(e.target);
         const sf = String(fd.get("subject_filter") || "").trim();
         const bf = String(fd.get("body_filter") || "").trim();
-        if (!sf && !bf) {
-          toast("Enter at least one of Subject filter or Body filter");
-          return;
-        }
         try {
           await api(`/api/mailboxes/${m.id}`, {
             method: "PUT",
@@ -1072,10 +1068,6 @@ function wireEvents() {
     e.preventDefault();
     const fd = new FormData(e.target);
     const payload = Object.fromEntries(fd.entries());
-    if (!String(payload.subject_filter || "").trim() && !String(payload.body_filter || "").trim()) {
-      toast("Provide at least one of Subject filter or Body filter");
-      return;
-    }
     try {
       await api("/api/mailboxes", { method: "POST", body: payload });
       e.target.reset();
@@ -1109,10 +1101,6 @@ function wireEvents() {
     const fd = new FormData(e.target);
     const sf = String(fd.get("subject_filter") || "").trim();
     const bf = String(fd.get("body_filter") || "").trim();
-    if (!sf && !bf) {
-      toast("Provide at least one of Subject filter or Body filter");
-      return;
-    }
     const box = $("#batch-preview-results");
     box.innerHTML = `<p class="muted small">Fetching matching emails from IMAP...</p>`;
     try {

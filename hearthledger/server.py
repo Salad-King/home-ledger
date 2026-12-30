@@ -841,9 +841,6 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                 if not label or not imap_user:
                     self._send_error(400, "label and imap_user are required")
                     return
-                if not subject_filter and not body_filter:
-                    self._send_error(400, "Provide at least one filter: Subject filter or Body filter (or both)")
-                    return
                 owner_type = "joint" if body.get("owner_type") == "joint" else "personal"
                 owner_uid = None if owner_type == "joint" else user["id"]
                 with ctx.db.write() as conn:
@@ -885,9 +882,6 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                     return
                 subj_f = str(body.get("subject_filter") if body.get("subject_filter") is not None else mb["subject_filter"] or "").strip()
                 body_f = str(body.get("body_filter") if body.get("body_filter") is not None else mb["body_filter"] or "").strip()
-                if not subj_f and not body_f:
-                    self._send_error(400, "Provide at least one filter: Subject filter or Body filter (or both)")
-                    return
                 match_mode = "all" if str(body.get("filter_match") or mb["filter_match"] or "any").lower() == "all" else "any"
                 limit = max(1, min(20, int(body.get("limit") or 5)))
                 res = preview_mailbox_emails(
@@ -1046,9 +1040,6 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                     return
                 subj_f = str(body.get("subject_filter", existing["subject_filter"] or "")).strip()
                 body_f = str(body.get("body_filter", existing["body_filter"] or "")).strip()
-                if not subj_f and not body_f:
-                    self._send_error(400, "Provide at least one filter: Subject filter or Body filter (or both)")
-                    return
                 match_mode = "all" if str(body.get("filter_match", existing["filter_match"] or "any")).lower() == "all" else "any"
                 with ctx.db.write() as conn:
                     conn.execute(
