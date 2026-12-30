@@ -38,7 +38,7 @@
   - `server.py` — stdlib HTTP router & static PWA server.
   - `__main__.py` — CLI (`serve`, `seed`, `sync-now`, `check-bills`, `reset-index`, `import-timeline`).
 - Frontend (`web/`): `index.html`, `app.js`, `styles.css`, `sw.js`, `manifest.json`, `icon.svg`.
-  - Current cache-buster: **`?v=30`** / **`hearthledger-v30`**.
+  - Current cache-buster: **`?v=31`** / **`hearthledger-v31`**.
 
 ## 3. Common Commands
 ```bash

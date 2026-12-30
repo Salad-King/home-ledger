@@ -43,6 +43,7 @@ BILL_SIGNAL_RE = re.compile(
 INVESTMENT_SIGNAL_RE = re.compile(
     r"("
     r"\bsip\b|mutual\s+fund|units?\s+allotted|nav\s+of|folio|demat|equity|etf|"
+    r"indstocks|ind\s+stocks|indmoney|\bmf\b|amc\b|"
     r"zerodha|groww|kuvera|coin\s+by|upstox|angel\s+one|ppf|nps|fixed\s+deposit|\bfd\b|"
     r"recurring\s+deposit|stock\s+purchase|order\s+executed.*(?:buy|shares)"
     r")",
@@ -763,11 +764,18 @@ def apply_single_learned_rule(
     )
     ref_id = _extract_group(str(patterns.get("reference_id") or ""), text)
     institution = str(fixed.get("institution") or guess_institution(sender, text))
-    category = str(fixed.get("category") or guess_category(f"{merchant} {subject} {clean_body}", cat_type))
+    # Never let a generic learned rule (e.g. "Axis Bank UPI Debit Alert" with fixed category_type="expense")
+    # hide mutual-fund/SIP/broker investments as expenses.
+    if cat_type == "expense" and direction == "debit" and INVESTMENT_SIGNAL_RE.search(f"{merchant} {subject} {clean_body}"):
+        cat_type = "investment"
+        category = "Investments"
+    else:
+        category = str(fixed.get("category") or guess_category(f"{merchant} {subject} {clean_body}", cat_type))
     return ParseResult(
         kind="transaction",
         transaction=ParsedTransaction(
             txn_date=txn_date,
+            txn_time=parse_time(text),
             amount=amount,
             currency=str(fixed.get("currency") or detect_currency(text, default_currency)).upper(),
             direction=direction,

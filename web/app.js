@@ -219,13 +219,10 @@ async function renderOverview() {
   const borrowedRow = Number(data.home.borrowed_total || 0) > 0
     ? `<div class="kv-row"><span>Borrowed (cross-transfers, excluded from spend)</span><strong>${money(data.home.borrowed_total)}</strong></div>`
     : "";
-  let settleHtml = `<div class="settlement-highlight">All even on personal-covered home expenses.</div>`;
-  if ((data.home.settlement || []).length > 0) {
-    const s = data.home.settlement[0];
-    const iOwe = Number(s.from_user_id) === Number(state.user?.id);
-    settleHtml = `<div class="settlement-highlight${iOwe ? " owe" : ""}">${esc(s.summary)} ${money(s.amount)} to balance personal-covered home spends.</div>`;
-  }
-  $("#settlement-box").innerHTML = jointRow + contribHtml + settledRow + borrowedRow + settleHtml;
+  const splitsHint = `<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:10px;padding-top:8px;border-top:1px dashed var(--border)"><span class="muted small">Settlements are tracked in the <strong>Splits</strong> tab.</span><button type="button" class="btn btn-ghost btn-sm" id="btn-ov-open-splits">Open Splits</button></div>`;
+  $("#settlement-box").innerHTML = jointRow + contribHtml + settledRow + borrowedRow + splitsHint;
+  const openSplitsBtn = $("#btn-ov-open-splits");
+  if (openSplitsBtn) openSplitsBtn.onclick = () => loadTab("splits");
 
   // Categories
   const cats = data.home.by_category || [];

@@ -42,6 +42,12 @@ def is_internal_counterparty(
 
     # 1. Check merchant/description against OTHER household accounts' last-4 identifier or custom name
     merch_desc = f"{merchant} {description}".lower()
+    _generic_card_words = {
+        "prime", "select", "rewards", "reward", "basic", "classic", "platinum",
+        "titanium", "signature", "infinite", "gold", "silver", "emerald", "coral",
+        "rubyx", "sapphiro", "regalia", "millennia", "pulse", "edge", "cashback",
+        "wallet", "card", "credit", "debit", "savings", "account", "bank",
+    }
     for acct in other_accounts:
         ident = (acct["identifier"] or "").strip()
         # Require exact 4+ char identifier (e.g. '9012', '4421') with non-digit boundary
@@ -50,8 +56,11 @@ def is_internal_counterparty(
             if ident.lower() in merch_desc or re.search(rf"(?:to|from|credited\s+to|debited\s+from|a/c|acct|card|xx|\*)\s*{re.escape(ident.lower())}", haystack):
                 return True, f"counterparty_account_id:{ident}"
         acct_name = (acct["name"] or "").strip()
-        if len(acct_name) >= 5 and _word_hit(acct_name, merch_desc):
-            return True, f"counterparty_account_name:{acct_name}"
+        acct_low = acct_name.lower()
+        # Skip single generic card tier names (e.g. "Prime", "Select") so "Prime cut kadugodi" isn't flagged as a transfer
+        if len(acct_name) >= 5 and acct_low not in _generic_card_words:
+            if (" " in acct_name or len(acct_name) >= 8) and _word_hit(acct_name, merch_desc):
+                return True, f"counterparty_account_name:{acct_name}"
 
     # 2. Check merchant/payee against household users' display names / usernames / email handles
     for u in users:

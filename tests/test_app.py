@@ -1291,6 +1291,50 @@ class TestTimelineAndTimeParser(unittest.TestCase):
         self.assertEqual(parse_time("UPI debit 12:05am ref 123"), "00:05")
         self.assertEqual(parse_time("no time present here"), "")
 
+    def test_learned_regex_upgrades_investment_merchant_and_ignores_generic_card_name(self):
+        import json
+        from hearthledger.parser import apply_single_learned_rule
+        from hearthledger.transfers import is_internal_counterparty
+
+        rule = {
+            "id": 99,
+            "name": "Axis Bank UPI Debit Alert",
+            "kind": "transaction",
+            "sender_pattern": "",
+            "match_pattern": r"Amount\s*Debited:\s*INR\s*[0-9,]+(?:\.[0-9]{1,2})?",
+            "patterns_json": json.dumps({
+                "amount": r"Amount\s*Debited:\s*INR\s*([0-9,]+(?:\.[0-9]{1,2})?)",
+                "merchant": r"UPI/P2M/\d+/([^\n]+)",
+                "reference_id": r"UPI/P2M/(\d+)/",
+            }),
+            "fixed_fields_json": json.dumps({"category_type": "expense", "currency": "INR", "direction": "debit", "institution": "Axis Bank"}),
+        }
+        res = apply_single_learned_rule(
+            rule,
+            "alerts@axisbank.com",
+            "INR 7000.00 was debited from your A/c no. XX1234.",
+            "Amount Debited: INR 7000.00\nDate & Time: 30-12-26, 11:08:30 IST\nTransaction Info: UPI/P2M/123456789012/INDSTOCKS MF\n",
+        )
+        self.assertIsNotNone(res)
+        self.assertEqual(res.transaction.category_type, "investment")
+        self.assertEqual(res.transaction.category, "Investments")
+
+        # Verify generic single-word card name ("Prime") doesn't flag a merchant shop as internal transfer
+        with tempfile.TemporaryDirectory() as td:
+            db = Database(Path(td) / "t.db")
+            with db.write() as conn:
+                src = conn.execute(
+                    "INSERT INTO accounts(name, account_type, owner_type, identifier, currency, created_at) "
+                    "VALUES ('Joint', 'bank', 'joint', '1111', 'INR', '2026-12-01T00:00:00Z')"
+                ).lastrowid
+                conn.execute(
+                    "INSERT INTO accounts(name, account_type, owner_type, identifier, currency, created_at) "
+                    "VALUES ('Prime', 'credit_card', 'joint', '2222', 'INR', '2026-12-01T00:00:00Z')"
+                )
+            hit, _ = is_internal_counterparty(db, src, "Prime cut kadugodi", "UPI debit")
+            self.assertFalse(hit)
+            db.close()
+
     def test_extract_android_ios_and_takeout_visits(self):
         from hearthledger.timeline import extract_visits_from_payload
 
