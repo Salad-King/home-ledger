@@ -16,7 +16,13 @@ from .billing import format_money, match_transaction_to_bills, run_daily_bill_re
 from .config import Settings
 from .db import Database, utc_now
 from .demo import seed_demo_data
-from .imap_sync import process_email_message, sync_all_mailboxes, sync_mailbox
+from .imap_sync import (
+    preview_mailbox_emails,
+    process_email_message,
+    sync_all_mailboxes,
+    sync_mailbox,
+)
+from .judge import get_judge_status
 from .llm import fetch_openrouter_models
 from .parser import compute_bill_dedup_hash, compute_txn_dedup_hash
 
@@ -341,7 +347,8 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                     rows = conn.execute(
                         """
                         SELECT id, label, owner_type, owner_user_id, imap_host, imap_port, imap_user,
-                               password_env, folder, use_ssl, default_account_id, last_uid, last_synced_at,
+                               password_env, folder, subject_filter, body_filter, filter_match,
+                               use_ssl, default_account_id, last_uid, last_synced_at,
                                last_error, enabled, created_at,
                                CASE WHEN password_value != '' THEN 1 ELSE 0 END AS has_db_password
                         FROM mailboxes
@@ -353,12 +360,26 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                 self._send_json(200, {"mailboxes": [dict(r) for r in rows]})
                 return
 
+            if path == "/api/judge/status":
+                self._send_json(200, get_judge_status(ctx.db))
+                return
+
+            if path == "/api/regex-rules":
+                with ctx.db.read() as conn:
+                    rows = conn.execute(
+                        "SELECT * FROM regex_rules ORDER BY enabled DESC, hits DESC, id DESC"
+                    ).fetchall()
+                self._send_json(200, {"rules": [dict(r) for r in rows]})
+                return
+
             if path == "/api/email-logs":
                 with ctx.db.read() as conn:
                     rows = conn.execute(
                         """
-                        SELECT e.id, e.mailbox_id, e.sender, e.subject, e.received_at, e.status,
-                               e.parse_method, e.llm_model, e.llm_tokens, e.detail, e.created_at
+                        SELECT e.id, e.mailbox_id, e.sender, e.subject, e.body_preview, e.received_at,
+                               e.status, e.parse_method, e.matched_rule_id, e.parsed_json,
+                               e.llm_model, e.llm_tokens, e.judge_verdict, e.judge_reason,
+                               e.judge_model, e.judge_tokens, e.judge_date, e.detail, e.created_at
                         FROM email_logs e
                         LEFT JOIN mailboxes m ON m.id = e.mailbox_id
                         WHERE e.mailbox_id IS NULL OR m.owner_type = 'joint' OR m.owner_user_id = ?
@@ -372,11 +393,16 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                         SELECT
                             COUNT(*) AS total,
                             COALESCE(SUM(CASE WHEN parse_method = 'llm' THEN 1 ELSE 0 END), 0) AS llm_calls,
-                            COALESCE(SUM(llm_tokens), 0) AS llm_tokens
+                            COALESCE(SUM(CASE WHEN parse_method = 'learned_regex' THEN 1 ELSE 0 END), 0) AS learned_hits,
+                            COALESCE(SUM(llm_tokens), 0) AS llm_tokens,
+                            COALESCE(SUM(judge_tokens), 0) AS judge_tokens
                         FROM email_logs
                         """
                     ).fetchone()
-                self._send_json(200, {"logs": [dict(r) for r in rows], "stats": dict(stats)})
+                self._send_json(
+                    200,
+                    {"logs": [dict(r) for r in rows], "stats": dict(stats), "judge": get_judge_status(ctx.db)},
+                )
                 return
 
             self._send_error(404, "Not found")
@@ -809,16 +835,23 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                 label = str(body.get("label") or "").strip()
                 imap_host = str(body.get("imap_host") or "imap.gmail.com").strip()
                 imap_user = str(body.get("imap_user") or "").strip()
+                subject_filter = str(body.get("subject_filter") or "").strip()
+                body_filter = str(body.get("body_filter") or "").strip()
+                filter_match = "all" if str(body.get("filter_match") or "any").lower() == "all" else "any"
                 if not label or not imap_user:
                     self._send_error(400, "label and imap_user are required")
+                    return
+                if not subject_filter and not body_filter:
+                    self._send_error(400, "Provide at least one filter: Subject filter or Body filter (or both)")
                     return
                 owner_type = "joint" if body.get("owner_type") == "joint" else "personal"
                 owner_uid = None if owner_type == "joint" else user["id"]
                 with ctx.db.write() as conn:
                     mid = conn.execute(
                         "INSERT INTO mailboxes(label, owner_type, owner_user_id, imap_host, imap_port, imap_user, "
-                        "password_env, password_value, folder, use_ssl, default_account_id, enabled, created_at) "
-                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)",
+                        "password_env, password_value, folder, subject_filter, body_filter, filter_match, "
+                        "use_ssl, default_account_id, enabled, created_at) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)",
                         (
                             label,
                             owner_type,
@@ -829,12 +862,79 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                             str(body.get("password_env") or "").strip(),
                             str(body.get("password_value") or "").strip(),
                             str(body.get("folder") or "INBOX").strip(),
+                            subject_filter,
+                            body_filter,
+                            filter_match,
                             1 if body.get("use_ssl", True) else 0,
                             int(body["default_account_id"]) if body.get("default_account_id") else None,
                             utc_now(),
                         ),
                     ).lastrowid
                 self._send_json(201, {"ok": True, "id": mid})
+                return
+
+            if path == "/api/mailboxes/preview":
+                mailbox_id = int(body.get("mailbox_id") or 0)
+                if mailbox_id <= 0:
+                    self._send_error(400, "mailbox_id is required")
+                    return
+                with ctx.db.read() as conn:
+                    mb = conn.execute("SELECT * FROM mailboxes WHERE id = ?", (mailbox_id,)).fetchone()
+                if not mb or (mb["owner_type"] == "personal" and mb["owner_user_id"] != user["id"]):
+                    self._send_error(404, "Mailbox not found")
+                    return
+                subj_f = str(body.get("subject_filter") if body.get("subject_filter") is not None else mb["subject_filter"] or "").strip()
+                body_f = str(body.get("body_filter") if body.get("body_filter") is not None else mb["body_filter"] or "").strip()
+                if not subj_f and not body_f:
+                    self._send_error(400, "Provide at least one filter: Subject filter or Body filter (or both)")
+                    return
+                match_mode = "all" if str(body.get("filter_match") or mb["filter_match"] or "any").lower() == "all" else "any"
+                limit = max(1, min(20, int(body.get("limit") or 5)))
+                res = preview_mailbox_emails(
+                    ctx.db,
+                    ctx.settings,
+                    mailbox_id=mailbox_id,
+                    subject_filter=subj_f,
+                    body_filter=body_f,
+                    filter_match=match_mode,
+                    limit=limit,
+                    use_llm_fallback=bool(body.get("use_llm_fallback", False)),
+                    run_judge=bool(body.get("run_judge", False)),
+                )
+                self._send_json(200 if res.get("ok") else 400, res)
+                return
+
+            if path == "/api/judge/settings":
+                if body.get("enabled") is not None:
+                    ctx.db.set_setting("judge_enabled", "1" if body.get("enabled") else "0")
+                if body.get("daily_sample_limit") is not None:
+                    try:
+                        lim = max(0, min(500, int(body.get("daily_sample_limit"))))
+                        ctx.db.set_setting("judge_daily_sample_limit", str(lim))
+                    except (TypeError, ValueError):
+                        self._send_error(400, "daily_sample_limit must be an integer")
+                        return
+                if body.get("random_seed") is not None:
+                    seed = str(body.get("random_seed") or "").strip()[:80]
+                    if seed:
+                        ctx.db.set_setting("judge_random_seed", seed)
+                if body.get("reset_start_date"):
+                    ctx.db.set_setting("judge_started_at", date.today().isoformat())
+                self._send_json(200, {"ok": True, "judge": get_judge_status(ctx.db)})
+                return
+
+            m_rule_toggle = re.fullmatch(r"/api/regex-rules/(\d+)/toggle", path)
+            if m_rule_toggle:
+                rid = int(m_rule_toggle.group(1))
+                with ctx.db.read() as conn:
+                    r = conn.execute("SELECT id, enabled FROM regex_rules WHERE id = ?", (rid,)).fetchone()
+                if not r:
+                    self._send_error(404, "Rule not found")
+                    return
+                new_val = 1 if body.get("enabled", not bool(r["enabled"])) else 0
+                with ctx.db.write() as conn:
+                    conn.execute("UPDATE regex_rules SET enabled = ?, updated_at = ? WHERE id = ?", (new_val, utc_now(), rid))
+                self._send_json(200, {"ok": True, "id": rid, "enabled": bool(new_val)})
                 return
 
             if path == "/api/sync":
@@ -851,9 +951,11 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                 subject = str(body.get("subject") or "").strip()
                 email_body = str(body.get("body") or "").strip()
                 if not subject and not email_body:
-                    self._send_error(400, "subject or body required")
+                    self._send_error(400, "At least one of subject or body is required")
                     return
                 owner_type = "joint" if body.get("owner_type") == "joint" else "personal"
+                run_judge_arg = body.get("run_judge")
+                run_judge_val = bool(run_judge_arg) if run_judge_arg is not None else None
                 res = process_email_message(
                     ctx.db,
                     ctx.settings,
@@ -865,6 +967,7 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                     owner_user_id=None if owner_type == "joint" else user["id"],
                     dry_run=bool(body.get("dry_run", False)),
                     use_llm_fallback=bool(body.get("use_llm_fallback", True)),
+                    run_judge=run_judge_val,
                 )
                 self._send_json(200, res)
                 return
@@ -933,6 +1036,37 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                 self._send_json(200, {"ok": True, "id": aid})
                 return
 
+            m_mb_put = re.fullmatch(r"/api/mailboxes/(\d+)", path)
+            if m_mb_put:
+                mid = int(m_mb_put.group(1))
+                with ctx.db.read() as conn:
+                    existing = conn.execute("SELECT * FROM mailboxes WHERE id = ?", (mid,)).fetchone()
+                if not existing or (existing["owner_type"] == "personal" and existing["owner_user_id"] != user["id"]):
+                    self._send_error(404, "Mailbox not found")
+                    return
+                subj_f = str(body.get("subject_filter", existing["subject_filter"] or "")).strip()
+                body_f = str(body.get("body_filter", existing["body_filter"] or "")).strip()
+                if not subj_f and not body_f:
+                    self._send_error(400, "Provide at least one filter: Subject filter or Body filter (or both)")
+                    return
+                match_mode = "all" if str(body.get("filter_match", existing["filter_match"] or "any")).lower() == "all" else "any"
+                with ctx.db.write() as conn:
+                    conn.execute(
+                        "UPDATE mailboxes SET label = ?, folder = ?, subject_filter = ?, body_filter = ?, "
+                        "filter_match = ?, enabled = ? WHERE id = ?",
+                        (
+                            str(body.get("label", existing["label"])).strip() or existing["label"],
+                            str(body.get("folder", existing["folder"])).strip() or "INBOX",
+                            subj_f,
+                            body_f,
+                            match_mode,
+                            1 if body.get("enabled", bool(existing["enabled"])) else 0,
+                            mid,
+                        ),
+                    )
+                self._send_json(200, {"ok": True, "id": mid})
+                return
+
             self._send_error(404, "Not found")
 
         def do_DELETE(self) -> None:
@@ -968,6 +1102,13 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                     return
                 with ctx.db.write() as conn:
                     conn.execute("DELETE FROM mailboxes WHERE id = ?", (mid,))
+                self._send_json(200, {"ok": True})
+                return
+
+            m_rule_del = re.fullmatch(r"/api/regex-rules/(\d+)", path)
+            if m_rule_del:
+                with ctx.db.write() as conn:
+                    conn.execute("DELETE FROM regex_rules WHERE id = ?", (int(m_rule_del.group(1)),))
                 self._send_json(200, {"ok": True})
                 return
 

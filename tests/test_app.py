@@ -14,8 +14,9 @@ from hearthledger.billing import run_daily_bill_reminders
 from hearthledger.config import Settings
 from hearthledger.db import Database
 from hearthledger.demo import seed_demo_data
-from hearthledger.imap_sync import process_email_message
-from hearthledger.parser import parse_email_regex
+from hearthledger.imap_sync import preview_mailbox_emails, process_email_message
+from hearthledger.judge import get_judge_status, should_run_judge
+from hearthledger.parser import email_matches_filters, parse_email_regex
 from hearthledger.server import create_server
 
 
@@ -107,6 +108,18 @@ class TestParser(unittest.TestCase):
         )
         self.assertEqual(res.kind, "skip")
 
+    def test_subject_and_body_filters(self):
+        # Subject-only
+        self.assertTrue(email_matches_filters("HDFC Debit Alert", "Hello world", subject_filter="alert", body_filter=""))
+        self.assertFalse(email_matches_filters("Monthly Newsletter", "Rs. 500 debited", subject_filter="alert", body_filter=""))
+        # Body-only (subject optional!)
+        self.assertTrue(email_matches_filters("Generic Notice", "Amount Rs. 900 debited from XX1234", subject_filter="", body_filter="debited, total due"))
+        self.assertFalse(email_matches_filters("Alert", "Just checking in", subject_filter="", body_filter="debited, total due"))
+        # Both filters: ANY vs ALL
+        self.assertTrue(email_matches_filters("Statement", "Nothing here", subject_filter="statement", body_filter="debited", filter_match="any"))
+        self.assertFalse(email_matches_filters("Statement", "Nothing here", subject_filter="statement", body_filter="debited", filter_match="all"))
+        self.assertTrue(email_matches_filters("Statement", "Rs. 500 debited", subject_filter="statement", body_filter="debited", filter_match="all"))
+
 
 class TestOpenRouterFallbackAndBilling(unittest.TestCase):
     def test_openrouter_fallback_on_ambiguous_email(self):
@@ -164,6 +177,7 @@ class TestOpenRouterFallbackAndBilling(unittest.TestCase):
                     body="Hi folks, kindly settle six thousand five hundred rupees for Flat 302 upkeep before next week.",
                     received_at=date.today().isoformat(),
                     owner_type="joint",
+                    learn_regex=False,
                 )
             self.assertTrue(mock_url.called)
             self.assertEqual(res["status"], "parsed_bill")
@@ -275,6 +289,198 @@ class TestOpenRouterFallbackAndBilling(unittest.TestCase):
             self.assertEqual((t3["name"], t3["is_shared"]), ("Joint Household", 1))
             db.close()
 
+    def test_llm_learns_regex_rule_and_reuses_it_without_llm(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            settings = _make_settings(tmp)
+            db = Database(settings.db_path)
+            seed_demo_data(db, settings)
+            # Disable judge so only fallback + synthesis fire on email #1
+            db.set_setting("judge_enabled", "0")
+
+            extract_resp = json.dumps(
+                {
+                    "model": "z-ai/glm-5.3-flash",
+                    "usage": {"total_tokens": 120},
+                    "choices": [
+                        {
+                            "message": {
+                                "content": json.dumps(
+                                    {
+                                        "kind": "transaction",
+                                        "transaction": {
+                                            "txn_date": "2026-12-20",
+                                            "amount": 1234.0,
+                                            "currency": "INR",
+                                            "direction": "debit",
+                                            "category_type": "expense",
+                                            "category": "Dining",
+                                            "merchant": "CornerRoast",
+                                            "account_identifier": "1234",
+                                        },
+                                    }
+                                )
+                            }
+                        }
+                    ],
+                }
+            ).encode("utf-8")
+
+            synth_resp = json.dumps(
+                {
+                    "model": "z-ai/glm-5.3-flash",
+                    "usage": {"total_tokens": 150},
+                    "choices": [
+                        {
+                            "message": {
+                                "content": json.dumps(
+                                    {
+                                        "name": "CornerWallet Custom Charge",
+                                        "kind": "transaction",
+                                        "sender_pattern": "cornerwallet",
+                                        "match_pattern": r"wallet\s+charge\s+settled",
+                                        "patterns": {
+                                            "amount": r"value\s*=\s*([0-9]+(?:\.[0-9]{1,2})?)",
+                                            "merchant": r"shop\s*=\s*([A-Za-z0-9]+)",
+                                            "account_identifier": r"card\s*=\s*(\d{4})",
+                                        },
+                                        "fixed_fields": {
+                                            "currency": "INR",
+                                            "direction": "debit",
+                                            "category_type": "expense",
+                                        },
+                                    }
+                                )
+                            }
+                        }
+                    ],
+                }
+            ).encode("utf-8")
+
+            class FakeResp:
+                def __init__(self, body: bytes) -> None:
+                    self._body = body
+                    self.status = 200
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *args):
+                    return False
+
+                def read(self):
+                    return self._body
+
+            with patch("urllib.request.urlopen", side_effect=[FakeResp(extract_resp), FakeResp(synth_resp)]) as mock_llm:
+                r1 = process_email_message(
+                    db, settings,
+                    sender="no-reply@cornerwallet.example",
+                    subject="Notice",
+                    body="Wallet charge settled; value=1234 shop=CornerRoast card=1234",
+                    received_at="2026-12-20",
+                    owner_type="personal",
+                    owner_user_id=1,
+                )
+            self.assertEqual(mock_llm.call_count, 2)
+            self.assertEqual(r1["parse_method"], "llm")
+            self.assertIsNotNone(r1["learned_rule"])
+            self.assertEqual(r1["learned_rule"]["status"], "created")
+
+            # Second email with different amount & shop MUST match learned_regex with ZERO LLM calls!
+            with patch("urllib.request.urlopen") as mock_llm_2:
+                r2 = process_email_message(
+                    db, settings,
+                    sender="no-reply@cornerwallet.example",
+                    subject="Notice",
+                    body="Wallet charge settled; value=888.50 shop=FreshBake card=1234",
+                    received_at="2026-12-21",
+                    owner_type="personal",
+                    owner_user_id=1,
+                )
+            self.assertFalse(mock_llm_2.called)
+            self.assertEqual(r2["parse_method"], "learned_regex")
+            self.assertEqual(r2["matched_rule_id"], r1["learned_rule"]["id"])
+            with db.read() as conn:
+                t2 = conn.execute("SELECT amount, merchant FROM transactions WHERE id = ?", (r2["transaction_id"],)).fetchone()
+                self.assertEqual(t2["amount"], 888.50)
+                self.assertEqual(t2["merchant"], "FreshBake")
+                log2 = conn.execute("SELECT body_preview FROM email_logs WHERE id = ?", (r2["email_log_id"],)).fetchone()
+                self.assertIn("FreshBake", log2["body_preview"])
+            db.close()
+
+    def test_judge_week1_all_then_daily_10_cap_with_seed(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            settings = _make_settings(tmp)
+            db = Database(settings.db_path)
+            start = date.today() - timedelta(days=2)
+            db.set_setting("judge_started_at", start.isoformat())
+            db.set_setting("judge_daily_sample_limit", "10")
+            db.set_setting("judge_random_seed", "my-seed")
+
+            # Day 3 (inside Week 1): judges every request
+            ok, reason = should_run_judge(db, "msg-1", today_str=date.today().isoformat())
+            self.assertTrue(ok)
+            self.assertIn("week1", reason)
+
+            # Day 10 (after Week 1): sampling mode, stops after 10 judged today
+            after_week = (start + timedelta(days=9)).isoformat()
+            st = get_judge_status(db, today_str=after_week)
+            self.assertEqual(st["phase"], "daily_sample")
+            with db.write() as conn:
+                for i in range(10):
+                    conn.execute(
+                        "INSERT INTO email_logs(message_id, subject, status, parse_method, judge_verdict, judge_date, created_at) "
+                        "VALUES (?, 's', 'parsed_txn', 'regex', 'pass', ?, ?)",
+                        (f"j-{i}", after_week, f"{after_week}T10:00:00Z"),
+                    )
+            ok_cap, reason_cap = should_run_judge(db, "msg-11", today_str=after_week)
+            self.assertFalse(ok_cap)
+            self.assertEqual(reason_cap, "daily_cap_reached")
+            db.close()
+
+    def test_batch_preview_pulls_5_matching_by_body_filter(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            settings = _make_settings(tmp)
+            settings.openrouter_api_key = ""
+            db = Database(settings.db_path)
+            seed_demo_data(db, settings)
+            with db.write() as conn:
+                mb_id = conn.execute(
+                    "INSERT INTO mailboxes(label, owner_type, owner_user_id, imap_host, imap_port, imap_user, "
+                    "password_value, folder, subject_filter, body_filter, filter_match, use_ssl, created_at) "
+                    "VALUES ('Test MB', 'personal', 1, 'imap.example', 993, 'u1@example', 'pw', 'INBOX', '', 'debited', 'any', 1, '2026-12-30T00:00:00Z')"
+                ).lastrowid
+
+            # 6 matching bank emails + 2 non-matching newsletters
+            raw_emails = {}
+            for i in range(1, 9):
+                if i in (3, 6):
+                    raw = f"From: news@shop.example\r\nSubject: Weekly Sale #{i}\r\nMessage-ID: <m{i}>\r\n\r\nBig discounts today.".encode()
+                else:
+                    raw = f"From: alerts@hdfcbank.net\r\nSubject: Notice #{i}\r\nMessage-ID: <m{i}>\r\n\r\nRs. {i}00.00 debited from A/c XX1234 at Shop{i} on 2026-12-2{i}.".encode()
+                raw_emails[str(i)] = raw
+
+            class FakeIMAP:
+                def __init__(self, *a, **kw): pass
+                def login(self, u, p): return ("OK", [])
+                def select(self, f, readonly=True): return ("OK", [b"8"])
+                def uid(self, cmd, *args):
+                    if cmd == "search":
+                        return ("OK", [b"1 2 3 4 5 6 7 8"])
+                    return ("OK", [(b"1", raw_emails[args[0]])])
+                def logout(self): return ("BYE", [])
+
+            with patch("imaplib.IMAP4_SSL", FakeIMAP):
+                res = preview_mailbox_emails(db, settings, mb_id, subject_filter="", body_filter="debited", limit=5)
+            self.assertTrue(res["ok"])
+            self.assertEqual(len(res["items"]), 5)
+            # Every preview item includes cleaned body contents
+            self.assertTrue(all("debited" in it["body_preview"] for it in res["items"]))
+            self.assertEqual(res["items"][0]["parse"]["kind"], "transaction")
+            db.close()
+
 
 class TestEndToEndAPIAndPrivacy(unittest.TestCase):
     def setUp(self) -> None:
@@ -379,6 +585,23 @@ class TestEndToEndAPIAndPrivacy(unittest.TestCase):
         self._req("POST", f"/api/bills/{bescom['id']}/unsilence", {}, token=u2_tok)
         _, rem_res2 = self._req("POST", "/api/bills/run-reminders", {"force": True}, token=u2_tok)
         self.assertIn(bescom["id"], {s["bill_id"] for s in rem_res2["sent"]})
+
+        # Mailbox creation requires at least one of subject_filter or body_filter
+        st_mb_err, _ = self._req(
+            "POST",
+            "/api/mailboxes",
+            {"label": "Bad", "imap_user": "u@example.com", "subject_filter": "", "body_filter": ""},
+            token=u1_tok,
+        )
+        self.assertEqual(st_mb_err, 400)
+        st_mb_ok, mb_res = self._req(
+            "POST",
+            "/api/mailboxes",
+            {"label": "BodyOnly", "imap_user": "u@example.com", "subject_filter": "", "body_filter": "debited, total due"},
+            token=u1_tok,
+        )
+        self.assertEqual(st_mb_ok, 201)
+        self.assertIn("id", mb_res)
 
         # OpenRouter model can be overridden live from UI settings (no restart required)
         st_llm, llm_res = self._req("POST", "/api/settings/llm", {"openrouter_model": "z-ai/glm-5.3-flash"}, token=u1_tok)

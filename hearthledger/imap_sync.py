@@ -3,6 +3,7 @@ from __future__ import annotations
 import email
 import hashlib
 import imaplib
+import json
 import logging
 import os
 from email.header import decode_header
@@ -13,12 +14,23 @@ from typing import Any
 from .billing import format_money, match_transaction_to_bills
 from .config import Settings
 from .db import Database, local_today, utc_now
-from .llm import parse_email_with_openrouter
+from .judge import (
+    load_enabled_rules,
+    record_rule_outcome,
+    should_run_judge,
+    verify_and_save_learned_rule,
+)
+from .llm import (
+    judge_parse_with_openrouter,
+    parse_email_with_openrouter,
+    synthesize_regex_rule_with_openrouter,
+)
 from .notifier import deliver_user_alert
 from .parser import (
     ParseResult,
     compute_bill_dedup_hash,
     compute_txn_dedup_hash,
+    email_matches_filters,
     parse_email_regex,
     strip_html,
 )
@@ -188,13 +200,24 @@ def process_email_message(
     owner_user_id: int | None = None,
     dry_run: bool = False,
     use_llm_fallback: bool = True,
+    run_judge: bool | None = None,
+    learn_regex: bool = True,
 ) -> dict[str, Any]:
-    """Run full ingestion pipeline: dedup -> regex -> OpenRouter fallback -> persist -> match bills."""
-    fallback_date = None
-    if received_at:
-        fallback_date = received_at[:10]
+    """Run full ingestion pipeline:
+
+    1. Deduplicate by Message-ID.
+    2. Try learned regex rules (from `regex_rules`) then built-in regex templates.
+    3. If regex misses and OpenRouter is configured, fall back to LLM AND ask LLM to
+       synthesize a reusable verified Python regex rule for future emails.
+    4. If regex matched, run LLM-as-a-Judge according to the Week 1 (100%) -> Day 7+
+       (seeded random 10/day) schedule; on judge FAIL, apply corrected parse and
+       synthesize a corrected regex rule.
+    """
+    fallback_date = received_at[:10] if received_at else None
+    clean_body = strip_html(body)
+    body_preview = clean_body[:2500]
     msg_id = message_id.strip() or hashlib.sha256(
-        f"{sender}|{subject}|{received_at}|{body[:200]}".encode("utf-8")
+        f"{sender}|{subject}|{received_at}|{clean_body[:200]}".encode("utf-8")
     ).hexdigest()
 
     if not dry_run:
@@ -205,25 +228,124 @@ def process_email_message(
             if dup:
                 return {"status": "duplicate", "email_log_id": dup["id"], "previous_status": dup["status"]}
 
+    learned_rules = load_enabled_rules(db)
     result: ParseResult = parse_email_regex(
-        sender, subject, body, fallback_date=fallback_date, default_currency=settings.default_currency
+        sender,
+        subject,
+        clean_body,
+        fallback_date=fallback_date,
+        default_currency=settings.default_currency,
+        learned_rules=learned_rules,
     )
+    matched_rule_id: int | None = result.extra.get("matched_rule_id")
+    active_model = db.get_setting("openrouter_model", "").strip() or settings.openrouter_model
+    today_str = local_today()
 
+    judge_verdict = ""
+    judge_reason = ""
+    judge_model = ""
+    judge_tokens = 0
+    judge_date = ""
+    learned_rule_info: dict[str, Any] | None = None
+
+    # Path A: Regex missed -> LLM fallback + auto-synthesize reusable regex rule
     if result.kind == "unknown" and use_llm_fallback and settings.openrouter_api_key:
-        active_model = db.get_setting("openrouter_model", "").strip() or settings.openrouter_model
         llm_res = parse_email_with_openrouter(
-            sender, subject, body, settings, fallback_date=fallback_date, model_override=active_model
+            sender, subject, clean_body, settings, fallback_date=fallback_date, model_override=active_model
         )
         result = llm_res
+        if learn_regex and not dry_run and result.kind in ("transaction", "bill"):
+            cand_rule, synth_model, synth_tokens = synthesize_regex_rule_with_openrouter(
+                sender, subject, clean_body, result, settings, model_override=active_model
+            )
+            result.llm_tokens += synth_tokens
+            if synth_model and not result.llm_model:
+                result.llm_model = synth_model
+            if cand_rule:
+                learned_rule_info = verify_and_save_learned_rule(
+                    db, cand_rule, sender, subject, clean_body, fallback_date, settings.default_currency, result
+                )
+
+    # Path B: Regex matched -> LLM-as-a-Judge (Week 1: 100%; after Week 1: seeded 10/day)
+    elif (
+        result.kind in ("transaction", "bill")
+        and result.parse_method in ("regex", "learned_regex")
+        and settings.openrouter_api_key
+    ):
+        do_judge = False
+        reason_sched = ""
+        if run_judge is True:
+            do_judge, reason_sched = True, "forced_preview"
+        elif run_judge is None and not dry_run:
+            do_judge, reason_sched = should_run_judge(db, msg_id, today_str=today_str)
+        else:
+            reason_sched = "skipped_preview"
+
+        if do_judge:
+            j = judge_parse_with_openrouter(
+                sender,
+                subject,
+                clean_body,
+                result,
+                settings,
+                fallback_date=fallback_date,
+                model_override=active_model,
+            )
+            judge_verdict = j["verdict"]
+            judge_reason = j["reason"] or reason_sched
+            judge_model = j["llm_model"]
+            judge_tokens = int(j["llm_tokens"] or 0)
+            if judge_verdict in ("pass", "fail"):
+                judge_date = today_str
+            if not dry_run and matched_rule_id:
+                record_rule_outcome(db, matched_rule_id, judge_verdict)
+            if judge_verdict == "fail" and j.get("corrected") is not None:
+                result = j["corrected"]
+                matched_rule_id = None
+                if learn_regex and not dry_run and result.kind in ("transaction", "bill"):
+                    cand_rule, _, synth_tokens = synthesize_regex_rule_with_openrouter(
+                        sender, subject, clean_body, result, settings, model_override=active_model
+                    )
+                    judge_tokens += synth_tokens
+                    if cand_rule:
+                        learned_rule_info = verify_and_save_learned_rule(
+                            db, cand_rule, sender, subject, clean_body, fallback_date, settings.default_currency, result
+                        )
+        else:
+            judge_verdict = "skipped"
+            judge_reason = reason_sched
+            if not dry_run and matched_rule_id:
+                record_rule_outcome(db, matched_rule_id, "")
+    elif not dry_run and matched_rule_id:
+        record_rule_outcome(db, matched_rule_id, "")
+
+    parsed_payload: dict[str, Any] = {"kind": result.kind}
+    if result.transaction:
+        parsed_payload["transaction"] = result.transaction.__dict__
+    if result.bill:
+        parsed_payload["bill"] = result.bill.__dict__
+    parsed_json_str = json.dumps(parsed_payload, ensure_ascii=False)
 
     if dry_run:
         out: dict[str, Any] = {
             "status": f"preview_{result.kind}",
             "kind": result.kind,
             "parse_method": result.parse_method,
+            "matched_rule_id": matched_rule_id,
+            "rule_name": result.extra.get("rule_name", ""),
             "llm_model": result.llm_model,
             "llm_tokens": result.llm_tokens,
             "reason": result.reason,
+            "body_preview": body_preview,
+            "judge": {
+                "verdict": judge_verdict,
+                "reason": judge_reason,
+                "model": judge_model,
+                "tokens": judge_tokens,
+            }
+            if judge_verdict
+            else None,
+            "learned_rule": learned_rule_info,
         }
         if result.transaction:
             out["transaction"] = result.transaction.__dict__
@@ -243,20 +365,29 @@ def process_email_message(
     def _log_email(status: str, detail: str = "") -> int:
         with db.write() as conn:
             cur = conn.execute(
-                "INSERT INTO email_logs(mailbox_id, message_id, imap_uid, sender, subject, received_at, "
-                "status, parse_method, llm_model, llm_tokens, detail, created_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO email_logs(mailbox_id, message_id, imap_uid, sender, subject, body_preview, received_at, "
+                "status, parse_method, matched_rule_id, parsed_json, llm_model, llm_tokens, "
+                "judge_verdict, judge_reason, judge_model, judge_tokens, judge_date, detail, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     mailbox_id,
                     msg_id,
                     imap_uid,
                     sender[:160],
                     subject[:200],
+                    body_preview,
                     received_at,
                     status,
                     result.parse_method,
+                    matched_rule_id,
+                    parsed_json_str[:4000],
                     result.llm_model,
                     result.llm_tokens,
+                    judge_verdict,
+                    judge_reason[:240],
+                    judge_model,
+                    judge_tokens,
+                    judge_date,
                     detail[:300],
                     now,
                 ),
@@ -331,6 +462,10 @@ def process_email_message(
             "account_id": account["id"],
             "is_shared": bool(is_shared),
             "parse_method": result.parse_method,
+            "matched_rule_id": matched_rule_id,
+            "judge_verdict": judge_verdict,
+            "judge_reason": judge_reason,
+            "learned_rule": learned_rule_info,
             "matched_bills": matched_bills,
             "email_log_id": log_id,
         }
@@ -425,6 +560,10 @@ def process_email_message(
         "is_shared": bool(is_shared),
         "assigned_to_user_id": assigned_user_id,
         "parse_method": result.parse_method,
+        "matched_rule_id": matched_rule_id,
+        "judge_verdict": judge_verdict,
+        "judge_reason": judge_reason,
+        "learned_rule": learned_rule_info,
         "email_log_id": log_id,
     }
 
@@ -509,6 +648,15 @@ def sync_mailbox(db: Database, settings: Settings, mailbox_id: int) -> dict[str,
                 except Exception:
                     received_at = ""
             body = extract_email_text(msg)
+            if not email_matches_filters(
+                subject,
+                body,
+                mailbox.get("subject_filter") or "",
+                mailbox.get("body_filter") or "",
+                mailbox.get("filter_match") or "any",
+            ):
+                summary["skipped"] += 1
+                continue
             res = process_email_message(
                 db,
                 settings,
@@ -551,3 +699,137 @@ def sync_all_mailboxes(db: Database, settings: Settings) -> list[dict[str, Any]]
     with db.read() as conn:
         rows = conn.execute("SELECT id FROM mailboxes WHERE enabled = 1 ORDER BY id ASC").fetchall()
     return [sync_mailbox(db, settings, int(r["id"])) for r in rows]
+
+
+def _get_mailbox_password(mailbox: dict[str, Any]) -> str:
+    password = ""
+    if mailbox.get("password_env"):
+        password = os.environ.get(mailbox["password_env"], "")
+    if not password:
+        password = mailbox.get("password_value") or ""
+    return password
+
+
+def preview_mailbox_emails(
+    db: Database,
+    settings: Settings,
+    mailbox_id: int,
+    subject_filter: str = "",
+    body_filter: str = "",
+    filter_match: str = "any",
+    limit: int = 5,
+    use_llm_fallback: bool = False,
+    run_judge: bool = False,
+    max_scan: int = 150,
+) -> dict[str, Any]:
+    """Fetch up to `limit` (default 5) recent emails matching subject and/or body filters and preview parsing."""
+    with db.read() as conn:
+        row = conn.execute("SELECT * FROM mailboxes WHERE id = ?", (mailbox_id,)).fetchone()
+    if not row:
+        return {"ok": False, "error": "mailbox_not_found"}
+    mailbox = dict(row)
+
+    eff_subj = subject_filter if subject_filter != "" else (mailbox.get("subject_filter") or "")
+    eff_body = body_filter if body_filter != "" else (mailbox.get("body_filter") or "")
+    eff_match = filter_match if filter_match in ("any", "all") else (mailbox.get("filter_match") or "any")
+
+    password = _get_mailbox_password(mailbox)
+    if not password:
+        return {
+            "ok": False,
+            "error": f"Missing IMAP password (set env var {mailbox.get('password_env') or 'or mailbox password'})",
+        }
+
+    limit = max(1, min(20, int(limit or 5)))
+    items: list[dict[str, Any]] = []
+    scanned = 0
+    client = None
+    try:
+        if mailbox.get("use_ssl", 1):
+            client = imaplib.IMAP4_SSL(mailbox["imap_host"], int(mailbox["imap_port"]), timeout=25)
+        else:
+            client = imaplib.IMAP4(mailbox["imap_host"], int(mailbox["imap_port"]), timeout=25)
+        client.login(mailbox["imap_user"], password)
+        status, _ = client.select(mailbox["folder"] or "INBOX", readonly=True)
+        if status != "OK":
+            raise RuntimeError(f"Could not select folder {mailbox['folder']}")
+
+        status, data = client.uid("search", None, "ALL")
+        if status != "OK" or not data or not data[0]:
+            return {"ok": True, "scanned": 0, "matched": 0, "items": []}
+
+        # Scan newest-first so we quickly find at least 5 recent matching emails
+        all_uids = sorted([int(u) for u in data[0].split() if u.isdigit()], reverse=True)[:max_scan]
+        for uid in all_uids:
+            if len(items) >= limit:
+                break
+            st, msg_data = client.uid("fetch", str(uid), "(RFC822)")
+            if st != "OK" or not msg_data:
+                continue
+            raw_bytes = None
+            for part in msg_data:
+                if isinstance(part, tuple) and len(part) >= 2:
+                    raw_bytes = part[1]
+                    break
+            if not raw_bytes:
+                continue
+            scanned += 1
+            msg = email.message_from_bytes(raw_bytes)
+            sender = _decode_mime(msg.get("From"))
+            subject = _decode_mime(msg.get("Subject"))
+            msg_id = (msg.get("Message-ID") or "").strip()
+            received_at = ""
+            if msg.get("Date"):
+                try:
+                    received_at = parsedate_to_datetime(msg["Date"]).isoformat(timespec="seconds")
+                except Exception:
+                    received_at = ""
+            body = extract_email_text(msg)
+            if not email_matches_filters(subject, body, eff_subj, eff_body, eff_match):
+                continue
+
+            parsed = process_email_message(
+                db,
+                settings,
+                sender=sender,
+                subject=subject,
+                body=body,
+                received_at=received_at,
+                message_id=msg_id,
+                mailbox=mailbox,
+                imap_uid=uid,
+                dry_run=True,
+                use_llm_fallback=use_llm_fallback,
+                run_judge=True if run_judge else False,
+                learn_regex=False,
+            )
+            items.append(
+                {
+                    "imap_uid": uid,
+                    "message_id": msg_id,
+                    "sender": sender,
+                    "subject": subject,
+                    "received_at": received_at,
+                    "body_preview": strip_html(body)[:2500],
+                    "parse": parsed,
+                }
+            )
+        return {
+            "ok": True,
+            "mailbox_id": mailbox_id,
+            "folder": mailbox["folder"],
+            "subject_filter": eff_subj,
+            "body_filter": eff_body,
+            "filter_match": eff_match,
+            "scanned": scanned,
+            "matched": len(items),
+            "items": items,
+        }
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)[:300]}
+    finally:
+        if client is not None:
+            try:
+                client.logout()
+            except Exception:
+                pass

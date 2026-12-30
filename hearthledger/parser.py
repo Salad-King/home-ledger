@@ -531,18 +531,235 @@ def parse_transaction_regex(
     )
 
 
+def _split_filter_tokens(raw: str) -> list[str]:
+    return [tok.strip().lower() for tok in re.split(r"[,;\n]+", raw or "") if tok.strip()]
+
+
+def email_matches_filters(
+    subject: str,
+    body: str,
+    subject_filter: str = "",
+    body_filter: str = "",
+    filter_match: str = "any",
+) -> bool:
+    """Match an email against optional subject and/or body keyword filters.
+
+    - Each filter accepts comma-separated keywords (matches if ANY token appears).
+    - If only subject_filter is provided, checks subject only.
+    - If only body_filter is provided, checks cleaned body only.
+    - If both are provided, `filter_match == 'all'` requires both to match; `'any'` accepts either.
+    - If neither is provided, returns True (no filter constraint).
+    """
+    subj_tokens = _split_filter_tokens(subject_filter)
+    body_tokens = _split_filter_tokens(body_filter)
+    if not subj_tokens and not body_tokens:
+        return True
+    subj_low = (subject or "").lower()
+    body_low = strip_html(body or "").lower()
+    subj_ok = any(tok in subj_low for tok in subj_tokens) if subj_tokens else None
+    body_ok = any(tok in body_low for tok in body_tokens) if body_tokens else None
+    if subj_ok is not None and body_ok is not None:
+        return (subj_ok and body_ok) if filter_match == "all" else (subj_ok or body_ok)
+    return bool(subj_ok if subj_ok is not None else body_ok)
+
+
+_REDOS_RISK_RE = re.compile(r"\([^)]*[+*][^)]*\)[+*]|\{[0-9]{3,}")
+
+
+def safe_compile_regex(pattern: str) -> re.Pattern[str] | None:
+    """Compile a user/LLM-supplied regex with basic safety checks."""
+    if not pattern or not isinstance(pattern, str) or len(pattern) > 320:
+        return None
+    if _REDOS_RISK_RE.search(pattern):
+        return None
+    try:
+        return re.compile(pattern, re.IGNORECASE | re.DOTALL)
+    except re.error:
+        return None
+
+
+def _extract_group(pattern: str, text: str) -> str:
+    rx = safe_compile_regex(pattern)
+    if not rx:
+        return ""
+    m = rx.search(text)
+    if not m:
+        return ""
+    val = m.group(1) if m.lastindex and m.lastindex >= 1 else m.group(0)
+    return re.sub(r"\s+", " ", (val or "").strip())
+
+
+def apply_single_learned_rule(
+    rule: dict[str, Any],
+    sender: str,
+    subject: str,
+    body: str,
+    fallback_date: str | None = None,
+    default_currency: str = "INR",
+) -> ParseResult | None:
+    """Try applying one learned regex rule dict to an email; returns ParseResult or None."""
+    import json
+
+    clean_body = strip_html(body)
+    text = f"{subject}\n{clean_body}"
+
+    sender_pat = str(rule.get("sender_pattern") or "").strip()
+    if sender_pat:
+        srx = safe_compile_regex(sender_pat)
+        if not srx or not srx.search(sender or ""):
+            return None
+
+    match_pat = str(rule.get("match_pattern") or "").strip()
+    mrx = safe_compile_regex(match_pat)
+    if not mrx or not mrx.search(text):
+        return None
+
+    try:
+        patterns = rule.get("patterns_json")
+        if isinstance(patterns, str):
+            patterns = json.loads(patterns)
+        fixed = rule.get("fixed_fields_json") or {}
+        if isinstance(fixed, str):
+            fixed = json.loads(fixed)
+    except Exception:
+        return None
+    if not isinstance(patterns, dict):
+        return None
+    if not isinstance(fixed, dict):
+        fixed = {}
+
+    kind = str(rule.get("kind") or "transaction").lower()
+    if kind == "bill":
+        raw_total = _extract_group(str(patterns.get("total_amount_due") or ""), text)
+        total = parse_amount(raw_total) if raw_total else None
+        raw_due = _extract_group(str(patterns.get("due_date") or ""), text)
+        due_date = parse_date(raw_due) if raw_due else None
+        if not total or not due_date:
+            return None
+        raw_min = _extract_group(str(patterns.get("minimum_amount_due") or ""), text)
+        min_due = parse_amount(raw_min) if raw_min else None
+        # Safety: never allow minimum due to equal suspiciously small total due
+        if min_due is not None and abs(total - min_due) < 0.01 and total < 500:
+            return None
+        biller = (
+            _extract_group(str(patterns.get("biller_name") or ""), text)
+            or str(fixed.get("biller_name") or "")
+            or guess_institution(sender, text)
+            or subject[:48].strip()
+        )
+        acct_id = _extract_group(str(patterns.get("account_identifier") or ""), text) or str(
+            fixed.get("account_identifier") or ""
+        )
+        bill_type = str(fixed.get("bill_type") or "credit_card").lower()
+        if bill_type not in ("credit_card", "utility", "loan", "subscription", "other"):
+            bill_type = "other"
+        return ParseResult(
+            kind="bill",
+            bill=ParsedBill(
+                biller_name=biller[:80],
+                total_amount_due=total,
+                minimum_amount_due=min_due,
+                due_date=due_date,
+                currency=str(fixed.get("currency") or detect_currency(text, default_currency)).upper(),
+                bill_type=bill_type,
+                account_identifier=acct_id[:24],
+                statement_key=due_date[:7],
+                parse_method="learned_regex",
+                confidence=0.9,
+            ),
+            parse_method="learned_regex",
+            extra={"matched_rule_id": rule.get("id"), "rule_name": rule.get("name")},
+        )
+
+    raw_amt = _extract_group(str(patterns.get("amount") or ""), text)
+    amount = parse_amount(raw_amt) if raw_amt else None
+    if not amount:
+        return None
+    raw_date = _extract_group(str(patterns.get("txn_date") or ""), text)
+    txn_date = parse_date(raw_date) if raw_date else (fallback_date or datetime.now().date().isoformat())
+    direction = str(fixed.get("direction") or "").lower()
+    if direction not in ("debit", "credit"):
+        direction = "credit" if CREDIT_RE.search(text) and not DEBIT_RE.search(text) else "debit"
+    cat_type = str(fixed.get("category_type") or "").lower()
+    if cat_type not in ("expense", "income", "investment", "self_transfer", "bill_payment"):
+        cat_type = "expense" if direction == "debit" else "income"
+    merchant = (
+        _extract_group(str(patterns.get("merchant") or ""), text)
+        or str(fixed.get("merchant") or "")
+        or guess_institution(sender, text)
+        or subject[:48].strip()
+        or "Transaction"
+    )
+    acct_id = _extract_group(str(patterns.get("account_identifier") or ""), text) or str(
+        fixed.get("account_identifier") or ""
+    )
+    ref_id = _extract_group(str(patterns.get("reference_id") or ""), text)
+    institution = str(fixed.get("institution") or guess_institution(sender, text))
+    category = str(fixed.get("category") or guess_category(f"{merchant} {subject} {clean_body}", cat_type))
+    return ParseResult(
+        kind="transaction",
+        transaction=ParsedTransaction(
+            txn_date=txn_date,
+            amount=amount,
+            currency=str(fixed.get("currency") or detect_currency(text, default_currency)).upper(),
+            direction=direction,
+            category_type=cat_type,
+            category=category[:40],
+            merchant=merchant[:80],
+            description=subject[:140].strip(),
+            reference_id=ref_id[:48],
+            account_identifier=acct_id[:24],
+            institution=institution[:60],
+            parse_method="learned_regex",
+            confidence=0.9,
+        ),
+        parse_method="learned_regex",
+        extra={"matched_rule_id": rule.get("id"), "rule_name": rule.get("name")},
+    )
+
+
+def apply_learned_rules(
+    rules: list[dict[str, Any]],
+    sender: str,
+    subject: str,
+    body: str,
+    fallback_date: str | None = None,
+    default_currency: str = "INR",
+) -> ParseResult | None:
+    """Apply enabled learned regex rules in priority order; returns first match."""
+    clean_body = strip_html(body)
+    if is_noise_email(subject, clean_body):
+        return None
+    for rule in rules:
+        if not rule.get("enabled", 1):
+            continue
+        res = apply_single_learned_rule(rule, sender, subject, clean_body, fallback_date, default_currency)
+        if res is not None:
+            return res
+    return None
+
+
 def parse_email_regex(
     sender: str,
     subject: str,
     body: str,
     fallback_date: str | None = None,
     default_currency: str = "INR",
+    learned_rules: list[dict[str, Any]] | None = None,
 ) -> ParseResult:
     clean_body = strip_html(body)
     if is_noise_email(subject, clean_body):
         return ParseResult(kind="skip", reason="noise_or_otp")
 
-    # Try bill reminder first when bill/due cues are present
+    # 1. Try LLM-learned bank/biller regex rules first (cheapest & most specific)
+    if learned_rules:
+        learned = apply_learned_rules(
+            learned_rules, sender, subject, clean_body, fallback_date=fallback_date, default_currency=default_currency
+        )
+        if learned is not None:
+            return learned
+
+    # 2. Fall back to built-in regex templates
     bill = parse_bill_regex(sender, subject, clean_body, default_currency=default_currency)
     if bill is not None:
         return ParseResult(kind="bill", bill=bill, parse_method="regex")

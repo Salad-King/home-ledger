@@ -568,10 +568,11 @@ function openEditAccountModal(acctId) {
 }
 
 async function renderSettings() {
-  const [mbRes, logsRes, usersRes] = await Promise.all([
+  const [mbRes, logsRes, usersRes, rulesRes] = await Promise.all([
     api("/api/mailboxes"),
     api("/api/email-logs"),
     api("/api/users"),
+    api("/api/regex-rules"),
   ]);
   state.users = usersRes.users || [];
 
@@ -591,21 +592,102 @@ async function renderSettings() {
   if (lf) lf.openrouter_model.value = state.openrouterModel || "";
 
   const mbs = mbRes.mailboxes || [];
+  const mbSel = $("#preview-mailbox-select");
+  if (mbSel) {
+    const prevMb = mbSel.value;
+    mbSel.innerHTML = mbs.length
+      ? mbs
+          .map(
+            (m) =>
+              `<option value="${m.id}" ${String(m.id) === String(prevMb) ? "selected" : ""}>${esc(m.label)} (${esc(m.folder)})</option>`
+          )
+          .join("")
+      : `<option value="">No mailboxes connected</option>`;
+  }
+
   $("#mailbox-list").innerHTML = mbs.length
     ? mbs
         .map(
-          (m) => `
+          (m) => {
+            const filtersDesc = [
+              m.subject_filter ? `Subj: <code>${esc(m.subject_filter)}</code>` : "",
+              m.body_filter ? `Body: <code>${esc(m.body_filter)}</code>` : "",
+            ]
+              .filter(Boolean)
+              .join(` ${m.filter_match === "all" ? "AND" : "OR"} `);
+            return `
           <div class="txn-item">
             <div class="txn-main">
               <div class="txn-title">${esc(m.label)} <span class="pill ${m.owner_type === "joint" ? "pill-shared" : "pill-private"}">${esc(m.owner_type)}</span></div>
               <div class="txn-meta">${esc(m.imap_user)} @ ${esc(m.imap_host)} · folder <code>${esc(m.folder)}</code> · last UID ${m.last_uid}${m.last_synced_at ? ` · synced ${esc(m.last_synced_at)}` : ""}</div>
+              <div class="txn-meta">Filters: ${filtersDesc || '<span style="color:var(--warn)">none set — click Edit Filters</span>'}</div>
               ${m.last_error ? `<div class="small" style="color:var(--danger)">${esc(m.last_error)}</div>` : ""}
             </div>
-            <button class="btn btn-danger btn-sm" data-del-mb="${m.id}">Remove</button>
-          </div>`
+            <div style="display:flex;gap:6px">
+              <button class="btn btn-ghost btn-sm" data-edit-mb="${m.id}">Edit Filters</button>
+              <button class="btn btn-danger btn-sm" data-del-mb="${m.id}">Remove</button>
+            </div>
+          </div>`;
+          }
         )
         .join("")
-    : `<p class="muted small">No IMAP mailboxes connected yet. Use the form below or test with the Paste Email Tester.</p>`;
+    : `<p class="muted small">No IMAP mailboxes connected yet. Connect one below (Subject and/or Body filter required).</p>`;
+
+  $$("[data-edit-mb]").forEach((btn) => {
+    btn.onclick = () => {
+      const m = mbs.find((x) => String(x.id) === btn.dataset.editMb);
+      if (!m) return;
+      openModal(
+        `Edit Mailbox: ${m.label}`,
+        `<form id="edit-mb-form" class="form-stack">
+           <div class="grid-2">
+             <label>Label <input name="label" required value="${esc(m.label)}" /></label>
+             <label>Folder / Label <input name="folder" required value="${esc(m.folder)}" /></label>
+           </div>
+           <label>Subject Filter (optional) <input name="subject_filter" value="${esc(m.subject_filter || "")}" placeholder="alert, statement, debited" /></label>
+           <label>Body Filter (optional) <input name="body_filter" value="${esc(m.body_filter || "")}" placeholder="Rs., INR, total due" /></label>
+           <label>Match Mode (when both filters are filled)
+             <select name="filter_match">
+               <option value="any" ${m.filter_match !== "all" ? "selected" : ""}>ANY (subject OR body)</option>
+               <option value="all" ${m.filter_match === "all" ? "selected" : ""}>ALL (subject AND body)</option>
+             </select>
+           </label>
+           <p class="muted small" style="margin:0">Provide <strong>at least one</strong> of Subject filter or Body filter.</p>
+           <div class="row-actions">
+             <button type="button" class="btn btn-ghost" onclick="closeModal()">Cancel</button>
+             <button type="submit" class="btn btn-primary">Save Filters</button>
+           </div>
+         </form>`
+      );
+      $("#edit-mb-form").onsubmit = async (e) => {
+        e.preventDefault();
+        const fd = new FormData(e.target);
+        const sf = String(fd.get("subject_filter") || "").trim();
+        const bf = String(fd.get("body_filter") || "").trim();
+        if (!sf && !bf) {
+          toast("Enter at least one of Subject filter or Body filter");
+          return;
+        }
+        try {
+          await api(`/api/mailboxes/${m.id}`, {
+            method: "PUT",
+            body: {
+              label: fd.get("label"),
+              folder: fd.get("folder"),
+              subject_filter: sf,
+              body_filter: bf,
+              filter_match: fd.get("filter_match"),
+            },
+          });
+          closeModal();
+          toast("Mailbox filters updated");
+          await renderSettings();
+        } catch (err) {
+          toast(err.message);
+        }
+      };
+    };
+  });
 
   $$("[data-del-mb]").forEach((btn) => {
     btn.onclick = async () => {
@@ -615,18 +697,103 @@ async function renderSettings() {
     };
   });
 
+  // Judge status & learned regex rules
+  const judge = logsRes.judge || {};
+  const badge = $("#judge-phase-badge");
+  if (badge) {
+    if (!judge.enabled) {
+      badge.textContent = "Judge Disabled";
+      badge.className = "pill pill-private";
+    } else if (judge.phase === "week1_all") {
+      badge.textContent = `Week 1: 100% Judging · Day ${judge.day_number}/7`;
+      badge.className = "pill pill-warn";
+    } else {
+      badge.textContent = `Sampling: ${judge.judged_today}/${judge.daily_sample_limit} today`;
+      badge.className = "pill pill-shared";
+    }
+  }
+  const jsum = $("#judge-summary");
+  if (jsum) {
+    const acc = judge.accuracy_pct !== null && judge.accuracy_pct !== undefined ? `${judge.accuracy_pct}% accuracy` : "No judged emails yet";
+    jsum.innerHTML =
+      `Started <code>${esc(judge.started_at || "—")}</code> · ${acc} (${judge.pass_count || 0} pass / ${judge.fail_count || 0} fail) · ` +
+      `${judge.active_rules_count || 0} active learned regex rule(s) · ${judge.judge_tokens || 0} judge tokens used. ` +
+      `First 7 days audit every request; after Week 1, stops full judging and randomly audits up to <strong>${judge.daily_sample_limit ?? 10}/day</strong> using seed <code>${esc(judge.random_seed || "")}</code>.`;
+  }
+  const jf = $("#judge-form");
+  if (jf) {
+    jf.enabled.checked = judge.enabled !== false;
+    jf.daily_sample_limit.value = judge.daily_sample_limit ?? 10;
+    jf.random_seed.value = judge.random_seed || "";
+  }
+
+  const rules = rulesRes.rules || [];
+  $("#regex-rules-body").innerHTML = rules.length
+    ? rules
+        .map(
+          (r) => `
+          <tr>
+            <td>
+              <strong>#${r.id} ${esc(r.name)}</strong>
+              <details style="margin-top:4px">
+                <summary class="muted small" style="cursor:pointer">View regex</summary>
+                <pre class="code-box" style="margin:6px 0 0;font-size:0.74rem">${esc(JSON.stringify({ sender_pattern: r.sender_pattern, match_pattern: r.match_pattern, patterns: JSON.parse(r.patterns_json || "{}"), fixed_fields: JSON.parse(r.fixed_fields_json || "{}") }, null, 2))}</pre>
+              </details>
+            </td>
+            <td><span class="pill pill-private">${esc(r.kind)}</span></td>
+            <td>${r.hits || 0}</td>
+            <td>${r.judge_pass || 0} / ${r.judge_fail || 0}</td>
+            <td><span class="pill ${r.enabled ? "pill-shared" : "pill-danger"}">${r.enabled ? "Active" : "Disabled"}</span></td>
+            <td style="white-space:nowrap">
+              <button class="btn btn-ghost btn-sm" data-toggle-rule="${r.id}">${r.enabled ? "Disable" : "Enable"}</button>
+              <button class="btn btn-danger btn-sm" data-del-rule="${r.id}">Del</button>
+            </td>
+          </tr>`
+        )
+        .join("")
+    : `<tr><td colspan="6" class="muted small center">No learned regex rules yet. When regex misses a finance email and OpenRouter parses it, a verified regex rule is saved here automatically.</td></tr>`;
+
+  $$("[data-toggle-rule]").forEach((btn) => {
+    btn.onclick = async () => {
+      await api(`/api/regex-rules/${btn.dataset.toggleRule}/toggle`, { method: "POST", body: {} });
+      await renderSettings();
+    };
+  });
+  $$("[data-del-rule]").forEach((btn) => {
+    btn.onclick = async () => {
+      await api(`/api/regex-rules/${btn.dataset.delRule}`, { method: "DELETE" });
+      toast("Regex rule deleted");
+      await renderSettings();
+    };
+  });
+
   const st = logsRes.stats || {};
-  $("#log-stats").textContent = `${st.total || 0} emails · ${st.llm_calls || 0} LLM fallbacks (${st.llm_tokens || 0} tokens)`;
+  $("#log-stats").textContent = `${st.total || 0} emails · ${st.learned_hits || 0} learned-regex hits · ${st.llm_calls || 0} LLM fallbacks (${st.llm_tokens || 0} + ${st.judge_tokens || 0} judge tokens)`;
   $("#email-logs-body").innerHTML = (logsRes.logs || [])
     .map(
-      (l) => `
+      (l) => {
+        const jCls = l.judge_verdict === "pass" ? "pill-shared" : l.judge_verdict === "fail" ? "pill-danger" : "pill-private";
+        const parserText = l.matched_rule_id ? `${l.parse_method} #${l.matched_rule_id}` : (l.parse_method || "—");
+        const detailBlock = `
+          <details style="margin-top:4px">
+            <summary class="small" style="cursor:pointer;color:var(--accent)">View email</summary>
+            <div style="margin-top:6px">
+              <div class="muted small"><strong>From:</strong> ${esc(l.sender || "—")} · <strong>Date:</strong> ${esc(l.received_at || l.created_at)}</div>
+              ${l.judge_reason ? `<div class="muted small"><strong>Judge:</strong> ${esc(l.judge_reason)}</div>` : ""}
+              ${l.detail ? `<div class="muted small"><strong>Detail:</strong> ${esc(l.detail)}</div>` : ""}
+              <pre class="code-box" style="margin:6px 0 0;white-space:pre-wrap;max-height:220px;overflow:auto">${esc(l.body_preview || "(No body captured)")}</pre>
+              ${l.parsed_json ? `<pre class="code-box" style="margin:6px 0 0;font-size:0.74rem">${esc(l.parsed_json)}</pre>` : ""}
+            </div>
+          </details>`;
+        return `
       <tr>
-        <td>${esc(l.subject)}</td>
+        <td><strong>${esc(l.subject || "(no subject)")}</strong>${detailBlock}</td>
         <td><span class="pill ${l.status === "failed" ? "pill-danger" : l.status.startsWith("parsed") ? "pill-shared" : "pill-private"}">${esc(l.status)}</span></td>
-        <td>${esc(l.parse_method || "—")}</td>
-        <td>${l.llm_tokens || 0}</td>
-        <td class="muted small">${esc(l.detail)}</td>
-      </tr>`
+        <td>${esc(parserText)}</td>
+        <td><span class="pill ${jCls}">${esc(l.judge_verdict || "—")}</span></td>
+        <td>${(l.llm_tokens || 0) + (l.judge_tokens || 0)}</td>
+      </tr>`;
+      }
     )
     .join("");
 
@@ -904,10 +1071,121 @@ function wireEvents() {
   $("#mailbox-form").onsubmit = async (e) => {
     e.preventDefault();
     const fd = new FormData(e.target);
-    await api("/api/mailboxes", { method: "POST", body: Object.fromEntries(fd.entries()) });
-    e.target.reset();
-    toast("Mailbox saved");
-    renderSettings();
+    const payload = Object.fromEntries(fd.entries());
+    if (!String(payload.subject_filter || "").trim() && !String(payload.body_filter || "").trim()) {
+      toast("Provide at least one of Subject filter or Body filter");
+      return;
+    }
+    try {
+      await api("/api/mailboxes", { method: "POST", body: payload });
+      e.target.reset();
+      toast("Mailbox saved");
+      renderSettings();
+    } catch (err) {
+      toast(err.message);
+    }
+  };
+  $("#judge-form").onsubmit = async (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    await api("/api/judge/settings", {
+      method: "POST",
+      body: {
+        enabled: fd.get("enabled") === "on",
+        daily_sample_limit: Number(fd.get("daily_sample_limit") ?? 10),
+        random_seed: String(fd.get("random_seed") || "").trim(),
+      },
+    });
+    toast("Judge settings saved");
+    await renderSettings();
+  };
+  $("#btn-reset-judge-week1").onclick = async () => {
+    await api("/api/judge/settings", { method: "POST", body: { reset_start_date: true } });
+    toast("Week 1 restarted (100% judging for next 7 days)");
+    await renderSettings();
+  };
+  $("#batch-preview-form").onsubmit = async (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    const sf = String(fd.get("subject_filter") || "").trim();
+    const bf = String(fd.get("body_filter") || "").trim();
+    if (!sf && !bf) {
+      toast("Provide at least one of Subject filter or Body filter");
+      return;
+    }
+    const box = $("#batch-preview-results");
+    box.innerHTML = `<p class="muted small">Fetching matching emails from IMAP...</p>`;
+    try {
+      const res = await api("/api/mailboxes/preview", {
+        method: "POST",
+        body: {
+          mailbox_id: Number(fd.get("mailbox_id")),
+          subject_filter: sf,
+          body_filter: bf,
+          filter_match: fd.get("filter_match"),
+          limit: Number(fd.get("limit") || 5),
+          use_llm_fallback: fd.get("use_llm_fallback") === "on",
+          run_judge: fd.get("run_judge") === "on",
+        },
+      });
+      const items = res.items || [];
+      if (!items.length) {
+        box.innerHTML = `<p class="muted small">Scanned ${res.scanned || 0} recent email(s) in <code>${esc(res.folder)}</code> — 0 matched your filter.</p>`;
+        return;
+      }
+      box.innerHTML =
+        `<div class="muted small">Scanned ${res.scanned} recent email(s) in <code>${esc(res.folder)}</code> · showing <strong>${items.length}</strong> match(es):</div>` +
+        items
+          .map((it, idx) => {
+            const p = it.parse || {};
+            const jBadge = p.judge
+              ? `<span class="pill ${p.judge.verdict === "pass" ? "pill-shared" : p.judge.verdict === "fail" ? "pill-danger" : "pill-private"}">Judge: ${esc(p.judge.verdict)}</span>`
+              : "";
+            const methodText = p.matched_rule_id ? `${p.parse_method} #${p.matched_rule_id}` : (p.parse_method || "none");
+            return `
+            <div class="card" style="margin-bottom:8px">
+              <div class="card-head" style="margin-bottom:6px;flex-wrap:wrap">
+                <div>
+                  <strong>#${idx + 1} ${esc(it.subject || "(no subject)")}</strong>
+                  <div class="muted small">From: ${esc(it.sender)} · ${esc(it.received_at || "")} · UID ${it.imap_uid}</div>
+                </div>
+                <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
+                  <span class="pill ${p.kind === "unknown" ? "pill-danger" : p.kind === "skip" ? "pill-private" : "pill-shared"}">${esc(p.kind)} (${esc(methodText)})</span>
+                  ${jBadge}
+                  <button type="button" class="btn btn-primary btn-sm" data-ingest-preview="${idx}">Ingest This</button>
+                </div>
+              </div>
+              <details open>
+                <summary class="small" style="cursor:pointer;color:var(--accent)">Email contents being parsed</summary>
+                <pre class="code-box" style="margin:6px 0;white-space:pre-wrap;max-height:200px;overflow:auto">${esc(it.body_preview || "(empty)")}</pre>
+              </details>
+              <pre class="code-box" style="margin:6px 0 0;font-size:0.76rem">${esc(JSON.stringify({ kind: p.kind, parse_method: p.parse_method, transaction: p.transaction, bill: p.bill, judge: p.judge, reason: p.reason }, null, 2))}</pre>
+            </div>`;
+          })
+          .join("");
+      $$("[data-ingest-preview]", box).forEach((btn) => {
+        btn.onclick = async () => {
+          const it = items[Number(btn.dataset.ingestPreview)];
+          const out = await api("/api/ingest/email", {
+            method: "POST",
+            body: {
+              sender: it.sender,
+              subject: it.subject,
+              body: it.body_preview,
+              received_at: it.received_at,
+              owner_type: "personal",
+              use_llm_fallback: true,
+            },
+          });
+          toast(`Ingested: ${out.status}`);
+          btn.disabled = true;
+          btn.textContent = out.status;
+          await renderSettings();
+        };
+      });
+    } catch (err) {
+      box.innerHTML = `<p class="small" style="color:var(--danger)">${esc(err.message)}</p>`;
+    }
   };
   $("#notif-form").onsubmit = async (e) => {
     e.preventDefault();
@@ -955,6 +1233,12 @@ function wireEvents() {
   const runIngest = async (dryRun) => {
     const f = $("#ingest-form");
     const fd = new FormData(f);
+    const subj = String(fd.get("subject") || "").trim();
+    const bodyTxt = String(fd.get("body") || "").trim();
+    if (!subj && !bodyTxt) {
+      toast("Enter at least a Subject or Email Body");
+      return;
+    }
     const out = $("#ingest-output");
     try {
       const res = await api("/api/ingest/email", {
@@ -962,9 +1246,10 @@ function wireEvents() {
         body: {
           sender: fd.get("sender"),
           owner_type: fd.get("owner_type"),
-          subject: fd.get("subject"),
-          body: fd.get("body"),
+          subject: subj,
+          body: bodyTxt,
           dry_run: dryRun,
+          run_judge: fd.get("run_judge") === "on" ? true : undefined,
         },
       });
       out.textContent = JSON.stringify(res, null, 2);

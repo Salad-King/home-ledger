@@ -1,4 +1,4 @@
-const CACHE_NAME = "hearthledger-v1";
+const CACHE_NAME = "hearthledger-v2";
 const STATIC_ASSETS = ["/", "/styles.css", "/app.js", "/manifest.json", "/icon.svg"];
 
 self.addEventListener("install", (event) => {

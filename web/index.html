@@ -247,6 +247,17 @@
                   <label>Password Env Var (recommended) <input name="password_env" placeholder="IMAP_PASS_USER1" /></label>
                   <label>Or App Password <input name="password_value" type="password" placeholder="Optional if env set" /></label>
                 </div>
+                <div class="grid-3">
+                  <label>Subject Filter (optional) <input name="subject_filter" placeholder="alert, statement, debited" /></label>
+                  <label>Body Filter (optional) <input name="body_filter" placeholder="Rs., INR, total due" /></label>
+                  <label>Match Mode
+                    <select name="filter_match">
+                      <option value="any">ANY (subject or body)</option>
+                      <option value="all">ALL (subject and body)</option>
+                    </select>
+                  </label>
+                </div>
+                <p class="muted small" style="margin:0">Provide <strong>at least one</strong> of Subject filter or Body filter (comma-separated keywords).</p>
                 <button type="submit" class="btn btn-primary btn-sm">Save Mailbox</button>
               </form>
             </details>
@@ -294,6 +305,37 @@
 
         <div class="card">
           <div class="card-head">
+            <h3>Batch Preview from Mailbox (Pull 5+ Matching Emails)</h3>
+          </div>
+          <p class="muted small">Fetches recent matching emails using your optional Subject and/or Body filters (at least one required) and shows the exact email contents being parsed.</p>
+          <form id="batch-preview-form" class="form-stack">
+            <div class="grid-3">
+              <label>Mailbox <select name="mailbox_id" id="preview-mailbox-select" required></select></label>
+              <label>Subject Filter (optional) <input name="subject_filter" placeholder="alert, statement" /></label>
+              <label>Body Filter (optional) <input name="body_filter" placeholder="Rs., INR, due date" /></label>
+            </div>
+            <div class="grid-3">
+              <label>Match Mode
+                <select name="filter_match">
+                  <option value="any">ANY (subject or body)</option>
+                  <option value="all">ALL (subject and body)</option>
+                </select>
+              </label>
+              <label>Emails to Pull <input name="limit" type="number" min="1" max="20" value="5" /></label>
+              <div style="display:flex;align-items:flex-end;gap:12px;padding-bottom:6px;flex-wrap:wrap">
+                <label style="flex-direction:row;align-items:center;gap:6px"><input type="checkbox" name="use_llm_fallback" style="width:auto" /> Use LLM fallback</label>
+                <label style="flex-direction:row;align-items:center;gap:6px"><input type="checkbox" name="run_judge" style="width:auto" /> Run Judge</label>
+              </div>
+            </div>
+            <div class="row-actions">
+              <button type="submit" class="btn btn-primary btn-sm">Pull &amp; Preview Emails</button>
+            </div>
+          </form>
+          <div id="batch-preview-results" class="stack-sm" style="margin-top:12px"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
             <h3>Paste Email Tester (Regex + OpenRouter Fallback)</h3>
           </div>
           <form id="ingest-form" class="form-stack">
@@ -305,10 +347,11 @@
                   <option value="joint">Joint</option>
                 </select>
               </label>
-              <label>Subject <input name="subject" required placeholder="HDFC Credit Card Statement - Payment Due" /></label>
+              <label>Subject (optional if body set) <input name="subject" placeholder="HDFC Credit Card Statement - Payment Due" /></label>
             </div>
-            <label>Email Body <textarea name="body" rows="4" required placeholder="Paste a bank debit alert, SIP email, or credit card statement reminder..."></textarea></label>
-            <div class="row-actions">
+            <label>Email Body (optional if subject set) <textarea name="body" rows="4" placeholder="Paste a bank debit alert, SIP email, or credit card statement reminder..."></textarea></label>
+            <div class="row-actions" style="align-items:center;flex-wrap:wrap">
+              <label style="flex-direction:row;align-items:center;gap:6px;margin-right:auto;font-size:0.83rem"><input type="checkbox" name="run_judge" style="width:auto" /> Audit with LLM Judge</label>
               <button type="button" id="btn-preview-email" class="btn btn-ghost">Preview Parse</button>
               <button type="submit" class="btn btn-primary">Ingest into DB</button>
             </div>
@@ -318,18 +361,55 @@
 
         <div class="card">
           <div class="card-head">
-            <h3>Recent Email Ingestion Log</h3>
-            <span id="log-stats" class="muted small"></span>
+            <h3>LLM-as-a-Judge &amp; Learned Regex Rules</h3>
+            <span id="judge-phase-badge" class="pill pill-shared"></span>
           </div>
+          <p id="judge-summary" class="muted small"></p>
+          <form id="judge-form" class="form-stack" style="margin-bottom:14px">
+            <div class="grid-3">
+              <label style="flex-direction:row;align-items:center;gap:8px;padding-top:20px">
+                <input name="enabled" type="checkbox" style="width:auto" /> Judge Enabled
+              </label>
+              <label>Daily Sample Cap (after Week 1) <input name="daily_sample_limit" type="number" min="0" max="500" value="10" /></label>
+              <label>Random Seed <input name="random_seed" placeholder="home-ledger-judge-v1" /></label>
+            </div>
+            <div class="row-actions">
+              <button type="button" id="btn-reset-judge-week1" class="btn btn-ghost btn-sm">Restart Week 1 (100%)</button>
+              <button type="submit" class="btn btn-primary btn-sm">Save Judge Settings</button>
+            </div>
+          </form>
           <div class="table-wrap">
             <table class="data-table">
               <thead>
                 <tr>
-                  <th>Subject</th>
+                  <th>Rule</th>
+                  <th>Kind</th>
+                  <th>Hits</th>
+                  <th>Judge (P/F)</th>
+                  <th>Status</th>
+                  <th>Actions</th>
+                </tr>
+              </thead>
+              <tbody id="regex-rules-body"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h3>Recent Email Ingestion Log</h3>
+            <span id="log-stats" class="muted small"></span>
+          </div>
+          <p class="muted small" style="margin-top:0">Click <strong>View email</strong> on any row to inspect the parsed contents, extracted JSON, and Judge verdict.</p>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Subject &amp; Contents</th>
                   <th>Status</th>
                   <th>Parser</th>
+                  <th>Judge</th>
                   <th>Tokens</th>
-                  <th>Detail</th>
                 </tr>
               </thead>
               <tbody id="email-logs-body"></tbody>

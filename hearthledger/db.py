@@ -50,6 +50,9 @@ CREATE TABLE IF NOT EXISTS mailboxes (
     password_env TEXT DEFAULT '',                      -- preferred: env var holding app password
     password_value TEXT DEFAULT '',                    -- optional fallback stored in DB
     folder TEXT NOT NULL DEFAULT 'INBOX',
+    subject_filter TEXT DEFAULT '',                    -- optional comma-separated subject keywords
+    body_filter TEXT DEFAULT '',                       -- optional comma-separated body keywords
+    filter_match TEXT NOT NULL DEFAULT 'any',          -- any | all (when both filters are set)
     use_ssl INTEGER NOT NULL DEFAULT 1,
     default_account_id INTEGER,
     last_uid INTEGER NOT NULL DEFAULT 0,
@@ -61,6 +64,23 @@ CREATE TABLE IF NOT EXISTS mailboxes (
     FOREIGN KEY (default_account_id) REFERENCES accounts(id) ON DELETE SET NULL
 );
 
+CREATE TABLE IF NOT EXISTS regex_rules (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'transaction',          -- transaction | bill
+    sender_pattern TEXT DEFAULT '',                    -- optional regex matching sender
+    match_pattern TEXT NOT NULL,                       -- regex matching subject + body
+    patterns_json TEXT NOT NULL,                       -- JSON dict of field -> regex (group 1 or full match)
+    fixed_fields_json TEXT NOT NULL DEFAULT '{}',      -- JSON dict of default/fixed fields
+    sample_subject TEXT DEFAULT '',
+    enabled INTEGER NOT NULL DEFAULT 1,
+    hits INTEGER NOT NULL DEFAULT 0,
+    judge_pass INTEGER NOT NULL DEFAULT 0,
+    judge_fail INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS email_logs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     mailbox_id INTEGER,
@@ -68,15 +88,24 @@ CREATE TABLE IF NOT EXISTS email_logs (
     imap_uid INTEGER,
     sender TEXT DEFAULT '',
     subject TEXT DEFAULT '',
+    body_preview TEXT DEFAULT '',
     received_at TEXT DEFAULT '',
     status TEXT NOT NULL,                              -- parsed_txn | parsed_bill | skipped | failed | duplicate
-    parse_method TEXT DEFAULT '',                      -- regex | llm | none
+    parse_method TEXT DEFAULT '',                      -- regex | learned_regex | llm | none
+    matched_rule_id INTEGER,
+    parsed_json TEXT DEFAULT '',
     llm_model TEXT DEFAULT '',
     llm_tokens INTEGER NOT NULL DEFAULT 0,
+    judge_verdict TEXT DEFAULT '',                     -- pass | fail | skipped | ''
+    judge_reason TEXT DEFAULT '',
+    judge_model TEXT DEFAULT '',
+    judge_tokens INTEGER NOT NULL DEFAULT 0,
+    judge_date TEXT DEFAULT '',
     detail TEXT DEFAULT '',
     created_at TEXT NOT NULL,
     UNIQUE(message_id),
-    FOREIGN KEY (mailbox_id) REFERENCES mailboxes(id) ON DELETE SET NULL
+    FOREIGN KEY (mailbox_id) REFERENCES mailboxes(id) ON DELETE SET NULL,
+    FOREIGN KEY (matched_rule_id) REFERENCES regex_rules(id) ON DELETE SET NULL
 );
 
 CREATE TABLE IF NOT EXISTS transactions (
@@ -227,7 +256,25 @@ class Database:
         with self._write_lock:
             conn = self._connect()
             conn.executescript(SCHEMA_SQL)
+            # Safe additive migrations for existing DB files
+            self._ensure_column(conn, "mailboxes", "subject_filter", "TEXT DEFAULT ''")
+            self._ensure_column(conn, "mailboxes", "body_filter", "TEXT DEFAULT ''")
+            self._ensure_column(conn, "mailboxes", "filter_match", "TEXT NOT NULL DEFAULT 'any'")
+            self._ensure_column(conn, "email_logs", "body_preview", "TEXT DEFAULT ''")
+            self._ensure_column(conn, "email_logs", "matched_rule_id", "INTEGER")
+            self._ensure_column(conn, "email_logs", "parsed_json", "TEXT DEFAULT ''")
+            self._ensure_column(conn, "email_logs", "judge_verdict", "TEXT DEFAULT ''")
+            self._ensure_column(conn, "email_logs", "judge_reason", "TEXT DEFAULT ''")
+            self._ensure_column(conn, "email_logs", "judge_model", "TEXT DEFAULT ''")
+            self._ensure_column(conn, "email_logs", "judge_tokens", "INTEGER NOT NULL DEFAULT 0")
+            self._ensure_column(conn, "email_logs", "judge_date", "TEXT DEFAULT ''")
             conn.commit()
+
+    @staticmethod
+    def _ensure_column(conn: sqlite3.Connection, table: str, column: str, col_def: str) -> None:
+        cols = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+        if column not in cols:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {col_def}")
 
     @contextmanager
     def read(self) -> Iterator[sqlite3.Connection]:
