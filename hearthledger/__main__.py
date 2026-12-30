@@ -51,7 +51,7 @@ def main(argv: list[str] | None = None) -> int:
     if settings.seed_demo_if_empty:
         seeded = seed_demo_data(db, settings, force=False)
         if seeded["users"]:
-            logging.info("Seeded demo data (logins: alice/demo1234, bob/demo1234)")
+            logging.info("Seeded demo data (logins: user1/demo1234, user2/demo1234)")
 
     scheduler = BackgroundScheduler(db, settings)
     scheduler.start()

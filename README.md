@@ -22,7 +22,7 @@ A lightweight, **self-hosted, email-only** family expense, investment, and bill-
 ```bash
 cp .env.example .env
 # Optional: add OPENROUTER_API_KEY in .env for LLM fallback
-python3 -m hearthledger seed        # optional: loads demo household (alice / bob, pass: demo1234)
+python3 -m hearthledger seed        # optional: loads demo household (user1 / user2, pass: demo1234)
 python3 -m hearthledger serve
 ```
 Open `http://localhost:8080`.
@@ -63,11 +63,11 @@ Instead of letting the app read your whole inbox:
 1. Create a Gmail label called `bank-alerts` (or a dedicated free email address).
 2. Add Gmail filters matching your bank/card/broker senders → **Apply label `bank-alerts`**.
 3. Enable 2-Step Verification and create a **Gmail App Password**.
-4. Put the password in `.env` (e.g. `IMAP_PASS_ALICE=xxxx...`), then in **Sync & Settings → Connect IMAP Mailbox** set `Folder/Label` to `bank-alerts` and `Password Env Var` to `IMAP_PASS_ALICE`.
+4. Put the password in `pass` and map it in `secrets.env` (e.g. `IMAP_PASS_USER1=email/user1_app_password`), then in **Sync & Settings → Connect IMAP Mailbox** set `Folder/Label` to `bank-alerts` and `Password Env Var` to `IMAP_PASS_USER1`. (For a single shared inbox receiving `USER1`, `USER2`, and `JOINT` alerts, use `IMAP_PASS_JOINT` with Ownership = **Joint**—exact last-4 card matching routes each card automatically.)
 
 ## Targeted Push Alerts for Daily Bills
 Each user configures **their own** push channel under **Sync & Settings → My Alert Delivery Channels**:
-- **ntfy.sh** *(easiest)*: install the ntfy app on Android/iOS, subscribe to a private hard-to-guess topic name (e.g. `hearth-alice-9x3k82`), and save it in your profile.
+- **ntfy.sh** *(easiest)*: install the ntfy app on Android/iOS, subscribe to a private hard-to-guess topic name (e.g. `hearth-user1-9x3k82`), and save it in your profile.
 - **Telegram**: create a bot via `@BotFather`, put `TELEGRAM_BOT_TOKEN` in `.env`, and each user saves their own `telegram_chat_id`.
 - **Webhook**: paste any HTTPS endpoint (Home Assistant, Gotify, Slack, etc.).
 

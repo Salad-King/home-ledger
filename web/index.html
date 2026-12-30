@@ -32,21 +32,21 @@
         <p class="muted small">Create your account and optionally your partner's login right away.</p>
         <form id="setup-form" class="form-stack">
           <div class="grid-2">
-            <label>Your Username <input name="username" required placeholder="alice" /></label>
-            <label>Display Name <input name="display_name" placeholder="Alice" /></label>
+            <label>Your Username <input name="username" required placeholder="user1" /></label>
+            <label>Display Name <input name="display_name" placeholder="User 1" /></label>
           </div>
           <div class="grid-2">
-            <label>Your Email <input name="email" type="email" placeholder="alice@gmail.com" /></label>
+            <label>Your Email <input name="email" type="email" placeholder="user1@gmail.com" /></label>
             <label>Password (6+ chars) <input name="password" type="password" required minlength="6" /></label>
           </div>
           <hr class="sep" />
           <p class="muted small"><strong>Partner (optional — can add later)</strong></p>
           <div class="grid-2">
-            <label>Partner Username <input name="partner_username" placeholder="bob" /></label>
-            <label>Display Name <input name="partner_display_name" placeholder="Bob" /></label>
+            <label>Partner Username <input name="partner_username" placeholder="user2" /></label>
+            <label>Display Name <input name="partner_display_name" placeholder="User 2" /></label>
           </div>
           <div class="grid-2">
-            <label>Partner Email <input name="partner_email" type="email" placeholder="bob@gmail.com" /></label>
+            <label>Partner Email <input name="partner_email" type="email" placeholder="user2@gmail.com" /></label>
             <label>Password <input name="partner_password" type="password" minlength="6" /></label>
           </div>
           <button type="submit" class="btn btn-primary">Create Household</button>
@@ -60,11 +60,11 @@
       <div id="login-panel" class="hidden">
         <h2>Sign In</h2>
         <form id="login-form" class="form-stack">
-          <label>Username <input name="username" required autocomplete="username" placeholder="alice" /></label>
+          <label>Username <input name="username" required autocomplete="username" placeholder="user1" /></label>
           <label>Password <input name="password" type="password" required autocomplete="current-password" /></label>
           <button type="submit" class="btn btn-primary">Sign In</button>
         </form>
-        <p id="demo-hint" class="muted small center hidden">Demo logins: <code>alice</code> / <code>bob</code> · password: <code>demo1234</code></p>
+        <p id="demo-hint" class="muted small center hidden">Demo logins: <code>user1</code> / <code>user2</code> · password: <code>demo1234</code></p>
       </div>
     </div>
   </div>
@@ -168,6 +168,9 @@
             <button data-scope="personal" class="filter-pill">My Personal</button>
           </div>
           <div class="toolbar-right">
+            <select id="txn-account-filter" class="month-input" title="Filter by card or account">
+              <option value="">All cards / accounts</option>
+            </select>
             <input id="txn-search" class="search-input" placeholder="Search merchant, category..." />
             <button id="btn-open-add-txn" class="btn btn-primary btn-sm">+ Add Expense</button>
           </div>
@@ -224,11 +227,11 @@
               <summary>+ Connect IMAP Mailbox</summary>
               <form id="mailbox-form" class="form-stack">
                 <div class="grid-2">
-                  <label>Label <input name="label" required placeholder="Alice Gmail Alerts" /></label>
+                  <label>Label <input name="label" required placeholder="User 1 Gmail Alerts" /></label>
                   <label>Scope
                     <select name="owner_type">
                       <option value="personal">Personal (private by default)</option>
-                      <option value="joint">Joint (shared by default)</option>
+                      <option value="joint">Joint (shared inbox — routes by last 4)</option>
                     </select>
                   </label>
                 </div>
@@ -237,11 +240,11 @@
                   <label>Port <input name="imap_port" type="number" value="993" required /></label>
                 </div>
                 <div class="grid-2">
-                  <label>IMAP User/Email <input name="imap_user" required placeholder="alice@gmail.com" /></label>
+                  <label>IMAP User/Email <input name="imap_user" required placeholder="user1@gmail.com" /></label>
                   <label>Folder/Label <input name="folder" value="bank-alerts" /></label>
                 </div>
                 <div class="grid-2">
-                  <label>Password Env Var (recommended) <input name="password_env" placeholder="IMAP_PASS_ALICE" /></label>
+                  <label>Password Env Var (recommended) <input name="password_env" placeholder="IMAP_PASS_USER1" /></label>
                   <label>Or App Password <input name="password_value" type="password" placeholder="Optional if env set" /></label>
                 </div>
                 <button type="submit" class="btn btn-primary btn-sm">Save Mailbox</button>
@@ -255,7 +258,7 @@
             </div>
             <p class="muted small">Daily bill reminders fire strictly for the person assigned to pay the bill.</p>
             <form id="notif-form" class="form-stack">
-              <label>ntfy.sh Topic <input name="ntfy_topic" placeholder="hearth-alice-9x3k" /></label>
+              <label>ntfy.sh Topic <input name="ntfy_topic" placeholder="hearth-user1-9x3k" /></label>
               <label>Telegram Chat ID <input name="telegram_chat_id" placeholder="123456789" /></label>
               <label>Webhook URL <input name="webhook_url" placeholder="https://..." /></label>
               <label>Default Split when Sharing Personal Expense

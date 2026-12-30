@@ -14,8 +14,8 @@ services:
       - OPENROUTER_API_KEY=${OPENROUTER_API_KEY:-}
       - SECRET_KEY=${SECRET_KEY:-}
       - TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN:-}
-      - IMAP_PASS_ALICE=${IMAP_PASS_ALICE:-}
-      - IMAP_PASS_BOB=${IMAP_PASS_BOB:-}
+      - IMAP_PASS_USER1=${IMAP_PASS_USER1:-}
+      - IMAP_PASS_USER2=${IMAP_PASS_USER2:-}
       - IMAP_PASS_JOINT=${IMAP_PASS_JOINT:-}
     volumes:
       - ./data:/data

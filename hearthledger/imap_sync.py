@@ -91,26 +91,40 @@ def _resolve_account_for_email(
     default_owner_user_id: int | None,
     default_owner_type: str,
     currency: str,
+    hint_account_type: str = "bank",
 ) -> dict[str, Any]:
-    """Match an incoming parsed email to an existing account, or auto-create a fallback."""
+    """Match an incoming parsed email to an existing account, or auto-create a fallback.
+
+    When a mailbox is marked 'joint' (e.g. one shared inbox receiving cards for USER1, USER2,
+    and JOINT), exact last-4 identifier matching checks ALL active accounts so `1234` routes
+    to Card A (USER1), `2345` to Card B (USER2), and `9012` to Joint automatically.
+    """
     with db.read() as conn:
         if default_owner_type == "joint":
-            accounts = conn.execute(
-                "SELECT * FROM accounts WHERE is_active = 1 AND owner_type = 'joint'"
+            all_accounts = conn.execute(
+                "SELECT * FROM accounts WHERE is_active = 1"
             ).fetchall()
+            acct_list = [dict(a) for a in all_accounts]
+            # 1. Exact last-4 identifier match across ALL accounts (USER1, USER2, JOINT)
+            if account_identifier:
+                ident = account_identifier.lower()
+                for a in acct_list:
+                    if a.get("identifier") and a["identifier"].lower() == ident:
+                        return a
+            # Restrict non-identifier fallbacks to joint accounts only
+            acct_list = [a for a in acct_list if a["owner_type"] == "joint"]
         else:
             accounts = conn.execute(
                 "SELECT * FROM accounts WHERE is_active = 1 AND (owner_user_id = ? OR owner_type = 'joint')",
                 (default_owner_user_id,),
             ).fetchall()
-
-    acct_list = [dict(a) for a in accounts]
-    # 1. Exact identifier (last 4 digits) match
-    if account_identifier:
-        ident = account_identifier.lower()
-        for a in acct_list:
-            if a.get("identifier") and a["identifier"].lower() == ident:
-                return a
+            acct_list = [dict(a) for a in accounts]
+            # 1. Exact identifier (last 4 digits) match
+            if account_identifier:
+                ident = account_identifier.lower()
+                for a in acct_list:
+                    if a.get("identifier") and a["identifier"].lower() == ident:
+                        return a
 
     # 2. Institution name match (prefers personal when personal mailbox)
     if institution:
@@ -135,17 +149,19 @@ def _resolve_account_for_email(
 
     # 5. Auto-create a clean account so no transaction is silently dropped
     now = utc_now()
-    name_parts = [institution or "Email Account"]
+    name_parts = [institution or ("Card" if hint_account_type == "credit_card" else "Email Account")]
     if account_identifier:
         name_parts.append(account_identifier)
     acct_name = " ".join(name_parts)
+    acct_type = hint_account_type if hint_account_type in ("bank", "credit_card", "investment", "wallet") else "bank"
     with db.write() as conn:
         cur = conn.execute(
             "INSERT INTO accounts(name, institution, account_type, owner_type, owner_user_id, identifier, currency, is_active, created_at) "
-            "VALUES (?, ?, 'bank', ?, ?, ?, ?, 1, ?)",
+            "VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)",
             (
                 acct_name,
                 institution or "",
+                acct_type,
                 default_owner_type,
                 None if default_owner_type == "joint" else default_owner_user_id,
                 account_identifier or "",
@@ -254,8 +270,14 @@ def process_email_message(
 
     if result.kind == "transaction" and result.transaction:
         t = result.transaction
+        low_txt = f"{subject} {body}".lower()
+        hint_type = (
+            "credit_card"
+            if "credit card" in low_txt or "card ending" in low_txt
+            else ("investment" if t.category_type == "investment" else "bank")
+        )
         account = _resolve_account_for_email(
-            db, mailbox, t.account_identifier, t.institution, eff_owner_user_id, eff_owner_type, t.currency
+            db, mailbox, t.account_identifier, t.institution, eff_owner_user_id, eff_owner_type, t.currency, hint_account_type=hint_type
         )
         dedup_hash = compute_txn_dedup_hash(
             account["id"], t.txn_date, t.amount, t.direction, t.merchant, t.reference_id
@@ -314,7 +336,14 @@ def process_email_message(
     assert result.bill is not None
     b = result.bill
     account = _resolve_account_for_email(
-        db, mailbox, b.account_identifier, b.biller_name, eff_owner_user_id, eff_owner_type, b.currency
+        db,
+        mailbox,
+        b.account_identifier,
+        b.biller_name,
+        eff_owner_user_id,
+        eff_owner_type,
+        b.currency,
+        hint_account_type="credit_card" if b.bill_type == "credit_card" else "bank",
     )
     dedup_hash = compute_bill_dedup_hash(b.biller_name, b.account_identifier, b.due_date, b.total_amount_due)
     with db.read() as conn:

@@ -240,7 +240,8 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                     params.extend([like, like, like])
 
                 sql = f"""
-                    SELECT t.*, a.name AS account_name, a.owner_type AS account_owner_type,
+                    SELECT t.*, a.name AS account_name, a.identifier AS account_identifier,
+                           a.owner_type AS account_owner_type,
                            a.account_type, u.display_name AS owner_name
                     FROM transactions t
                     JOIN accounts a ON a.id = t.account_id
@@ -500,7 +501,10 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                 acct_type = str(body.get("account_type") or "bank")
                 if acct_type not in ("bank", "credit_card", "investment", "wallet"):
                     acct_type = "bank"
-                owner_user_id = None if owner_type == "joint" else user["id"]
+                owner_user_id = None
+                if owner_type == "personal":
+                    req_uid = body.get("owner_user_id")
+                    owner_user_id = int(req_uid) if str(req_uid or "").isdigit() else user["id"]
                 with ctx.db.write() as conn:
                     aid = conn.execute(
                         "INSERT INTO accounts(name, institution, account_type, owner_type, owner_user_id, identifier, currency, is_active, created_at) "
@@ -829,6 +833,70 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                     use_llm_fallback=bool(body.get("use_llm_fallback", True)),
                 )
                 self._send_json(200, res)
+                return
+
+            self._send_error(404, "Not found")
+
+        def do_PUT(self) -> None:
+            parsed = urlparse(self.path)
+            path = parsed.path
+            user = self._require_user()
+            if not user:
+                return
+            try:
+                body = self._read_json()
+            except ValueError as exc:
+                self._send_error(400, str(exc))
+                return
+
+            m_acct = re.fullmatch(r"/api/accounts/(\d+)", path)
+            if m_acct:
+                aid = int(m_acct.group(1))
+                with ctx.db.read() as conn:
+                    existing = conn.execute("SELECT * FROM accounts WHERE id = ? AND is_active = 1", (aid,)).fetchone()
+                if not existing or (existing["owner_type"] == "personal" and existing["owner_user_id"] != user["id"]):
+                    self._send_error(404, "Account not found")
+                    return
+                name = str(body.get("name", existing["name"])).strip()
+                if not name:
+                    self._send_error(400, "Account name is required")
+                    return
+                institution = str(body.get("institution", existing["institution"] or "")).strip()
+                identifier = str(body.get("identifier", existing["identifier"] or "")).strip()
+                acct_type = str(body.get("account_type", existing["account_type"]) or "bank")
+                if acct_type not in ("bank", "credit_card", "investment", "wallet"):
+                    acct_type = existing["account_type"]
+                owner_type = str(body.get("owner_type", existing["owner_type"]) or "personal")
+                if owner_type not in ("personal", "joint"):
+                    owner_type = existing["owner_type"]
+                if owner_type == "joint":
+                    owner_user_id = None
+                else:
+                    req_uid = body.get("owner_user_id")
+                    owner_user_id = int(req_uid) if str(req_uid or "").isdigit() else (existing["owner_user_id"] or user["id"])
+                currency = str(body.get("currency", existing["currency"]) or ctx.settings.default_currency).upper()
+                apply_existing = bool(body.get("apply_to_existing", True))
+                now = utc_now()
+                with ctx.db.write() as conn:
+                    conn.execute(
+                        "UPDATE accounts SET name = ?, institution = ?, account_type = ?, owner_type = ?, "
+                        "owner_user_id = ?, identifier = ?, currency = ? WHERE id = ?",
+                        (name, institution, acct_type, owner_type, owner_user_id, identifier, currency, aid),
+                    )
+                    if apply_existing and (
+                        owner_type != existing["owner_type"] or owner_user_id != existing["owner_user_id"]
+                    ):
+                        if owner_type == "joint":
+                            conn.execute(
+                                "UPDATE transactions SET owner_user_id = NULL, is_shared = 1, updated_at = ? WHERE account_id = ?",
+                                (now, aid),
+                            )
+                        else:
+                            conn.execute(
+                                "UPDATE transactions SET owner_user_id = ?, is_shared = 0, shared_by_user_id = NULL, shared_at = NULL, updated_at = ? WHERE account_id = ?",
+                                (owner_user_id, now, aid),
+                            )
+                self._send_json(200, {"ok": True, "id": aid})
                 return
 
             self._send_error(404, "Not found")

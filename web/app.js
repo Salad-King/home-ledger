@@ -6,6 +6,7 @@ const state = {
   currency: "INR",
   month: new Date().toISOString().slice(0, 7),
   txnScope: "all",
+  txnAccountId: "",
   txnQuery: "",
   billStatus: "active",
   tab: "overview",
@@ -206,7 +207,20 @@ async function renderOverview() {
 }
 
 async function renderTransactions() {
+  const acctFilter = $("#txn-account-filter");
+  if (acctFilter) {
+    const prev = state.txnAccountId;
+    acctFilter.innerHTML =
+      `<option value="">All cards / accounts</option>` +
+      state.accounts
+        .map(
+          (a) =>
+            `<option value="${a.id}" ${String(a.id) === String(prev) ? "selected" : ""}>${esc(a.name)}${a.identifier ? ` ••${esc(a.identifier)}` : ""} (${a.owner_type === "joint" ? "Joint" : "Personal"})</option>`
+        )
+        .join("");
+  }
   const qs = new URLSearchParams({ scope: state.txnScope, month: state.month });
+  if (state.txnAccountId) qs.set("account_id", state.txnAccountId);
   if (state.txnQuery) qs.set("q", state.txnQuery);
   const res = await api(`/api/transactions?${qs.toString()}`);
   const items = res.transactions || [];
@@ -223,6 +237,8 @@ async function renderTransactions() {
         : t.is_shared
         ? `<span class="pill pill-shared">Home (${Number(t.home_share_pct)}%)</span>`
         : `<span class="pill pill-private">Private</span>`;
+      const cardLabel = `${esc(t.account_name)}${t.account_identifier ? ` ••${esc(t.account_identifier)}` : ""}`;
+      const cardPill = `<span class="pill pill-private">${t.account_type === "credit_card" ? "Card" : "Acct"}: ${cardLabel}</span>`;
       const typePill =
         t.category_type === "investment"
           ? `<span class="pill pill-inv">Investment</span>`
@@ -239,8 +255,8 @@ async function renderTransactions() {
       return `
       <div class="txn-item">
         <div class="txn-main">
-          <div class="txn-title">${esc(t.merchant)} ${scopePill} ${typePill}</div>
-          <div class="txn-meta">${esc(t.txn_date)} · ${esc(t.account_name)} · ${esc(t.category)}${t.description && t.description !== t.merchant ? ` · ${esc(t.description)}` : ""}</div>
+          <div class="txn-title">${esc(t.merchant)} ${scopePill} ${cardPill} ${typePill}</div>
+          <div class="txn-meta">${esc(t.txn_date)} · ${cardLabel} · ${esc(t.category)}${t.description && t.description !== t.merchant ? ` · ${esc(t.description)}` : ""}</div>
         </div>
         <div class="txn-right">
           <div class="txn-amt ${amtClass}">${sign}${money(t.amount, t.currency)}</div>
@@ -455,23 +471,100 @@ async function renderBills() {
 async function renderAccounts() {
   const data = await api(`/api/dashboard?month=${encodeURIComponent(state.month)}`);
   state.accounts = data.accounts || [];
+  const userMap = Object.fromEntries(state.users.map((u) => [u.id, u.display_name || u.username]));
   $("#accounts-grid").innerHTML = state.accounts
     .map(
-      (a) => `
+      (a) => {
+        const ownerLabel = a.owner_type === "joint" ? "Joint" : (userMap[a.owner_user_id] || "Personal");
+        return `
       <div class="acct-card">
         <div class="card-head" style="margin-bottom:6px">
           <h4>${esc(a.name)}</h4>
-          <span class="pill ${a.owner_type === "joint" ? "pill-shared" : "pill-private"}">${a.owner_type === "joint" ? "Joint" : "Personal"}</span>
+          <span class="pill ${a.owner_type === "joint" ? "pill-shared" : "pill-private"}">${esc(ownerLabel)}</span>
         </div>
-        <div class="muted small">${esc(a.institution || a.account_type)} · ${esc(a.account_type)}${a.identifier ? ` · ••${esc(a.identifier)}` : ""}</div>
+        <div class="muted small">${esc(a.institution || a.account_type)} · ${esc(a.account_type)}${a.identifier ? ` · <strong>••${esc(a.identifier)}</strong>` : " · no last-4 set"}</div>
         <div style="margin-top:10px">
           <div class="kv-row"><span>Spends (${esc(state.month)})</span><strong>${money(a.spends, a.currency)}</strong></div>
           <div class="kv-row"><span>Investments</span><strong>${money(a.investments, a.currency)}</strong></div>
           <div class="kv-row"><span>Income</span><strong>${money(a.income, a.currency)}</strong></div>
         </div>
-      </div>`
+        <div style="margin-top:10px;display:flex;justify-content:flex-end">
+          <button class="btn btn-ghost btn-sm" data-edit-acct="${a.id}">Edit Name / Owner / Last-4</button>
+        </div>
+      </div>`;
+      }
     )
     .join("");
+  $$("[data-edit-acct]").forEach((btn) => {
+    btn.onclick = () => openEditAccountModal(Number(btn.dataset.editAcct));
+  });
+}
+
+function openEditAccountModal(acctId) {
+  const a = state.accounts.find((x) => x.id === acctId);
+  if (!a) return;
+  const currentOwnerVal = a.owner_type === "joint" ? "joint" : `user:${a.owner_user_id}`;
+  const ownerOptions =
+    `<option value="joint" ${currentOwnerVal === "joint" ? "selected" : ""}>Joint (shared by default)</option>` +
+    state.users
+      .map(
+        (u) =>
+          `<option value="user:${u.id}" ${currentOwnerVal === `user:${u.id}` ? "selected" : ""}>Personal — ${esc(u.display_name || u.username)}</option>`
+      )
+      .join("");
+  openModal(
+    `Edit Account / Card`,
+    `<form id="edit-acct-form" class="form-stack">
+       <label>Custom Card / Account Name <input name="name" required value="${esc(a.name)}" placeholder="Card A" /></label>
+       <div class="grid-2">
+         <label>Institution <input name="institution" value="${esc(a.institution || "")}" placeholder="HDFC Bank" /></label>
+         <label>Last 4 Digits / ID <input name="identifier" value="${esc(a.identifier || "")}" placeholder="1234" /></label>
+       </div>
+       <div class="grid-2">
+         <label>Type
+           <select name="account_type">
+             <option value="bank" ${a.account_type === "bank" ? "selected" : ""}>Bank Account</option>
+             <option value="credit_card" ${a.account_type === "credit_card" ? "selected" : ""}>Credit Card</option>
+             <option value="investment" ${a.account_type === "investment" ? "selected" : ""}>Investment / Demat</option>
+             <option value="wallet" ${a.account_type === "wallet" ? "selected" : ""}>Wallet</option>
+           </select>
+         </label>
+         <label>Ownership
+           <select name="owner_choice">${ownerOptions}</select>
+         </label>
+       </div>
+       <label style="flex-direction:row;align-items:center;gap:8px;">
+         <input name="apply_to_existing" type="checkbox" checked style="width:auto" />
+         Update ownership &amp; default visibility on existing transactions for this card
+       </label>
+       <div class="row-actions">
+         <button type="button" class="btn btn-ghost" onclick="closeModal()">Cancel</button>
+         <button type="submit" class="btn btn-primary">Save Changes</button>
+       </div>
+     </form>`
+  );
+  $("#edit-acct-form").onsubmit = async (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    const choice = String(fd.get("owner_choice") || "joint");
+    const isJoint = choice === "joint";
+    await api(`/api/accounts/${acctId}`, {
+      method: "PUT",
+      body: {
+        name: fd.get("name"),
+        institution: fd.get("institution"),
+        identifier: fd.get("identifier"),
+        account_type: fd.get("account_type"),
+        owner_type: isJoint ? "joint" : "personal",
+        owner_user_id: isJoint ? null : Number(choice.replace("user:", "")),
+        apply_to_existing: fd.get("apply_to_existing") === "on",
+      },
+    });
+    closeModal();
+    toast("Account updated");
+    await loadCoreData();
+    await renderAccounts();
+  };
 }
 
 async function renderSettings() {
@@ -573,7 +666,7 @@ function wireEvents() {
   // Setup & Login
   $("#btn-seed-demo").onclick = async () => {
     await api("/api/demo/seed", { method: "POST" });
-    toast("Demo household loaded! Log in as alice or bob (password: demo1234)");
+    toast("Demo household loaded! Log in as user1 or user2 (password: demo1234)");
     await checkAuth();
     $("#demo-hint").classList.remove("hidden");
   };
@@ -608,6 +701,10 @@ function wireEvents() {
     };
   });
   let searchTimer = null;
+  $("#txn-account-filter").onchange = (e) => {
+    state.txnAccountId = e.target.value || "";
+    renderTransactions();
+  };
   $("#txn-search").oninput = (e) => {
     clearTimeout(searchTimer);
     searchTimer = setTimeout(() => {
@@ -744,13 +841,20 @@ function wireEvents() {
 
   // Add account
   $("#btn-open-add-acct").onclick = () => {
+    const ownerOptions =
+      state.users
+        .map(
+          (u) =>
+            `<option value="user:${u.id}" ${u.id === state.user?.id ? "selected" : ""}>Personal — ${esc(u.display_name || u.username)}</option>`
+        )
+        .join("") + `<option value="joint">Joint (shared by default)</option>`;
     openModal(
-      "Add Account",
+      "Add Account / Card",
       `<form id="add-acct-form" class="form-stack">
-         <label>Account Name <input name="name" required placeholder="HDFC Regalia CC" /></label>
+         <label>Custom Card / Account Name <input name="name" required placeholder="Card A" /></label>
          <div class="grid-2">
            <label>Institution <input name="institution" placeholder="HDFC Bank" /></label>
-           <label>Last 4 / Identifier <input name="identifier" placeholder="4321" /></label>
+           <label>Last 4 / Identifier <input name="identifier" placeholder="1234" /></label>
          </div>
          <div class="grid-2">
            <label>Type
@@ -762,10 +866,7 @@ function wireEvents() {
              </select>
            </label>
            <label>Ownership
-             <select name="owner_type">
-               <option value="personal">Personal (private by default)</option>
-               <option value="joint">Joint (shared by default)</option>
-             </select>
+             <select name="owner_choice">${ownerOptions}</select>
            </label>
          </div>
          <div class="row-actions">
@@ -777,7 +878,19 @@ function wireEvents() {
     $("#add-acct-form").onsubmit = async (e) => {
       e.preventDefault();
       const fd = new FormData(e.target);
-      await api("/api/accounts", { method: "POST", body: Object.fromEntries(fd.entries()) });
+      const choice = String(fd.get("owner_choice") || "joint");
+      const isJoint = choice === "joint";
+      await api("/api/accounts", {
+        method: "POST",
+        body: {
+          name: fd.get("name"),
+          institution: fd.get("institution"),
+          identifier: fd.get("identifier"),
+          account_type: fd.get("account_type"),
+          owner_type: isJoint ? "joint" : "personal",
+          owner_user_id: isJoint ? null : Number(choice.replace("user:", "")),
+        },
+      });
       closeModal();
       toast("Account created");
       await loadCoreData();

@@ -61,7 +61,7 @@ def match_transaction_to_bills(
     matched: list[dict[str, Any]] = []
 
     for bill in candidates:
-        # Respect ownership: don't match Alice's private bill against Bob's private txn
+        # Respect ownership: don't match USER1's private bill against USER2's private txn
         if not bill["is_shared"] and bill["assigned_to_user_id"] and txn["owner_user_id"]:
             if bill["assigned_to_user_id"] != txn["owner_user_id"]:
                 continue

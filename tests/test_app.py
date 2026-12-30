@@ -77,7 +77,7 @@ class TestParser(unittest.TestCase):
             "statements@hdfcbank.net",
             "HDFC Credit Card Statement - Payment Reminder",
             (
-                "Statement for card ending XX4321.\n"
+                "Statement for card ending XX1234.\n"
                 "Minimum Amount Due: Rs. 1,245.00\n"
                 "Total Amount Due: Rs. 24,850.00\n"
                 "Payment Due Date: 15-01-2027\n"
@@ -88,7 +88,7 @@ class TestParser(unittest.TestCase):
         self.assertEqual(res.bill.total_amount_due, 24850.0)
         self.assertEqual(res.bill.minimum_amount_due, 1245.0)
         self.assertEqual(res.bill.due_date, "2027-01-15")
-        self.assertEqual(res.bill.account_identifier, "4321")
+        self.assertEqual(res.bill.account_identifier, "1234")
 
     def test_bill_with_only_minimum_due_never_uses_minimum_as_total(self):
         res = parse_email_regex(
@@ -183,23 +183,23 @@ class TestOpenRouterFallbackAndBilling(unittest.TestCase):
             seed_demo_data(db, settings)
 
             with db.read() as conn:
-                alice = conn.execute("SELECT id FROM users WHERE username = 'alice'").fetchone()
-                bob = conn.execute("SELECT id FROM users WHERE username = 'bob'").fetchone()
-                # Alice's Regalia CC starts partial (1245 min paid of 24850 total)
-                regalia = conn.execute("SELECT * FROM bills WHERE biller_name = 'HDFC Regalia CC 4321'").fetchone()
-                self.assertEqual(regalia["status"], "partial")
-                self.assertEqual(regalia["assigned_to_user_id"], alice["id"])
+                user1 = conn.execute("SELECT id FROM users WHERE username = 'user1'").fetchone()
+                user2 = conn.execute("SELECT id FROM users WHERE username = 'user2'").fetchone()
+                # User 1's Card A starts partial (1245 min paid of 24850 total)
+                card_a = conn.execute("SELECT * FROM bills WHERE biller_name = 'Card A 1234'").fetchone()
+                self.assertEqual(card_a["status"], "partial")
+                self.assertEqual(card_a["assigned_to_user_id"], user1["id"])
 
-            # Clear alert date and simulate next day — Alice MUST get alerted, Bob MUST NOT get Alice's private bill alert
+            # Clear alert date and simulate next day — user1 MUST get alerted
             next_day = (date.today() + timedelta(days=1)).isoformat()
             with patch("hearthledger.billing.deliver_user_alert", return_value="sent") as mock_push:
                 sent = run_daily_bill_reminders(db, settings, force=True, today_str=next_day)
             alerted_bill_ids = {s["bill_id"] for s in sent}
-            self.assertIn(regalia["id"], alerted_bill_ids)
+            self.assertIn(card_a["id"], alerted_bill_ids)
             pushed_user_ids = {call.args[0]["id"] for call in mock_push.call_args_list}
-            # Both alice (regalia) and bob (bescom + millennia) get their OWN alerts
-            self.assertIn(alice["id"], pushed_user_ids)
-            self.assertIn(bob["id"], pushed_user_ids)
+            # Both user1 (Card A) and user2 (BESCOM + Card B) get their OWN alerts
+            self.assertIn(user1["id"], pushed_user_ids)
+            self.assertIn(user2["id"], pushed_user_ids)
 
             # Now pay another Rs 2,000 (still below remaining 23,605!) — MUST stay partial!
             res_partial = process_email_message(
@@ -207,10 +207,10 @@ class TestOpenRouterFallbackAndBilling(unittest.TestCase):
                 settings,
                 sender="alerts@hdfcbank.net",
                 subject="Credit Card Payment Received",
-                body="Thank you for your payment of Rs. 2,000.00 towards HDFC Credit Card ending XX4321 on " + date.today().isoformat(),
+                body="Thank you for your payment of Rs. 2,000.00 towards HDFC Credit Card ending XX1234 on " + date.today().isoformat(),
                 received_at=date.today().isoformat(),
                 owner_type="personal",
-                owner_user_id=alice["id"],
+                owner_user_id=user1["id"],
             )
             self.assertEqual(res_partial["status"], "parsed_txn")
             self.assertEqual(res_partial["matched_bills"][0]["status"], "partial")
@@ -221,16 +221,58 @@ class TestOpenRouterFallbackAndBilling(unittest.TestCase):
                 settings,
                 sender="alerts@hdfcbank.net",
                 subject="Credit Card Payment Received",
-                body="Thank you for your payment of Rs. 21,605.00 towards HDFC Credit Card ending XX4321 Ref UTR99887766 on " + date.today().isoformat(),
+                body="Thank you for your payment of Rs. 21,605.00 towards HDFC Credit Card ending XX1234 Ref UTR99887766 on " + date.today().isoformat(),
                 received_at=date.today().isoformat(),
                 owner_type="personal",
-                owner_user_id=alice["id"],
+                owner_user_id=user1["id"],
             )
             self.assertEqual(res_full["matched_bills"][0]["status"], "paid")
 
             day_after = (date.today() + timedelta(days=2)).isoformat()
             sent_after = run_daily_bill_reminders(db, settings, force=True, today_str=day_after)
-            self.assertNotIn(regalia["id"], {s["bill_id"] for s in sent_after})
+            self.assertNotIn(card_a["id"], {s["bill_id"] for s in sent_after})
+            db.close()
+
+    def test_shared_inbox_routes_by_last_4_digits(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            settings = _make_settings(tmp)
+            settings.openrouter_api_key = ""
+            db = Database(settings.db_path)
+            seed_demo_data(db, settings)
+
+            # A single 'joint' inbox receives Card A (1234 -> user1), Card B (2345 -> user2), and Joint (9012 -> joint)
+            r1 = process_email_message(
+                db, settings,
+                sender="alerts@hdfcbank.net",
+                subject="Credit Card Alert",
+                body="Rs. 500.00 debited on HDFC Credit Card XX1234 at Cafe on " + date.today().isoformat(),
+                received_at=date.today().isoformat(),
+                owner_type="joint",
+            )
+            r2 = process_email_message(
+                db, settings,
+                sender="alerts@hdfcbank.net",
+                subject="Credit Card Alert",
+                body="Rs. 700.00 debited on HDFC Credit Card XX2345 at Books on " + date.today().isoformat(),
+                received_at=date.today().isoformat(),
+                owner_type="joint",
+            )
+            r3 = process_email_message(
+                db, settings,
+                sender="alerts@hdfcbank.net",
+                subject="Account Alert",
+                body="Rs. 900.00 debited from A/c XX9012 at Grocery on " + date.today().isoformat(),
+                received_at=date.today().isoformat(),
+                owner_type="joint",
+            )
+            with db.read() as conn:
+                t1 = conn.execute("SELECT a.name, t.is_shared FROM transactions t JOIN accounts a ON a.id = t.account_id WHERE t.id = ?", (r1["transaction_id"],)).fetchone()
+                t2 = conn.execute("SELECT a.name, t.is_shared FROM transactions t JOIN accounts a ON a.id = t.account_id WHERE t.id = ?", (r2["transaction_id"],)).fetchone()
+                t3 = conn.execute("SELECT a.name, t.is_shared FROM transactions t JOIN accounts a ON a.id = t.account_id WHERE t.id = ?", (r3["transaction_id"],)).fetchone()
+            self.assertEqual((t1["name"], t1["is_shared"]), ("Card A", 0))
+            self.assertEqual((t2["name"], t2["is_shared"]), ("Card B", 0))
+            self.assertEqual((t3["name"], t3["is_shared"]), ("Joint Household", 1))
             db.close()
 
 
@@ -269,53 +311,73 @@ class TestEndToEndAPIAndPrivacy(unittest.TestCase):
 
     def test_privacy_isolation_share_toggle_and_bill_silence(self):
         # Login both users
-        st, a_login = self._req("POST", "/api/auth/login", {"username": "alice", "password": "demo1234"})
+        st, u1_login = self._req("POST", "/api/auth/login", {"username": "user1", "password": "demo1234"})
         self.assertEqual(st, 200)
-        alice_tok = a_login["token"]
+        u1_tok = u1_login["token"]
 
-        st, b_login = self._req("POST", "/api/auth/login", {"username": "bob", "password": "demo1234"})
+        st, u2_login = self._req("POST", "/api/auth/login", {"username": "user2", "password": "demo1234"})
         self.assertEqual(st, 200)
-        bob_tok = b_login["token"]
+        u2_tok = u2_login["token"]
 
-        # Bob must NOT see Alice's private Myntra transaction or private Regalia bill
-        _, bob_txns = self._req("GET", "/api/transactions?scope=all", token=bob_tok)
-        merchants_bob = [t["merchant"] for t in bob_txns["transactions"]]
-        self.assertNotIn("Myntra", merchants_bob)
-        self.assertIn("BigBasket", merchants_bob)  # joint is visible by default!
-        self.assertIn("Blinkit", merchants_bob)    # alice shared -> visible!
+        # user2 must NOT see user1's private Myntra transaction or private Card A bill
+        _, u2_txns = self._req("GET", "/api/transactions?scope=all", token=u2_tok)
+        merchants_u2 = [t["merchant"] for t in u2_txns["transactions"]]
+        self.assertNotIn("Myntra", merchants_u2)
+        self.assertIn("BigBasket", merchants_u2)  # joint is visible by default!
+        self.assertIn("Blinkit", merchants_u2)    # user1 shared -> visible!
+        # Transaction responses include account_identifier so UI clearly shows Card A ••1234 / Card B ••2345
+        blinkit = next(t for t in u2_txns["transactions"] if t["merchant"] == "Blinkit")
+        self.assertEqual((blinkit["account_name"], blinkit["account_identifier"]), ("Card A", "1234"))
 
-        _, bob_bills = self._req("GET", "/api/bills?status=all", token=bob_tok)
-        bill_names_bob = [b["biller_name"] for b in bob_bills["bills"]]
-        self.assertNotIn("HDFC Regalia CC 4321", bill_names_bob)
-        self.assertIn("BESCOM Electricity", bill_names_bob)
+        _, u2_bills = self._req("GET", "/api/bills?status=all", token=u2_tok)
+        bill_names_u2 = [b["biller_name"] for b in u2_bills["bills"]]
+        self.assertNotIn("Card A 1234", bill_names_u2)
+        self.assertIn("BESCOM Electricity", bill_names_u2)
 
-        # Find Alice's private Myntra txn and verify Bob cannot toggle it
-        _, alice_txns = self._req("GET", "/api/transactions?scope=personal", token=alice_tok)
-        myntra = next(t for t in alice_txns["transactions"] if t["merchant"] == "Myntra")
-        st_unauth, _ = self._req("POST", f"/api/transactions/{myntra['id']}/share", {"is_shared": True}, token=bob_tok)
+        # Find user1's private Myntra txn and verify user2 cannot toggle it
+        _, u1_txns = self._req("GET", "/api/transactions?scope=personal", token=u1_tok)
+        myntra = next(t for t in u1_txns["transactions"] if t["merchant"] == "Myntra")
+        st_unauth, _ = self._req("POST", f"/api/transactions/{myntra['id']}/share", {"is_shared": True}, token=u2_tok)
         self.assertEqual(st_unauth, 404)
 
-        # Alice toggles Myntra -> Home Expense -> Bob immediately sees it & Home total increases!
-        _, dash_before = self._req("GET", "/api/dashboard", token=bob_tok)
-        st_ok, _ = self._req("POST", f"/api/transactions/{myntra['id']}/share", {"is_shared": True, "home_share_pct": 100}, token=alice_tok)
+        # user1 toggles Myntra -> Home Expense -> user2 immediately sees it & Home total increases!
+        _, dash_before = self._req("GET", "/api/dashboard", token=u2_tok)
+        st_ok, _ = self._req("POST", f"/api/transactions/{myntra['id']}/share", {"is_shared": True, "home_share_pct": 100}, token=u1_tok)
         self.assertEqual(st_ok, 200)
-        _, dash_after = self._req("GET", "/api/dashboard", token=bob_tok)
+        _, dash_after = self._req("GET", "/api/dashboard", token=u2_tok)
         self.assertAlmostEqual(
             dash_after["home"]["total_expenses"] - dash_before["home"]["total_expenses"],
             myntra["amount"],
             places=2,
         )
 
-        # Silence Bob's BESCOM bill -> reminders skip it
-        bescom = next(b for b in bob_bills["bills"] if b["biller_name"] == "BESCOM Electricity")
-        st_sil, _ = self._req("POST", f"/api/bills/{bescom['id']}/silence", {"mode": "forever"}, token=bob_tok)
+        # user1 renames Card A (1234) and confirms transactions reflect the new name immediately
+        _, u1_accts = self._req("GET", "/api/accounts", token=u1_tok)
+        card_a = next(a for a in u1_accts["accounts"] if a["identifier"] == "1234")
+        st_put, _ = self._req(
+            "PUT",
+            f"/api/accounts/{card_a['id']}",
+            {"name": "Travel Card A", "identifier": "1234", "account_type": "credit_card", "owner_type": "personal"},
+            token=u1_tok,
+        )
+        self.assertEqual(st_put, 200)
+        _, u1_txns_after = self._req("GET", f"/api/transactions?account_id={card_a['id']}", token=u1_tok)
+        self.assertTrue(all(t["account_name"] == "Travel Card A" for t in u1_txns_after["transactions"]))
+
+        # user2 CANNOT edit user1's private card
+        st_deny, _ = self._req("PUT", f"/api/accounts/{card_a['id']}", {"name": "Hacked"}, token=u2_tok)
+        self.assertEqual(st_deny, 404)
+
+        # Silence user2's BESCOM bill -> reminders skip it
+        bescom = next(b for b in u2_bills["bills"] if b["biller_name"] == "BESCOM Electricity")
+        st_sil, _ = self._req("POST", f"/api/bills/{bescom['id']}/silence", {"mode": "forever"}, token=u2_tok)
         self.assertEqual(st_sil, 200)
-        _, rem_res = self._req("POST", "/api/bills/run-reminders", {"force": True}, token=bob_tok)
+        _, rem_res = self._req("POST", "/api/bills/run-reminders", {"force": True}, token=u2_tok)
         self.assertNotIn(bescom["id"], {s["bill_id"] for s in rem_res["sent"]})
 
         # Unsilence -> reminder fires again
-        self._req("POST", f"/api/bills/{bescom['id']}/unsilence", {}, token=bob_tok)
-        _, rem_res2 = self._req("POST", "/api/bills/run-reminders", {"force": True}, token=bob_tok)
+        self._req("POST", f"/api/bills/{bescom['id']}/unsilence", {}, token=u2_tok)
+        _, rem_res2 = self._req("POST", "/api/bills/run-reminders", {"force": True}, token=u2_tok)
         self.assertIn(bescom["id"], {s["bill_id"] for s in rem_res2["sent"]})
 
         # PWA assets served cleanly
