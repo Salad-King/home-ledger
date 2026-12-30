@@ -62,6 +62,18 @@ class TestParser(unittest.TestCase):
         self.assertEqual(res.transaction.reference_id, "UTR123456789")
         self.assertEqual(res.transaction.txn_date, "2026-12-28")
 
+    def test_sbi_card_ignores_inform_you_that_preamble(self):
+        res = parse_email_regex(
+            "onlinesbicard@sbicard.com",
+            "Transaction Alert from SBI Card",
+            "Dear Cardholder, We wish to inform you that Rs.5,000.00 spent on SBI Credit Card ending 4359 at HOTEL THE FAME on 16-01-2024.",
+        )
+        self.assertEqual(res.kind, "transaction")
+        assert res.transaction is not None
+        self.assertEqual(res.transaction.amount, 5000.0)
+        self.assertEqual(res.transaction.merchant, "HOTEL THE FAME")
+        self.assertEqual(res.transaction.account_identifier, "4359")
+
     def test_investment_sip(self):
         res = parse_email_regex(
             "alerts@zerodha.com",

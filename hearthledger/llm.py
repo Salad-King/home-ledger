@@ -340,6 +340,7 @@ JSON schema:
 {
   "verdict": "pass" | "fail",
   "reason": "brief 1-sentence reason",
+  "suggested_regex_update": "If verdict is fail, explain which regex field needs updating and provide a corrected Python regex pattern (group 1 = value). Null if pass.",
   "corrected": null | {
     "kind": "transaction" | "bill" | "skip",
     "reason": "if skip",
@@ -556,12 +557,13 @@ def judge_parse_with_openrouter(
         f"Regex extraction to audit:\n{json.dumps(extracted, indent=2)}"
     )
     data, model_used, tokens, err = _openrouter_chat_json(
-        settings, JUDGE_PROMPT, user_prompt, model_override=model_override, max_tokens=550
+        settings, JUDGE_PROMPT, user_prompt, model_override=model_override, max_tokens=1000
     )
     if err or not data:
         return {
             "verdict": "skipped",
             "reason": err or "judge_no_response",
+            "suggested_regex_update": "",
             "corrected": None,
             "llm_model": model_used,
             "llm_tokens": tokens,
@@ -579,6 +581,7 @@ def judge_parse_with_openrouter(
     return {
         "verdict": verdict,
         "reason": str(data.get("reason") or "")[:240],
+        "suggested_regex_update": str(data.get("suggested_regex_update") or "")[:360],
         "corrected": corrected_res,
         "llm_model": model_used,
         "llm_tokens": tokens,

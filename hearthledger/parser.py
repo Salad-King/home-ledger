@@ -124,12 +124,19 @@ REF_ID_RE = re.compile(
 )
 
 MERCHANT_RES = [
+    re.compile(r"(?:merchant|payee|beneficiary|biller)\s*[:\-]\s*([^\n,;]{2,48})", re.IGNORECASE),
     re.compile(
-        r"(?:\bat\b|\bto\b|\btowards\b|\binfo\s*:\s*|\bvpa\s*)\s+([A-Za-z0-9][A-Za-z0-9\s&\.\-_@\/]{1,42}?)"
+        r"\bat\s+([A-Za-z0-9][A-Za-z0-9\s&\.\-_@\/]{1,42}?)"
+        r"(?=\s+(?:on|via|ref|utr|avl|avail|if\s+not|for\s+any|dated|using|from)\b|[\.,;\n]|$)",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?:\bto\b|\btowards\b|\binfo\s*:\s*|\bvpa\s*)\s+"
+        r"(?!(?:inform|update|notify|confirm|let|advise|remind|your|the|a/c|account|card|check|view|pay|manage)\b)"
+        r"([A-Za-z0-9][A-Za-z0-9\s&\.\-_@\/]{1,42}?)"
         r"(?=\s+(?:on|via|ref|utr|avl|avail|if\s+not|for\s+any|dated|using)\b|[\.,;\n]|$)",
         re.IGNORECASE,
     ),
-    re.compile(r"(?:merchant|payee|beneficiary|biller)\s*[:\-]\s*([^\n,;]{2,48})", re.IGNORECASE),
 ]
 
 DEBIT_RE = re.compile(

@@ -243,6 +243,7 @@ def process_email_message(
 
     judge_verdict = ""
     judge_reason = ""
+    judge_suggested_regex = ""
     judge_model = ""
     judge_tokens = 0
     judge_date = ""
@@ -293,6 +294,9 @@ def process_email_message(
             )
             judge_verdict = j["verdict"]
             judge_reason = j["reason"] or reason_sched
+            judge_suggested_regex = j.get("suggested_regex_update") or ""
+            if judge_suggested_regex and judge_verdict == "fail":
+                judge_reason = f"{judge_reason} | Regex update: {judge_suggested_regex}"[:240]
             judge_model = j["llm_model"]
             judge_tokens = int(j["llm_tokens"] or 0)
             if judge_verdict in ("pass", "fail"):
@@ -340,6 +344,7 @@ def process_email_message(
             "judge": {
                 "verdict": judge_verdict,
                 "reason": judge_reason,
+                "suggested_regex_update": judge_suggested_regex,
                 "model": judge_model,
                 "tokens": judge_tokens,
             }
@@ -675,6 +680,11 @@ def sync_mailbox(db: Database, settings: Settings, mailbox_id: int) -> dict[str,
             except Exception as email_exc:
                 logger.warning("Failed processing email UID %s in %s: %s", uid, mailbox["label"], email_exc)
                 summary["failed"] += 1
+            with db.write() as conn:
+                conn.execute(
+                    "UPDATE mailboxes SET last_uid = ?, last_error = '' WHERE id = ?",
+                    (max_uid, mailbox_id),
+                )
 
         with db.write() as conn:
             conn.execute(
@@ -781,7 +791,7 @@ def preview_mailbox_emails(
             msg = email.message_from_bytes(raw_bytes)
             sender = _decode_mime(msg.get("From"))
             subject = _decode_mime(msg.get("Subject"))
-            msg_id = (msg.get("Message-ID") or "").strip()
+            msg_id = str(msg.get("Message-ID") or "").strip()
             received_at = ""
             if msg.get("Date"):
                 try:
