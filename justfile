@@ -43,3 +43,13 @@ status:
 # Run unit and end-to-end API tests
 test:
     python3 -m unittest discover -s tests -v
+
+# Regex-only dry run against IMAP mailboxes (zero LLM cost, DB untouched) to estimate tokens & bandwidth
+dry-run *args="--max-emails 100":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    while IFS='=' read -r var path || [[ -n "$var" ]]; do
+      [[ -z "$var" || "$var" == \#* || -z "$path" ]] && continue
+      export "$var"="$(pass show "$path")"
+    done < secrets.env
+    python3 scripts/dry_run_estimate.py {{args}}
