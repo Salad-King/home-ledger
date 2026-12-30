@@ -32,6 +32,9 @@ CRITICAL RULE FOR "bill":
 - NEVER put the minimum amount due in "total_amount_due". Put minimum due separately in "minimum_amount_due" (or null).
 - If the email only mentions a minimum due and no total due, return {"kind": "skip", "reason": "missing_total_due"}.
 
+CRITICAL RULE FOR TRANSFERS:
+- If money is moving between the user's own accounts, to/from a joint account, or between family/household members, ALWAYS set "category_type": "self_transfer" and "category": "Transfer" (NEVER "expense" or "income").
+
 JSON schema:
 {
   "kind": "transaction" | "bill" | "skip",
@@ -295,6 +298,9 @@ Rules:
 - Avoid nested quantifiers (no (.+)* or (a+)+).
 - For "bill": ALWAYS capture TOTAL amount due in "total_amount_due" — NEVER minimum due!
 
+CRITICAL RULE FOR TRANSFERS:
+- If money is moving between the user's own accounts, to/from a joint account, or between family/household members, ALWAYS set "category_type": "self_transfer" and "category": "Transfer" (NEVER "expense" or "income").
+
 JSON schema:
 {
   "name": "Short descriptive rule name, e.g. HDFC UPI Debit",
@@ -335,6 +341,10 @@ Check:
 2. For transactions: is amount, direction (debit/credit), category_type (expense/income/investment/self_transfer/bill_payment), account_identifier (last 4 digits), and merchant accurate?
 3. For bills: is total_amount_due the FULL/TOTAL due (NOT minimum due!) and is due_date accurate?
 4. If the email is noise/OTP/marketing promo and regex wrongly parsed it, verdict MUST be "fail" with corrected kind "skip".
+5. If money is moving between own accounts, joint account, or family/household members, category_type MUST be "self_transfer" (NOT expense or income).
+
+CRITICAL RULE FOR TRANSFERS:
+- If money is moving between the user's own accounts, to/from a joint account, or between family/household members, ALWAYS set "category_type": "self_transfer" and "category": "Transfer" (NEVER "expense" or "income").
 
 JSON schema:
 {

@@ -12,6 +12,7 @@ services:
         required: false
     environment:
       - PORT=8080
+      - TZ=${TZ:-Asia/Kolkata}
       - OPENROUTER_API_KEY=${OPENROUTER_API_KEY:-}
       - SECRET_KEY=${SECRET_KEY:-}
       - TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN:-}
@@ -20,6 +21,7 @@ services:
       - IMAP_PASS_JOINT=${IMAP_PASS_JOINT:-}
     volumes:
       - ./data:/data
+      - /etc/localtime:/etc/localtime:ro
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/api/health', timeout=5)"]
       interval: 30s

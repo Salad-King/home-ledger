@@ -6,17 +6,24 @@ A lightweight, **self-hosted, email-only** family expense, investment, and bill-
 - **Joint vs. Personal privacy:**
   - Joint account transactions are visible to both partners by default.
   - Personal account transactions stay **strictly hidden** from the other person on the server side (`404` on direct access, excluded from aggregates).
-  - One-tap **"Mark as Home"** turns any personal expense into a visible **Home Expense** (100% joint-covered, 50/50 split, or custom %) and updates the **Month-End Reconciliation** card automatically when the joint account runs low.
+  - One-tap **"Mark as Home"** turns any personal expense into a visible **Home Expense** (100% joint-covered, 50/50 split, or exact-amount / custom % split) and updates the **Month-End Reconciliation** card automatically.
 - **Email-only ingestion (works equally for Android & iOS):**
-  - Polls any IMAP mailbox (separate Gmail/Outlook inboxes or a single forwarded inbox) using a dedicated label/folder so your personal emails stay untouched.
-  - Tracks **spends**, **investments/SIPs**, **income**, and **self-transfers** per account (transfers don't inflate spending totals).
-  - Fast offline **regex parser** first + **OpenRouter cheap-LLM fallback** (default `google/gemini-2.5-flash-lite`) only when regex can't parse a finance-looking email. Token usage is logged in Sync & Settings.
-- **Daily payment reminder alerts (TOTAL amount due, never minimum):**
+  - Polls any IMAP mailbox (separate Gmail/Outlook inboxes or a single forwarded inbox) using a dedicated label/folder with optional subject/body filters and `EMAIL_START_DATE` cutoff (default `2026-12-01`).
+  - Tracks **spends**, **investments/SIPs**, **income**, **bill payments**, **self-transfers**, **settlements**, **borrowed**, and **refunded** entries per account.
+  - Automatically deduplicates internal transfers (`same_user`, `cross_user`, `joint`) and bank-to-card payment acknowledgments so payments are counted once.
+  - Fast offline **learned + built-in regex parser** first (autopay tagged, upcoming pre-debit notices skipped), with optional **OpenRouter LLM fallback** and **LLM-as-a-Judge** (both configurable and currently disabled in live DB for 100% local regex-only privacy).
+- **Transaction Stories:**
+  - Group related debits and reimbursements (e.g. *"Buy TV for parents"*) with a searchable transaction linker, net-balance summary, and optional exclusion from monthly dashboard totals.
+- **Daily payment reminders & credit card health:**
   - Extracts `total_amount_due` and stores `minimum_amount_due` separately purely for display.
-  - Paying only the minimum amount due marks the bill **Partial** and **keeps firing daily alerts** for the remaining balance.
-  - Alerts go **strictly to the assigned payer** (`assigned_to_user_id`) via in-app banner/feed and optional `ntfy.sh`, Telegram Bot, or webhook push.
-  - One-tap **Snooze (1d / 3d)**, **Silence**, **Unsilence**, **Mark Total Paid**, or **Reassign payer**.
-  - Auto-matches incoming payment emails against pending bills and stops alerts as soon as cumulative payment clears the total due.
+  - Paying only the minimum due marks the bill **Partial** and **keeps firing daily alerts** until cleared.
+  - Bidirectional auto-matching (`match_all_pending_bills()`), manual **`Mark Paid`** button on credit cards (required date + amount), and recurring CC settlement reminders on the **3rd and 16th** of every month.
+  - Credit card payment-health coloring on Accounts & Overview (`green` ≤15d, `amber` 16–20d, `red` >20d) plus top action banner.
+  - Quiet mobile-first UI with hover-reveal row actions and collapsed alert history / low-attention Settings sections by default.
+
+## Documentation & Specs
+- **[HANDOFF.md](HANDOFF.md)** — concise project state, architecture map, uncommitted changes, and commands for moving to a fresh chat.
+- **[openspec/](openspec/)** — formal OpenSpec (`spec-driven`) behavioral specs across all capabilities (`openspec validate --all --strict`).
 
 ## Quickstart (Local Python — zero installs)
 ```bash
@@ -77,6 +84,9 @@ python3 -m hearthledger serve
 python3 -m hearthledger seed
 python3 -m hearthledger sync-now
 python3 -m hearthledger check-bills --force
+python3 -m hearthledger reset-index          # clears txns/bills/alerts/email_logs, keeps users/accounts/mailboxes/regex_rules
+just dry-run                                # read-only regex coverage & token estimate against IMAP
+openspec validate --all --strict            # validate OpenSpec docs under openspec/
 ```
 
 ## Run tests

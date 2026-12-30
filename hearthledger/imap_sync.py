@@ -6,12 +6,13 @@ import imaplib
 import json
 import logging
 import os
+import threading
 from email.header import decode_header
 from email.message import Message
 from email.utils import parsedate_to_datetime
 from typing import Any
 
-from .billing import format_money, match_transaction_to_bills
+from .billing import format_money, match_all_pending_bills, match_transaction_to_bills
 from .config import Settings
 from .db import Database, local_today, utc_now
 from .judge import (
@@ -26,6 +27,8 @@ from .llm import (
     synthesize_regex_rule_with_openrouter,
 )
 from .notifier import deliver_user_alert
+from .timeline import correlate_single_transaction, get_local_tz, parse_iso_timestamp
+from .transfers import apply_counterparty_transfer_check, reconcile_internal_transfers
 from .parser import (
     ParseResult,
     compute_bill_dedup_hash,
@@ -36,6 +39,32 @@ from .parser import (
 )
 
 logger = logging.getLogger(__name__)
+_MAILBOX_LOCKS: dict[int, threading.Lock] = {}
+_MAILBOX_LOCKS_GUARD = threading.Lock()
+_IMAP_MONTHS = ("", "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+
+
+def _imap_since_date(iso_date: str) -> str:
+    """Convert YYYY-MM-DD -> IMAP DD-Mon-YYYY without relying on OS locale."""
+    try:
+        parts = (iso_date or "").strip().split("-")
+        if len(parts) != 3:
+            return ""
+        y, m, d = int(parts[0]), int(parts[1]), int(parts[2])
+        if 1 <= m <= 12 and 1 <= d <= 31:
+            return f"{d:02d}-{_IMAP_MONTHS[m]}-{y:04d}"
+    except ValueError:
+        pass
+    return ""
+
+
+def _get_mailbox_lock(mailbox_id: int) -> threading.Lock:
+    with _MAILBOX_LOCKS_GUARD:
+        lock = _MAILBOX_LOCKS.get(mailbox_id)
+        if lock is None:
+            lock = threading.Lock()
+            _MAILBOX_LOCKS[mailbox_id] = lock
+        return lock
 
 
 def _decode_mime(value: str | None) -> str:
@@ -220,12 +249,32 @@ def process_email_message(
         f"{sender}|{subject}|{received_at}|{clean_body[:200]}".encode("utf-8")
     ).hexdigest()
 
+    # Ignore emails received before EMAIL_START_DATE (default 2026-12-01)
+    start_date = (settings.email_start_date or "").strip()
+    if not dry_run and start_date and fallback_date and fallback_date < start_date:
+        logger.info(
+            "email_parse mailbox=%s email_ts=%s subject=%r status=skipped reason=before_start_date(%s)",
+            mailbox.get("label") if mailbox else (owner_type or "manual"),
+            received_at or fallback_date,
+            subject[:160],
+            start_date,
+        )
+        return {"status": "skipped", "reason": f"before_start_date:{start_date}"}
+
     if not dry_run:
         with db.read() as conn:
             dup = conn.execute(
                 "SELECT id, status FROM email_logs WHERE message_id = ?", (msg_id,)
             ).fetchone()
             if dup:
+                logger.info(
+                    "email_parse mailbox=%s email_ts=%s subject=%r status=duplicate prev_status=%s log_id=%s",
+                    mailbox.get("label") if mailbox else (owner_type or "manual"),
+                    received_at or fallback_date or "unknown",
+                    subject[:160],
+                    dup["status"],
+                    dup["id"],
+                )
                 return {"status": "duplicate", "email_log_id": dup["id"], "previous_status": dup["status"]}
 
     learned_rules = load_enabled_rules(db)
@@ -250,7 +299,8 @@ def process_email_message(
     learned_rule_info: dict[str, Any] | None = None
 
     # Path A: Regex missed -> LLM fallback + auto-synthesize reusable regex rule
-    if result.kind == "unknown" and use_llm_fallback and settings.openrouter_api_key:
+    llm_fallback_on = db.get_setting("llm_fallback_enabled", "1").strip() not in ("0", "false", "no")
+    if result.kind == "unknown" and use_llm_fallback and llm_fallback_on and settings.openrouter_api_key:
         llm_res = parse_email_with_openrouter(
             sender, subject, clean_body, settings, fallback_date=fallback_date, model_override=active_model
         )
@@ -356,6 +406,17 @@ def process_email_message(
             out["transaction"] = result.transaction.__dict__
         if result.bill:
             out["bill"] = result.bill.__dict__
+        logger.info(
+            "email_parse_preview mailbox=%s email_ts=%s subject=%r kind=%s method=%s rule_id=%s judge=%s tokens=%s",
+            mailbox.get("label") if mailbox else (owner_type or "manual"),
+            received_at or fallback_date or "unknown",
+            subject[:160],
+            result.kind,
+            result.parse_method or "none",
+            matched_rule_id or "-",
+            judge_verdict or "-",
+            (result.llm_tokens or 0) + (judge_tokens or 0),
+        )
         return out
 
     now = utc_now()
@@ -370,7 +431,7 @@ def process_email_message(
     def _log_email(status: str, detail: str = "") -> int:
         with db.write() as conn:
             cur = conn.execute(
-                "INSERT INTO email_logs(mailbox_id, message_id, imap_uid, sender, subject, body_preview, received_at, "
+                "INSERT OR IGNORE INTO email_logs(mailbox_id, message_id, imap_uid, sender, subject, body_preview, received_at, "
                 "status, parse_method, matched_rule_id, parsed_json, llm_model, llm_tokens, "
                 "judge_verdict, judge_reason, judge_model, judge_tokens, judge_date, detail, created_at) "
                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -397,7 +458,24 @@ def process_email_message(
                     now,
                 ),
             )
-            return int(cur.lastrowid)
+            if cur.rowcount == 0:
+                existing = conn.execute("SELECT id FROM email_logs WHERE message_id = ?", (msg_id,)).fetchone()
+                log_id = int(existing["id"]) if existing else 0
+            else:
+                log_id = int(cur.lastrowid)
+        logger.info(
+            "email_parse mailbox=%s email_ts=%s subject=%r status=%s method=%s rule_id=%s judge=%s tokens=%s detail=%r",
+            mailbox.get("label") if mailbox else eff_owner_type,
+            received_at or fallback_date or "unknown",
+            subject[:160],
+            status,
+            result.parse_method or "none",
+            matched_rule_id or "-",
+            judge_verdict or "-",
+            (result.llm_tokens or 0) + (judge_tokens or 0),
+            detail[:120],
+        )
+        return log_id
 
     if result.kind == "skip":
         log_id = _log_email("skipped", result.reason)
@@ -409,6 +487,9 @@ def process_email_message(
 
     if result.kind == "transaction" and result.transaction:
         t = result.transaction
+        if start_date and t.txn_date and t.txn_date < start_date:
+            log_id = _log_email("skipped", f"before_start_date:{start_date} (txn {t.txn_date})")
+            return {"status": "skipped", "reason": f"before_start_date:{start_date}", "email_log_id": log_id}
         low_txt = f"{subject} {body}".lower()
         hint_type = (
             "credit_card"
@@ -427,6 +508,13 @@ def process_email_message(
             log_id = _log_email("duplicate", f"Matches transaction #{exists['id']}")
             return {"status": "duplicate", "transaction_id": exists["id"], "email_log_id": log_id}
 
+        txn_time_val = t.txn_time or ""
+        if not txn_time_val and received_at:
+            rp = parse_iso_timestamp(received_at)
+            if rp:
+                from datetime import datetime as _dt
+                txn_time_val = _dt.fromtimestamp(rp[1], tz=get_local_tz()).strftime("%H:%M")
+
         log_id = _log_email("parsed_txn", f"{t.merchant} {t.currency} {t.amount}")
         is_shared = 1 if account["owner_type"] == "joint" else 0
         split_mode = "joint_covered"
@@ -440,7 +528,7 @@ def process_email_message(
                     account["id"],
                     account["owner_user_id"],
                     t.txn_date,
-                    t.txn_time,
+                    txn_time_val,
                     t.amount,
                     t.currency,
                     t.direction,
@@ -461,6 +549,11 @@ def process_email_message(
             txn_id = int(cur.lastrowid)
 
         matched_bills = match_transaction_to_bills(db, txn_id, settings)
+        transfer_hit = apply_counterparty_transfer_check(db, txn_id)
+        transfer_pairs = reconcile_internal_transfers(db)
+        loc_hit = None
+        if account["owner_user_id"]:
+            loc_hit = correlate_single_transaction(db, txn_id, int(account["owner_user_id"]))
         return {
             "status": "parsed_txn",
             "transaction_id": txn_id,
@@ -472,6 +565,9 @@ def process_email_message(
             "judge_reason": judge_reason,
             "learned_rule": learned_rule_info,
             "matched_bills": matched_bills,
+            "marked_transfer": bool(transfer_hit or any(txn_id in (p["debit_txn_id"], p["credit_txn_id"]) for p in transfer_pairs)),
+            "transfer_pairs": transfer_pairs,
+            "location": loc_hit,
             "email_log_id": log_id,
         }
 
@@ -540,6 +636,27 @@ def process_email_message(
             u = conn.execute("SELECT * FROM users WHERE id = ?", (assigned_user_id,)).fetchone()
             target_user = dict(u) if u else None
 
+    # Check if an already-ingested autopay/debit transaction already paid this bill!
+    pre_matched = match_all_pending_bills(db, settings)
+    with db.read() as conn:
+        bill_after = conn.execute("SELECT status FROM bills WHERE id = ?", (bill_id,)).fetchone()
+    if bill_after and bill_after["status"] == "paid":
+        return {
+            "status": "parsed_bill",
+            "bill_id": bill_id,
+            "bill_status": "paid",
+            "matched_existing": pre_matched,
+            "account_id": account["id"],
+            "is_shared": bool(is_shared),
+            "assigned_to_user_id": assigned_user_id,
+            "parse_method": result.parse_method,
+            "matched_rule_id": matched_rule_id,
+            "judge_verdict": judge_verdict,
+            "judge_reason": judge_reason,
+            "learned_rule": learned_rule_info,
+            "email_log_id": log_id,
+        }
+
     if target_user:
         title = f"New Bill: {b.biller_name} ({format_money(b.total_amount_due, b.currency)})"
         msg = (
@@ -574,6 +691,16 @@ def process_email_message(
 
 
 def sync_mailbox(db: Database, settings: Settings, mailbox_id: int) -> dict[str, Any]:
+    lock = _get_mailbox_lock(mailbox_id)
+    if not lock.acquire(blocking=False):
+        return {"ok": True, "mailbox_id": mailbox_id, "skipped_busy": True}
+    try:
+        return _sync_mailbox_locked(db, settings, mailbox_id)
+    finally:
+        lock.release()
+
+
+def _sync_mailbox_locked(db: Database, settings: Settings, mailbox_id: int) -> dict[str, Any]:
     with db.read() as conn:
         row = conn.execute("SELECT * FROM mailboxes WHERE id = ?", (mailbox_id,)).fetchone()
     if not row:
@@ -614,7 +741,13 @@ def sync_mailbox(db: Database, settings: Settings, mailbox_id: int) -> dict[str,
             raise RuntimeError(f"Could not select folder {mailbox['folder']}")
 
         last_uid = int(mailbox.get("last_uid") or 0)
-        criteria = f"UID {last_uid + 1}:*" if last_uid > 0 else "ALL"
+        since_tok = _imap_since_date(settings.email_start_date)
+        search_parts: list[str] = []
+        if last_uid > 0:
+            search_parts.append(f"UID {last_uid + 1}:*")
+        if since_tok:
+            search_parts.append(f"SINCE {since_tok}")
+        criteria = " ".join(search_parts) if search_parts else "ALL"
         status, data = client.uid("search", None, criteria)
         if status != "OK" or not data or not data[0]:
             with db.write() as conn:

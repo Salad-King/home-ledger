@@ -62,6 +62,7 @@ class Settings:
     seed_demo_if_empty: bool
     default_home_split_mode: str
     web_dir: Path
+    email_start_date: str = "2026-12-01"
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -112,4 +113,5 @@ class Settings:
             seed_demo_if_empty=_env_bool("SEED_DEMO_IF_EMPTY", False),
             default_home_split_mode=os.environ.get("DEFAULT_HOME_SPLIT_MODE", "joint_covered"),
             web_dir=web_dir,
+            email_start_date=os.environ.get("EMAIL_START_DATE", "2026-12-01").strip(),
         )

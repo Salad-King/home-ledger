@@ -1,0 +1,36 @@
+schema: spec-driven
+
+context: |
+  HearthLedger (home-ledger) is a self-hosted, email-only family expense,
+  investment, and bill-reminder tracker for two people.
+
+  Tech stack & architecture:
+  - Backend: Python 3.12 stdlib only (ThreadingHTTPServer, sqlite3 WAL, imaplib,
+    urllib.request, scrypt password hashing). Zero external Python dependencies.
+  - Database: SQLite at /data/hearthledger.db (host ./data/hearthledger.db).
+  - Frontend: Vanilla HTML/CSS/JS mobile-first PWA (web/) with service worker
+    cache-busting (?v=N and CACHE_NAME = "hearthledger-vN").
+  - Deployment: Docker Compose exposing host ${HOST_PORT:-3005} -> container 8080,
+    managed via justfile + pass (secrets.env maps ENV_VAR=pass_path into RAM only).
+  - Tests: python3 -m unittest discover -s tests -v (25 tests).
+
+  Key domain & privacy constraints:
+  - Joint accounts and transactions are visible to both household members by default.
+  - Personal accounts and unshared transactions MUST stay strictly hidden from the
+    other user server-side (404 on direct access, excluded from aggregates).
+  - Current live DB runs 100% local regex-only parsing (judge_enabled=0,
+    llm_fallback_enabled=0) per user preference; do not re-enable LLM calls
+    unless explicitly requested.
+  - Never expose raw secrets, tokens, or passwords in code, docs, logs, or commits.
+  - Do not run `git add -A` (local .direnv and user-managed secrets.env live in repo).
+  - Keep docker-compose.yml mapped to ${HOST_PORT:-3005}:8080 (host port 8080 is occupied).
+
+rules:
+  specs:
+    - Use RFC 2119 keywords (SHALL / MUST) in every requirement statement.
+    - Keep every requirement under 500 characters and behavior-focused.
+    - Include at least one testable #### Scenario under every ### Requirement.
+    - Document privacy invariants explicitly for any endpoint exposing user data.
+  tasks:
+    - Bump ?v=N in web/index.html and CACHE_NAME in web/sw.js on any frontend change.
+    - Keep README.md, HANDOFF.md, and openspec/specs/ in sync with code changes.

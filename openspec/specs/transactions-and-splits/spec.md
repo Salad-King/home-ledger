@@ -1,0 +1,51 @@
+# Transactions and Splits Specification
+
+## Purpose
+Support private-to-home expense sharing with exact-amount or percentage splits, customizable transaction types (including refunded, borrowed, and settlement), searchable listings, and accurate month-end reconciliation.
+
+## Requirements
+
+### Requirement: Transaction Categories and Manual Reclassification
+The system SHALL allow owners (or either user for joint rows) to reclassify transactions via `POST /api/transactions/{id}/category-type` into `expense`, `income`, `investment`, `self_transfer`, `settlement`, `borrowed`, `bill_payment`, or `refunded`. Only `expense` debits SHALL count toward genuine spending totals; `refunded`, `borrowed`, `self_transfer`, `settlement`, and `bill_payment` SHALL remain retained in history without inflating spends.
+
+#### Scenario: Mark cancelled order as refunded
+- **GIVEN** a credit card debit transaction for `₹1,41,588.00` was cancelled and refunded without a refund email
+- **WHEN** the owner updates its type to `refunded`
+- **THEN** the transaction stays visible with strikethrough styling and is excluded from monthly expense and home totals
+
+#### Scenario: Mark cross-transfer as borrowed
+- **GIVEN** a transfer between accounts represents borrowed money
+- **WHEN** the owner updates its type to `borrowed`
+- **THEN** its `category_type` and linked `transfer_pair_id` leg (if present) update to `borrowed`, `is_shared` resets to `0`, and its debit sum is surfaced separately as `borrowed_total` instead of genuine spend
+
+### Requirement: Exact-Amount and Percentage Home Share Splits
+The system SHALL allow owners of personal transactions to toggle sharing via `POST /api/transactions/{id}/share` using `joint_covered` (100% Home), `split_50_50`, or `custom` exact `home_share_amount` (with fallback to `home_share_pct`). When `home_share_amount` is set, analytics SHALL use `COALESCE(home_share_amount, amount * home_share_pct / 100.0)` and leave the remainder private.
+
+#### Scenario: Split a single personal purchase by exact amount
+- **GIVEN** User 1 has a personal transaction of `₹5,977.70`
+- **WHEN** User 1 shares it with `split_mode: "custom"` and `home_share_amount: 2500.00`
+- **THEN** `₹2,500.00` counts toward Home Expenses and Month-End Reconciliation, and `₹3,477.70` remains private to User 1
+
+### Requirement: Two-Person Month-End Reconciliation
+The system SHALL calculate each partner's personal-covered Home Expenses plus joint spends on `GET /api/dashboard` and compute the net amount owed between two users as `(p1 - p2) / 2 - settlements_u2_to_u1 + settlements_u1_to_u2`.
+
+#### Scenario: Recorded settlement reduces month-end balance owed
+- **GIVEN** User 1 covered `₹10,000` of personal Home Expenses and User 2 covered `₹0` (User 2 owes `₹5,000`)
+- **WHEN** User 2 marks a `₹3,000` debit to User 1 as `settlement`
+- **THEN** the Month-End Reconciliation updates to show User 2 owes User 1 `₹2,000.00`
+
+### Requirement: Broad Search and Redundant Card-Ack Filtering
+`GET /api/transactions` SHALL match `?q=` against merchant, description, category, amount, date, account name, and last-4 identifier. By default, redundant credit-card payment acknowledgment rows (`transfer_kind = 'card_payment'`, `direction = 'credit'`, `category_type = 'self_transfer'`) SHALL be hidden unless `show_card_acks=1` is passed.
+
+#### Scenario: Search by exact amount or card last-4
+- **GIVEN** transactions exist across multiple cards
+- **WHEN** the user queries `GET /api/transactions?q=3823` or `GET /api/transactions?q=5977.7`
+- **THEN** matching visible transactions are returned
+
+### Requirement: Date Dividers and Local Transaction Times
+The Transactions view SHALL group entries under date dividers showing the day label (`Today`, `Yesterday`, or formatted date), transaction count, and daily genuine expense total, sorted newest date and newest time first. `GET /api/transactions` SHALL derive missing `txn_time` values from `email_logs.received_at` converted to the configured local timezone (`TZ`, defaulting to `Asia/Kolkata`), and the UI SHALL display each row's 12-hour local time.
+
+#### Scenario: Email timestamp converted from foreign offset to local time
+- **GIVEN** a transaction has empty `txn_time` and `email_logs.received_at = "2026-12-30T22:02:49+08:00"` with `TZ=Asia/Kolkata`
+- **WHEN** the user requests `GET /api/transactions`
+- **THEN** the response reports `txn_time: "19:32"` and the UI displays `7:32 PM` under the `2026-12-30` date divider

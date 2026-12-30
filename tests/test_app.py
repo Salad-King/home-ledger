@@ -10,13 +10,14 @@ from datetime import date, timedelta
 from pathlib import Path
 from unittest.mock import patch
 
-from hearthledger.billing import run_daily_bill_reminders
+from hearthledger.billing import run_daily_bill_reminders, run_monthly_cc_settlement_reminders
 from hearthledger.config import Settings
 from hearthledger.db import Database
 from hearthledger.demo import seed_demo_data
 from hearthledger.imap_sync import preview_mailbox_emails, process_email_message
 from hearthledger.judge import get_judge_status, should_run_judge
 from hearthledger.parser import email_matches_filters, parse_email_regex
+from hearthledger.transfers import reconcile_internal_transfers
 from hearthledger.server import create_server
 
 
@@ -73,6 +74,37 @@ class TestParser(unittest.TestCase):
         self.assertEqual(res.transaction.amount, 5000.0)
         self.assertEqual(res.transaction.merchant, "HOTEL THE FAME")
         self.assertEqual(res.transaction.account_identifier, "4359")
+
+    def test_autopay_detected_and_predebit_skipped(self):
+        # Completed autopay / e-mandate -> parsed as debit expense tagged [Autopay]
+        res = parse_email_regex(
+            "alerts@axisbank.com",
+            "Autopay executed successfully",
+            "Your Autopay mandate of INR 649.00 for Netflix on card ending XX3823 has been processed on 2026-12-05.",
+        )
+        self.assertEqual(res.kind, "transaction")
+        assert res.transaction is not None
+        self.assertEqual(res.transaction.amount, 649.0)
+        self.assertEqual(res.transaction.direction, "debit")
+        self.assertIn("autopay", res.transaction.description.lower())
+
+        # E-mandate without "autopay" word gets tagged [Autopay]
+        res_si = parse_email_regex(
+            "alerts@axisbank.com",
+            "Standing Instruction executed",
+            "E-Mandate of INR 299.00 for YouTube on card ending XX3823 has been processed on 2026-12-06.",
+        )
+        self.assertEqual(res_si.kind, "transaction")
+        assert res_si.transaction is not None
+        self.assertIn("[Autopay]", res_si.transaction.description)
+
+        # Upcoming pre-debit notice -> NOT recorded as a debit yet
+        pre = parse_email_regex(
+            "alerts@axisbank.com",
+            "Pre-debit notification for Autopay",
+            "INR 649.00 will be debited from your card XX3823 for Netflix on 2026-12-05.",
+        )
+        self.assertNotEqual(pre.kind, "transaction")
 
     def test_investment_sip(self):
         res = parse_email_regex(
@@ -523,6 +555,251 @@ class TestOpenRouterFallbackAndBilling(unittest.TestCase):
             self.assertEqual(res["reason"], "openrouter_empty_or_invalid_json")
             db.close()
 
+    def test_internal_transfers_self_and_cross_user_excluded_from_spend(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            settings = _make_settings(tmp)
+            settings.openrouter_api_key = ""
+            db = Database(settings.db_path)
+            seed_demo_data(db, settings)
+
+            # Pair 1: User 1 Salary (4421) -> User 2 Checking (7788) (cross-user, 1 day settlement lag)
+            r_deb = process_email_message(
+                db, settings,
+                sender="alerts@icicibank.com",
+                subject="Debit Alert",
+                body="Rs. 15,000.00 debited from A/c XX4421 to External Payee on 2026-12-20.",
+                received_at="2026-12-20",
+                owner_type="personal",
+                owner_user_id=1,
+            )
+            r_cred = process_email_message(
+                db, settings,
+                sender="alerts@axisbank.com",
+                subject="Credit Alert",
+                body="Rs. 15,000.00 credited to A/c XX7788 on 2026-12-21.",
+                received_at="2026-12-21",
+                owner_type="personal",
+                owner_user_id=2,
+            )
+            # Same-account refund (debit + credit same account 1234) MUST NOT be marked self_transfer!
+            r_buy = process_email_message(
+                db, settings,
+                sender="alerts@hdfcbank.net",
+                subject="Card Spend",
+                body="Rs. 3,333.00 spent on HDFC Credit Card XX1234 at RefundShop on 2026-12-22.",
+                received_at="2026-12-22",
+                owner_type="personal",
+                owner_user_id=1,
+            )
+            r_ref = process_email_message(
+                db, settings,
+                sender="alerts@hdfcbank.net",
+                subject="Refund Alert",
+                body="Rs. 3,333.00 refunded and credited to HDFC Credit Card XX1234 on 2026-12-22.",
+                received_at="2026-12-22",
+                owner_type="personal",
+                owner_user_id=1,
+            )
+            # One-sided transfer mentioning Joint Household account name (9012)
+            r_joint_move = process_email_message(
+                db, settings,
+                sender="alerts@icicibank.com",
+                subject="Transfer Alert",
+                body="Rs. 8,000.00 debited from A/c XX4421 to Joint Household on 2026-12-23.",
+                received_at="2026-12-23",
+                owner_type="personal",
+                owner_user_id=1,
+            )
+
+            with db.read() as conn:
+                td_row = conn.execute("SELECT category_type, transfer_pair_id FROM transactions WHERE id = ?", (r_deb["transaction_id"],)).fetchone()
+                tc_row = conn.execute("SELECT category_type, transfer_pair_id FROM transactions WHERE id = ?", (r_cred["transaction_id"],)).fetchone()
+                tb_row = conn.execute("SELECT category_type, transfer_pair_id FROM transactions WHERE id = ?", (r_buy["transaction_id"],)).fetchone()
+                tr_row = conn.execute("SELECT category_type, transfer_pair_id FROM transactions WHERE id = ?", (r_ref["transaction_id"],)).fetchone()
+                tj_row = conn.execute("SELECT category_type FROM transactions WHERE id = ?", (r_joint_move["transaction_id"],)).fetchone()
+
+            self.assertEqual(td_row["category_type"], "self_transfer")
+            self.assertEqual(tc_row["category_type"], "self_transfer")
+            self.assertEqual(td_row["transfer_pair_id"], r_cred["transaction_id"])
+            self.assertEqual(tc_row["transfer_pair_id"], r_deb["transaction_id"])
+            # Same-account refund untouched
+            self.assertEqual(tb_row["category_type"], "expense")
+            self.assertEqual(tr_row["category_type"], "income")
+            # One-sided joint account move detected via counterparty
+            self.assertEqual(tj_row["category_type"], "self_transfer")
+            # Re-running reconcile is idempotent
+            self.assertEqual(reconcile_internal_transfers(db), [])
+            db.close()
+
+    def test_emails_before_start_date_are_skipped(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            settings = _make_settings(tmp)
+            settings.openrouter_api_key = ""
+            settings.email_start_date = "2026-12-01"
+            db = Database(settings.db_path)
+            seed_demo_data(db, settings)
+            r_old = process_email_message(
+                db, settings,
+                sender="alerts@hdfcbank.net",
+                subject="Old Debit",
+                body="Rs. 500.00 debited from A/c XX1234 at OldShop on 2026-11-30.",
+                received_at="2026-11-30",
+                owner_type="personal",
+                owner_user_id=1,
+            )
+            self.assertEqual(r_old["status"], "skipped")
+            self.assertIn("before_start_date", r_old["reason"])
+            r_ok = process_email_message(
+                db, settings,
+                sender="alerts@hdfcbank.net",
+                subject="Dec Debit",
+                body="Rs. 500.00 debited from A/c XX1234 at DecShop on 2026-12-01.",
+                received_at="2026-12-01",
+                owner_type="personal",
+                owner_user_id=1,
+            )
+            self.assertEqual(r_ok["status"], "parsed_txn")
+            db.close()
+
+    def test_credit_card_payment_not_counted_twice(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            settings = _make_settings(tmp)
+            settings.openrouter_api_key = ""
+            db = Database(settings.db_path)
+            seed_demo_data(db, settings)
+            with db.write() as conn:
+                u1 = conn.execute("SELECT id FROM users WHERE username = 'user1'").fetchone()["id"]
+                bank_id = conn.execute("SELECT id FROM accounts WHERE identifier = '4421'").fetchone()["id"]
+                cc_id = conn.execute("SELECT id FROM accounts WHERE identifier = '1234'").fetchone()["id"]
+                # Exact real-world duplicate: bank debit marked 'expense' + card ack marked 'debit' 'bill_payment'
+                b_tid = conn.execute(
+                    "INSERT INTO transactions(account_id, owner_user_id, txn_date, amount, currency, direction, "
+                    "category_type, category, merchant, description, dedup_hash, is_shared, split_mode, home_share_pct, "
+                    "source, parse_method, created_at, updated_at) "
+                    "VALUES (?, ?, '2026-12-29', 17417.0, 'INR', 'debit', 'expense', 'Rent & Home', "
+                    "'SBI Cards and Payme', 'INR 17417.00 was debited from your A/c no. XX4421.', 'h-bank-17417', "
+                    "0, 'joint_covered', 100.0, 'email', 'regex', '2026-12-29T00:00:00Z', '2026-12-29T00:00:00Z')",
+                    (bank_id, u1),
+                ).lastrowid
+                c_tid = conn.execute(
+                    "INSERT INTO transactions(account_id, owner_user_id, txn_date, amount, currency, direction, "
+                    "category_type, category, merchant, description, dedup_hash, is_shared, split_mode, home_share_pct, "
+                    "source, parse_method, created_at, updated_at) "
+                    "VALUES (?, ?, '2026-12-29', 17417.0, 'INR', 'debit', 'bill_payment', 'Credit Card Payment', "
+                    "'SBI Card', 'Payment success acknowledgment', 'h-card-17417', "
+                    "0, 'joint_covered', 100.0, 'email', 'regex', '2026-12-29T00:00:00Z', '2026-12-29T00:00:00Z')",
+                    (cc_id, u1),
+                ).lastrowid
+
+            pairs = reconcile_internal_transfers(db)
+            self.assertTrue(any(p["transfer_kind"] == "card_payment" and p["amount"] == 17417.0 for p in pairs))
+            with db.read() as conn:
+                b_row = conn.execute("SELECT direction, category_type, transfer_kind, transfer_pair_id FROM transactions WHERE id = ?", (b_tid,)).fetchone()
+                c_row = conn.execute("SELECT direction, category_type, transfer_kind, transfer_pair_id FROM transactions WHERE id = ?", (c_tid,)).fetchone()
+            self.assertEqual((b_row["direction"], b_row["category_type"], b_row["transfer_kind"]), ("debit", "bill_payment", "card_payment"))
+            self.assertEqual((c_row["direction"], c_row["category_type"], c_row["transfer_kind"]), ("credit", "self_transfer", "card_payment"))
+            self.assertEqual(b_row["transfer_pair_id"], c_tid)
+            self.assertEqual(c_row["transfer_pair_id"], b_tid)
+            db.close()
+
+    def test_monthly_cc_settlement_reminders_on_3rd_and_16th(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            settings = _make_settings(tmp)
+            settings.daily_alert_hour = 0
+            db = Database(settings.db_path)
+            seed_demo_data(db, settings)
+            with patch("hearthledger.billing.deliver_user_alert", return_value="sent"):
+                # Non-reminder day (e.g. 10th) -> sends nothing
+                self.assertEqual(run_monthly_cc_settlement_reminders(db, settings, force=False, today_str="2027-01-10"), [])
+                # 3rd of month -> sends once per user with their own cards only
+                r3 = run_monthly_cc_settlement_reminders(db, settings, force=False, today_str="2027-01-03")
+                self.assertEqual(len(r3), 2)
+                # Calling again same day (3rd) -> deduped!
+                self.assertEqual(run_monthly_cc_settlement_reminders(db, settings, force=False, today_str="2027-01-03"), [])
+                # 16th of month -> sends again
+                r16 = run_monthly_cc_settlement_reminders(db, settings, force=False, today_str="2027-01-16")
+                self.assertEqual(len(r16), 2)
+            # Privacy check: User 1's reminder lists Card A, NOT Card B
+            u1_r = next(x for x in r3 if x["user"] == "User 1")
+            self.assertTrue(any("Card A" in c for c in u1_r["cards"]))
+            self.assertFalse(any("Card B" in c for c in u1_r["cards"]))
+            db.close()
+
+    def test_card_payment_health_colors_green_amber_red(self):
+        from hearthledger.analytics import get_dashboard_summary
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            settings = _make_settings(tmp)
+            db = Database(settings.db_path)
+            seed_demo_data(db, settings)
+            with db.write() as conn:
+                u1 = conn.execute("SELECT id FROM users WHERE username = 'user1'").fetchone()["id"]
+                u2 = conn.execute("SELECT id FROM users WHERE username = 'user2'").fetchone()["id"]
+                cc1 = conn.execute("SELECT id FROM accounts WHERE identifier = '1234'").fetchone()["id"]
+                cc2 = conn.execute("SELECT id FROM accounts WHERE identifier = '2345'").fetchone()["id"]
+                # Card A paid 5 days ago -> green (demo bill_payment is 1 day ago!)
+                old_date = (date.today() - timedelta(days=25)).isoformat()
+                conn.execute("DELETE FROM bill_payments WHERE bill_id IN (SELECT id FROM bills WHERE account_id = ?)", (cc2,))
+                conn.execute(
+                    "INSERT INTO transactions(account_id, owner_user_id, txn_date, amount, currency, direction, "
+                    "category_type, category, merchant, dedup_hash, is_shared, split_mode, home_share_pct, "
+                    "source, parse_method, created_at, updated_at) "
+                    "VALUES (?, ?, ?, 5000, 'INR', 'credit', 'self_transfer', 'Card Payment Received', 'Pay', 'hp-red', 0, 'joint_covered', 100, 'demo', 'manual', ?, ?)",
+                    (cc2, u2, old_date, old_date, old_date),
+                )
+                conn.execute("UPDATE transactions SET transfer_kind = 'card_payment' WHERE dedup_hash = 'hp-red'")
+                conn.execute(
+                    "INSERT INTO transactions(account_id, owner_user_id, txn_date, amount, currency, direction, "
+                    "category_type, category, merchant, dedup_hash, is_shared, split_mode, home_share_pct, "
+                    "source, parse_method, created_at, updated_at) "
+                    "VALUES (?, ?, ?, 5000, 'INR', 'debit', 'bill_payment', 'Bill Payment', 'Pay', 'hp-green', 0, 'joint_covered', 100, 'demo', 'manual', ?, ?)",
+                    (cc1, u1, (date.today() - timedelta(days=5)).isoformat(), old_date, old_date),
+                )
+            d1 = get_dashboard_summary(db, u1)
+            d2 = get_dashboard_summary(db, u2)
+            a1 = next(a for a in d1["accounts"] if a["identifier"] == "1234")
+            a2 = next(a for a in d2["accounts"] if a["identifier"] == "2345")
+            self.assertEqual(a1["payment_health"], "green")
+            self.assertEqual(a2["payment_health"], "red")
+            db.close()
+
+    def test_autopay_txn_clears_bill_even_when_bill_arrives_later(self):
+        from hearthledger.billing import match_all_pending_bills
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            settings = _make_settings(tmp)
+            settings.openrouter_api_key = ""
+            db = Database(settings.db_path)
+            seed_demo_data(db, settings)
+            with db.write() as conn:
+                u1 = conn.execute("SELECT id FROM users WHERE username = 'user1'").fetchone()["id"]
+                bank_id = conn.execute("SELECT id FROM accounts WHERE identifier = '4421'").fetchone()["id"]
+                conn.execute(
+                    "INSERT INTO transactions(account_id, owner_user_id, txn_date, amount, currency, direction, "
+                    "category_type, category, merchant, description, dedup_hash, is_shared, split_mode, home_share_pct, "
+                    "source, parse_method, created_at, updated_at) "
+                    "VALUES (?, ?, '2026-12-04', 10.97, 'INR', 'debit', 'expense', 'Subscriptions', "
+                    "'Google Cloud', 'Auto Pay e-mandate payment for Google Cloud via Axis Bank card', 'ap-gc', "
+                    "0, 'joint_covered', 100.0, 'email', 'regex', '2026-12-04T00:00:00Z', '2026-12-04T00:00:00Z')",
+                    (bank_id, u1),
+                )
+                bid = conn.execute(
+                    "INSERT INTO bills(account_id, biller_name, bill_type, total_amount_due, paid_amount, currency, "
+                    "due_date, assigned_to_user_id, is_shared, status, source, parse_method, dedup_hash, created_at, updated_at) "
+                    "VALUES (?, 'Google Clouds', 'subscription', 10.97, 0.0, 'INR', '2026-12-04', ?, 0, 'pending', "
+                    "'email', 'llm', 'bill-gc', '2026-12-05T00:00:00Z', '2026-12-05T00:00:00Z')",
+                    (bank_id, u1),
+                ).lastrowid
+            matched = match_all_pending_bills(db, settings)
+            self.assertTrue(any(m["bill_id"] == bid and m["status"] == "paid" for m in matched))
+            db.close()
+
 
 class TestEndToEndAPIAndPrivacy(unittest.TestCase):
     def setUp(self) -> None:
@@ -616,6 +893,155 @@ class TestEndToEndAPIAndPrivacy(unittest.TestCase):
         st_deny, _ = self._req("PUT", f"/api/accounts/{card_a['id']}", {"name": "Hacked"}, token=u2_tok)
         self.assertEqual(st_deny, 404)
 
+        # Manual Mark Transfer / Settlement / Not Transfer respects privacy & adjusts Month-End balance
+        st_t_deny, _ = self._req("POST", f"/api/transactions/{myntra['id']}/category-type", {"category_type": "self_transfer"}, token=u2_tok)
+        self.assertEqual(st_t_deny, 404)
+        st_t_ok, t_res = self._req("POST", f"/api/transactions/{myntra['id']}/category-type", {"category_type": "self_transfer"}, token=u1_tok)
+        self.assertEqual(st_t_ok, 200)
+        self.assertEqual(t_res["category_type"], "self_transfer")
+        self._req("POST", f"/api/transactions/{myntra['id']}/category-type", {"category_type": "expense"}, token=u1_tok)
+
+        # User 2 settles ₹820 owed to User 1 (from Blinkit 3120 vs Swiggy 1480 => diff = 820)
+        _, dash_pre_settle = self._req("GET", "/api/dashboard", token=u2_tok)
+        self.assertTrue(dash_pre_settle["home"]["settlement"])
+        owed_amt = dash_pre_settle["home"]["settlement"][0]["amount"]
+        _, u2_accts = self._req("GET", "/api/accounts", token=u2_tok)
+        u2_bank = next(a for a in u2_accts["accounts"] if a["identifier"] == "7788")
+        _, settle_txn = self._req(
+            "POST",
+            "/api/transactions",
+            {"account_id": u2_bank["id"], "amount": owed_amt, "txn_date": date.today().isoformat(), "direction": "debit", "category_type": "expense", "merchant": "Partner Transfer"},
+            token=u2_tok,
+        )
+        st_s_ok, s_res = self._req(
+            "POST",
+            f"/api/transactions/{settle_txn['id']}/category-type",
+            {"category_type": "settlement", "settlement_to_user_id": u1_login["user"]["id"]},
+            token=u2_tok,
+        )
+        self.assertEqual(st_s_ok, 200)
+        self.assertEqual(s_res["category_type"], "settlement")
+        _, dash_post_settle = self._req("GET", "/api/dashboard", token=u2_tok)
+        self.assertEqual(dash_post_settle["home"]["settlement"], [])
+        self.assertAlmostEqual(dash_post_settle["home"]["settlements_total"], owed_amt, places=2)
+        # Settlement must NOT inflate spends!
+        self.assertAlmostEqual(
+            dash_post_settle["home"]["total_expenses"],
+            dash_pre_settle["home"]["total_expenses"],
+            places=2,
+        )
+
+        # Transaction Story ("Buy TV for parents"): debit 145k, credit 75k (brother), credit 75k (dad)
+        _, u1_accts_s = self._req("GET", "/api/accounts", token=u1_tok)
+        u1_bank = next(a for a in u1_accts_s["accounts"] if a["identifier"] == "4421")
+        _, dash_pre_story = self._req("GET", "/api/dashboard", token=u1_tok)
+        _, tv_deb = self._req(
+            "POST", "/api/transactions",
+            {"account_id": u1_bank["id"], "amount": 145000, "txn_date": date.today().isoformat(), "direction": "debit", "category_type": "expense", "merchant": "Croma TV"},
+            token=u1_tok,
+        )
+        _, bro_cred = self._req(
+            "POST", "/api/transactions",
+            {"account_id": u1_bank["id"], "amount": 75000, "txn_date": date.today().isoformat(), "direction": "credit", "category_type": "income", "merchant": "Brother"},
+            token=u1_tok,
+        )
+        _, dad_cred = self._req(
+            "POST", "/api/transactions",
+            {"account_id": u1_bank["id"], "amount": 75000, "txn_date": date.today().isoformat(), "direction": "credit", "category_type": "income", "merchant": "Dad"},
+            token=u1_tok,
+        )
+        st_story, story_res = self._req(
+            "POST", "/api/stories",
+            {"title": "Buy TV for parents", "notes": "TV purchase + reimbursements", "exclude_from_totals": True, "is_shared": False},
+            token=u1_tok,
+        )
+        self.assertEqual(st_story, 201)
+        sid = story_res["id"]
+        self._req("POST", f"/api/stories/{sid}/transactions", {"transaction_id": tv_deb["id"], "note": "TV purchase"}, token=u1_tok)
+        self._req("POST", f"/api/stories/{sid}/transactions", {"transaction_id": bro_cred["id"], "note": "From brother"}, token=u1_tok)
+        self._req("POST", f"/api/stories/{sid}/transactions", {"transaction_id": dad_cred["id"], "note": "From dad"}, token=u1_tok)
+
+        _, stories_u1 = self._req("GET", "/api/stories", token=u1_tok)
+        tv_story = next(s for s in stories_u1["stories"] if s["id"] == sid)
+        self.assertEqual(tv_story["total_debit"], 145000.0)
+        self.assertEqual(tv_story["total_credit"], 150000.0)
+        self.assertEqual(tv_story["net"], 5000.0)
+        # Private story hidden from User 2
+        _, stories_u2 = self._req("GET", "/api/stories", token=u2_tok)
+        self.assertNotIn(sid, {s["id"] for s in stories_u2["stories"]})
+        # Stories are just a record — linked transactions still count in monthly totals!
+        _, dash_post_story = self._req("GET", "/api/dashboard", token=u1_tok)
+        self.assertAlmostEqual(dash_post_story["personal"]["spends"], dash_pre_story["personal"]["spends"] + 145000.0, places=2)
+        self.assertAlmostEqual(dash_post_story["personal"]["income"], dash_pre_story["personal"]["income"] + 150000.0, places=2)
+
+        # Mark an expense as Refunded -> record stays visible, amount removed from spends!
+        _, ref_txn = self._req(
+            "POST", "/api/transactions",
+            {"account_id": u1_bank["id"], "amount": 141588, "txn_date": date.today().isoformat(), "direction": "debit", "category_type": "expense", "merchant": "Amazon Pay"},
+            token=u1_tok,
+        )
+        _, dash_with_amz = self._req("GET", "/api/dashboard", token=u1_tok)
+        self.assertAlmostEqual(dash_with_amz["personal"]["spends"] - dash_post_story["personal"]["spends"], 141588.0, places=2)
+        st_ref, ref_res = self._req("POST", f"/api/transactions/{ref_txn['id']}/category-type", {"category_type": "refunded"}, token=u1_tok)
+        self.assertEqual(st_ref, 200)
+        self.assertEqual(ref_res["category_type"], "refunded")
+        _, dash_after_ref = self._req("GET", "/api/dashboard", token=u1_tok)
+        self.assertAlmostEqual(dash_after_ref["personal"]["spends"], dash_post_story["personal"]["spends"], places=2)
+        _, amz_list = self._req("GET", "/api/transactions?q=Amazon+Pay", token=u1_tok)
+        self.assertTrue(any(t["id"] == ref_txn["id"] and t["category_type"] == "refunded" for t in amz_list["transactions"]))
+
+        # Exact-amount home share split (REEBOK ₹5,977.70 -> ₹2,500.00 Home)
+        _, dash_pre_reebok = self._req("GET", "/api/dashboard", token=u2_tok)
+        _, reebok = self._req(
+            "POST", "/api/transactions",
+            {"account_id": u1_bank["id"], "amount": 5977.70, "txn_date": date.today().isoformat(), "direction": "debit", "category_type": "expense", "merchant": "REEBOK"},
+            token=u1_tok,
+        )
+        st_sp, sp_res = self._req(
+            "POST", f"/api/transactions/{reebok['id']}/share",
+            {"is_shared": True, "split_mode": "custom", "home_share_amount": 2500.00},
+            token=u1_tok,
+        )
+        self.assertEqual(st_sp, 200)
+        self.assertEqual(sp_res["home_share_amount"], 2500.00)
+        _, dash_post_reebok = self._req("GET", "/api/dashboard", token=u2_tok)
+        self.assertAlmostEqual(
+            dash_post_reebok["home"]["total_expenses"] - dash_pre_reebok["home"]["total_expenses"],
+            2500.00,
+            places=2,
+        )
+
+        # Manual Mark Paid requires both positive amount and date, and turns card green immediately
+        st_mp_bad, _ = self._req(
+            "POST", f"/api/accounts/{card_a['id']}/mark-paid",
+            {"paid_date": date.today().isoformat(), "amount": 0},
+            token=u1_tok,
+        )
+        self.assertEqual(st_mp_bad, 400)
+        st_mp, _ = self._req(
+            "POST", f"/api/accounts/{card_a['id']}/mark-paid",
+            {"paid_date": date.today().isoformat(), "amount": 12500.0},
+            token=u1_tok,
+        )
+        self.assertEqual(st_mp, 201)
+        _, dash_after_mp = self._req("GET", "/api/dashboard", token=u1_tok)
+        cc_after = next(a for a in dash_after_mp["accounts"] if a["id"] == card_a["id"])
+        self.assertEqual(cc_after["payment_health"], "green")
+        self.assertEqual(cc_after["days_since_payment"], 0)
+
+        # Mark a cross-transfer as Borrowed -> excluded from spends & income, tracked in borrowed_total
+        _, br_txn = self._req(
+            "POST", "/api/transactions",
+            {"account_id": u1_bank["id"], "amount": 5000.0, "txn_date": date.today().isoformat(), "direction": "debit", "category_type": "expense", "merchant": "Friend Loan"},
+            token=u1_tok,
+        )
+        st_br, br_res = self._req("POST", f"/api/transactions/{br_txn['id']}/category-type", {"category_type": "borrowed"}, token=u1_tok)
+        self.assertEqual(st_br, 200)
+        self.assertEqual(br_res["category_type"], "borrowed")
+        _, dash_br = self._req("GET", "/api/dashboard", token=u1_tok)
+        self.assertAlmostEqual(dash_br["personal"]["spends"], dash_after_mp["personal"]["spends"], places=2)
+        self.assertGreaterEqual(dash_br["home"]["borrowed_total"], 5000.0)
+
         # Silence user2's BESCOM bill -> reminders skip it
         bescom = next(b for b in u2_bills["bills"] if b["biller_name"] == "BESCOM Electricity")
         st_sil, _ = self._req("POST", f"/api/bills/{bescom['id']}/silence", {"mode": "forever"}, token=u2_tok)
@@ -657,6 +1083,258 @@ class TestEndToEndAPIAndPrivacy(unittest.TestCase):
         with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/") as resp:
             self.assertEqual(resp.status, 200)
             self.assertIn(b"HearthLedger", resp.read())
+
+        # --- Google Maps Timeline correlation + strict cross-user privacy ---
+        _, u1_txns_pre = self._req("GET", "/api/transactions?scope=personal", token=u1_tok)
+        self.assertTrue(len(u1_txns_pre["transactions"]) >= 1)
+        target_txn = next(
+            t for t in u1_txns_pre["transactions"]
+            if t["category_type"] == "expense" and t["direction"] == "debit"
+        )
+        # Give target_txn a known explicit time and mark it Home/shared so User 2 can view the txn
+        with self.db.write() as conn:
+            conn.execute(
+                "UPDATE transactions SET txn_date = '2026-12-20', txn_time = '14:15', is_shared = 1 WHERE id = ?",
+                (target_txn["id"],),
+            )
+        android_payload = {
+            "semanticSegments": [
+                {
+                    "startTime": "2026-12-20T14:00:00+05:30",
+                    "endTime": "2026-12-20T15:00:00+05:30",
+                    "visit": {
+                        "probability": 0.92,
+                        "topCandidate": {
+                            "placeId": "ChIJTESTMALL",
+                            "semanticType": "UNKNOWN",
+                            "placeLocation": {"latLng": "12.9352°, 77.6245°"},
+                        },
+                    },
+                }
+            ]
+        }
+        st_tl, tl_res = self._req(
+            "POST",
+            "/api/timeline/import",
+            {"data": android_payload, "correlate": True, "window_minutes": 45, "use_start_date_cutoff": True},
+            token=u1_tok,
+        )
+        self.assertEqual(st_tl, 200)
+        self.assertEqual(tl_res["inserted"], 1)
+        self.assertTrue(tl_res["correlation"]["exact"] >= 1)
+
+        # User 1 sees the matched location and spend summary
+        _, u1_after = self._req("GET", "/api/transactions?scope=home", token=u1_tok)
+        u1_match = next(t for t in u1_after["transactions"] if t["id"] == target_txn["id"])
+        self.assertAlmostEqual(u1_match["location_lat"], 12.9352, places=4)
+        self.assertEqual(u1_match["location_match_type"], "exact")
+
+        # User 2 sees the shared Home transaction, but NEVER User 1's location!
+        _, u2_after = self._req("GET", "/api/transactions?scope=home", token=u2_tok)
+        u2_match = next(t for t in u2_after["transactions"] if t["id"] == target_txn["id"])
+        self.assertIsNone(u2_match["location_lat"])
+        self.assertEqual(u2_match["location_label"], "")
+        _, u2_sum = self._req("GET", "/api/timeline/summary?month=2026-12", token=u2_tok)
+        self.assertEqual(u2_sum["places"], [])
+
+        # Custom place label retroactively updates matched visits and transactions
+        st_pl, pl_res = self._req(
+            "POST",
+            "/api/timeline/places",
+            {"label": "Forum Mall", "lat": 12.9352, "lng": 77.6245, "radius_m": 200, "place_id": "ChIJTESTMALL"},
+            token=u1_tok,
+        )
+        self.assertEqual(st_pl, 201)
+        self.assertTrue(pl_res["place"]["relabeled_transactions"] >= 1)
+        _, u1_sum = self._req("GET", "/api/timeline/summary?month=2026-12", token=u1_tok)
+        self.assertTrue(any(p["label"] == "Forum Mall" for p in u1_sum["places"]))
+
+        # Interactive map endpoint returns clustered pins for owner and empty for partner
+        st_m1, m1 = self._req("GET", "/api/timeline/map?month=2026-12&scope=all", token=u1_tok)
+        self.assertEqual(st_m1, 200)
+        self.assertTrue(any(p["label"] == "Forum Mall" and len(p["transactions"]) >= 1 for p in m1["pins"]))
+        self.assertTrue(m1["stats"]["matched_txns"] >= 1)
+        _, m2 = self._req("GET", "/api/timeline/map?month=2026-12&scope=all", token=u2_tok)
+        self.assertEqual(m2["pins"], [])
+
+        # --- Transaction Notes + Splits (all 4 modes) ---
+        st_note, note_res = self._req(
+            "POST",
+            f"/api/transactions/{target_txn['id']}/note",
+            {"note": "Ordered with warranty card"},
+            token=u1_tok,
+        )
+        self.assertEqual(st_note, 200)
+        self.assertEqual(note_res["notes"], "Ordered with warranty card")
+        _, q_note = self._req("GET", "/api/transactions?scope=all&q=warranty", token=u1_tok)
+        self.assertTrue(any(t["id"] == target_txn["id"] for t in q_note["transactions"]))
+
+        # Add split using shares (2 vs 1)
+        users_list = self._req("GET", "/api/users", token=u1_tok)[1]["users"]
+        u1_id = next(u["id"] for u in users_list if u["username"] == "user1")
+        u2_id = next(u["id"] for u in users_list if u["username"] == "user2")
+        st_sp, sp_res = self._req(
+            "POST",
+            f"/api/transactions/{target_txn['id']}/split",
+            {
+                "split_type": "shares",
+                "paid_by_user_id": u1_id,
+                "note": "2 shares / 1 share",
+                "participants": [{"user_id": u1_id, "value": 2}, {"user_id": u2_id, "value": 1}],
+            },
+            token=u1_tok,
+        )
+        self.assertEqual(st_sp, 200)
+        total_amt = float(target_txn["amount"])
+        self.assertAlmostEqual(
+            sum(p["owed_amount"] for p in sp_res["split"]["participants"]),
+            total_amt,
+            places=2,
+        )
+        st_ov, sp_ov = self._req("GET", "/api/splits?month=all", token=u2_tok)
+        self.assertEqual(st_ov, 200)
+        self.assertTrue(any(s["transaction_id"] == target_txn["id"] for s in sp_ov["splits"]))
+        self.assertTrue(len(sp_ov["settle_lines"]) >= 1)
+
+        # Remove split keeps transaction intact
+        st_del, _ = self._req("DELETE", f"/api/transactions/{target_txn['id']}/split", token=u1_tok)
+        self.assertEqual(st_del, 200)
+        _, sp_after = self._req("GET", "/api/splits?month=all", token=u1_tok)
+        self.assertFalse(any(s["transaction_id"] == target_txn["id"] for s in sp_after["splits"]))
+
+        # --- Stories MUST NEVER exclude investments, expenses, splits, or map pins ---
+        _, d_before = self._req("GET", "/api/dashboard?month=2026-12", token=u1_tok)
+        with self.db.write() as conn:
+            u1_uid = conn.execute("SELECT id FROM users WHERE username = 'user1'").fetchone()["id"]
+            inv_txn = conn.execute(
+                "SELECT id FROM transactions WHERE owner_user_id = ? AND category_type = 'investment' AND txn_date LIKE '2026-12%' LIMIT 1",
+                (u1_uid,),
+            ).fetchone()
+            if not inv_txn:
+                acct_id = conn.execute("SELECT id FROM accounts WHERE owner_user_id = ? LIMIT 1", (u1_uid,)).fetchone()["id"]
+                inv_id = conn.execute(
+                    "INSERT INTO transactions(account_id, owner_user_id, txn_date, amount, currency, direction, "
+                    "category_type, category, merchant, dedup_hash, is_shared, split_mode, home_share_pct, "
+                    "source, parse_method, created_at, updated_at) "
+                    "VALUES (?, ?, '2026-12-15', 5000.0, 'INR', 'debit', 'investment', 'Investments', "
+                    "'Test SIP', 'story-inv-test', 0, 'joint_covered', 100.0, 'manual', 'manual', '2026-12-15T00:00:00Z', '2026-12-15T00:00:00Z')",
+                    (acct_id, u1_uid),
+                ).lastrowid
+            else:
+                inv_id = inv_txn["id"]
+            # Create a legacy story with exclude_from_totals=1 directly in DB and attach both inv & target expense
+            sid = conn.execute(
+                "INSERT INTO stories(title, owner_user_id, is_shared, status, exclude_from_totals, created_at, updated_at) "
+                "VALUES ('Record Only Story', ?, 0, 'open', 1, '2026-12-15T00:00:00Z', '2026-12-15T00:00:00Z')",
+                (u1_uid,),
+            ).lastrowid
+            conn.execute(
+                "INSERT INTO story_transactions(story_id, transaction_id, created_at) VALUES (?, ?, '2026-12-15T00:00:00Z')",
+                (sid, inv_id),
+            )
+            conn.execute(
+                "INSERT INTO story_transactions(story_id, transaction_id, created_at) VALUES (?, ?, '2026-12-15T00:00:00Z')",
+                (sid, target_txn["id"]),
+            )
+        _, d_after = self._req("GET", "/api/dashboard?month=2026-12", token=u1_tok)
+        self.assertGreaterEqual(d_after["personal"]["investments"], 5000.0)
+        self.assertAlmostEqual(d_after["home"]["total_expenses"], d_before["home"]["total_expenses"], places=2)
+        _, m_story = self._req("GET", "/api/timeline/map?month=2026-12&scope=all", token=u1_tok)
+        self.assertTrue(any(p["label"] == "Forum Mall" for p in m_story["pins"]))
+
+
+class TestSplitsMath(unittest.TestCase):
+    def test_all_four_split_types_and_rounding(self):
+        from hearthledger.splits import compute_split_shares
+
+        eq = compute_split_shares(100.01, "equal_50_50", [{"user_id": 1}, {"user_id": 2}])
+        self.assertAlmostEqual(sum(x["owed_amount"] for x in eq), 100.01, places=2)
+        self.assertEqual((eq[0]["owed_amount"], eq[1]["owed_amount"]), (50.01, 50.0))
+
+        pct = compute_split_shares(1000.0, "custom_pct", [{"user_id": 1, "value": 70}, {"user_id": 2, "value": 30}])
+        self.assertEqual((pct[0]["owed_amount"], pct[1]["owed_amount"]), (700.0, 300.0))
+
+        exact = compute_split_shares(500.0, "exact_amount", [{"user_id": 1, "value": 125.5}, {"user_id": 2, "value": 374.5}])
+        self.assertEqual((exact[0]["owed_amount"], exact[1]["owed_amount"]), (125.5, 374.5))
+
+        sh = compute_split_shares(100.0, "shares", [{"user_id": 1, "value": 2}, {"user_id": 2, "value": 1}])
+        self.assertAlmostEqual(sum(x["owed_amount"] for x in sh), 100.0, places=2)
+        self.assertEqual((sh[0]["owed_amount"], sh[1]["owed_amount"]), (66.67, 33.33))
+
+        with self.assertRaises(ValueError):
+            compute_split_shares(100.0, "custom_pct", [{"user_id": 1, "value": 60}, {"user_id": 2, "value": 30}])
+        with self.assertRaises(ValueError):
+            compute_split_shares(100.0, "exact_amount", [{"user_id": 1, "value": 40}, {"user_id": 2, "value": 40}])
+
+
+class TestTimelineAndTimeParser(unittest.TestCase):
+    def test_parse_time_formats(self):
+        from hearthledger.parser import parse_time
+
+        self.assertEqual(parse_time("charged on 04-12-2026 at 03:47:36 IST"), "03:47")
+        self.assertEqual(parse_time("spent Rs.500 at 07:24 PM on HDFC Card"), "19:24")
+        self.assertEqual(parse_time("UPI debit 12:05am ref 123"), "00:05")
+        self.assertEqual(parse_time("no time present here"), "")
+
+    def test_extract_android_ios_and_takeout_visits(self):
+        from hearthledger.timeline import extract_visits_from_payload
+
+        android = {
+            "semanticSegments": [
+                {
+                    "startTime": "2026-12-10T10:00:00+05:30",
+                    "endTime": "2026-12-10T11:30:00+05:30",
+                    "visit": {
+                        "probability": 0.9,
+                        "topCandidate": {
+                            "semanticType": "WORK",
+                            "placeId": "ChIJ1",
+                            "placeLocation": {"latLng": "12.9716°, 77.5946°"},
+                        },
+                    },
+                }
+            ]
+        }
+        ios = {
+            "semanticSegments": [
+                {
+                    "startTime": "2026-12-11T09:00:00Z",
+                    "endTime": "2026-12-11T10:00:00Z",
+                    "visit": {
+                        "probability": 0.85,
+                        "topCandidate": {
+                            "semanticType": "HOME",
+                            "placeLocation": {"latLng": "geo:12.912300,77.641200"},
+                        },
+                    },
+                }
+            ]
+        }
+        takeout = {
+            "timelineObjects": [
+                {
+                    "placeVisit": {
+                        "location": {
+                            "latitudeE7": 129352000,
+                            "longitudeE7": 776245000,
+                            "name": "Third Wave Coffee",
+                            "placeId": "ChIJ3",
+                        },
+                        "duration": {
+                            "startTimestamp": "2026-12-12T12:00:00Z",
+                            "endTimestamp": "2026-12-12T13:00:00Z",
+                        },
+                        "visitConfidence": 88,
+                    }
+                }
+            ]
+        }
+        va = extract_visits_from_payload(android)
+        vi = extract_visits_from_payload(ios)
+        vt = extract_visits_from_payload(takeout)
+        self.assertEqual((len(va), va[0]["source"], va[0]["place_label"]), (1, "android_timeline", "Work"))
+        self.assertEqual((len(vi), vi[0]["source"], vi[0]["place_label"]), (1, "ios_timeline", "Home"))
+        self.assertEqual((len(vt), vt[0]["source"], vt[0]["place_label"]), (1, "takeout_semantic", "Third Wave Coffee"))
 
 
 if __name__ == "__main__":

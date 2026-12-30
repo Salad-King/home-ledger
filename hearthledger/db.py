@@ -128,8 +128,12 @@ CREATE TABLE IF NOT EXISTS transactions (
     shared_at TEXT,
     split_mode TEXT NOT NULL DEFAULT 'joint_covered',  -- joint_covered | split_50_50 | custom
     home_share_pct REAL NOT NULL DEFAULT 100.0,        -- % counted as home expense when shared
+    home_share_amount REAL,                            -- optional exact amount counted as home (overrides %)
     source TEXT NOT NULL DEFAULT 'email',              -- email | manual | demo
     parse_method TEXT NOT NULL DEFAULT 'manual',       -- regex | llm | manual
+    transfer_pair_id INTEGER,                          -- links paired debit <-> credit internal transfer
+    transfer_kind TEXT DEFAULT '',                     -- same_user | cross_user | joint | settlement
+    settlement_to_user_id INTEGER,                     -- recipient user when category_type = 'settlement'
     raw_email_id INTEGER,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
@@ -208,10 +212,102 @@ CREATE TABLE IF NOT EXISTS alerts (
 
 CREATE INDEX IF NOT EXISTS idx_alerts_user ON alerts(user_id, is_read, created_at DESC);
 
+CREATE TABLE IF NOT EXISTS stories (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    title TEXT NOT NULL,
+    notes TEXT DEFAULT '',
+    owner_user_id INTEGER NOT NULL,
+    is_shared INTEGER NOT NULL DEFAULT 0,              -- 0 = private, 1 = visible to both
+    status TEXT NOT NULL DEFAULT 'open',               -- open | settled
+    exclude_from_totals INTEGER NOT NULL DEFAULT 1,    -- 1 = pass-through (exclude from spends/income)
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY (owner_user_id) REFERENCES users(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS story_transactions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    story_id INTEGER NOT NULL,
+    transaction_id INTEGER NOT NULL,
+    note TEXT DEFAULT '',
+    created_at TEXT NOT NULL,
+    UNIQUE(story_id, transaction_id),
+    FOREIGN KEY (story_id) REFERENCES stories(id) ON DELETE CASCADE,
+    FOREIGN KEY (transaction_id) REFERENCES transactions(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_story_txns_story ON story_transactions(story_id);
+CREATE INDEX IF NOT EXISTS idx_story_txns_txn ON story_transactions(transaction_id);
+
 CREATE TABLE IF NOT EXISTS app_settings (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS timeline_visits (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL,
+    start_time TEXT NOT NULL,
+    end_time TEXT NOT NULL,
+    start_epoch INTEGER NOT NULL,
+    end_epoch INTEGER NOT NULL,
+    lat REAL NOT NULL,
+    lng REAL NOT NULL,
+    semantic_type TEXT DEFAULT '',
+    place_id TEXT DEFAULT '',
+    place_label TEXT DEFAULT '',
+    probability REAL DEFAULT 0.0,
+    source TEXT NOT NULL DEFAULT 'android_timeline',
+    dedup_hash TEXT NOT NULL UNIQUE,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_timeline_user_epoch ON timeline_visits(user_id, start_epoch, end_epoch);
+
+CREATE TABLE IF NOT EXISTS saved_places (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL,
+    label TEXT NOT NULL,
+    lat REAL NOT NULL,
+    lng REAL NOT NULL,
+    radius_m REAL NOT NULL DEFAULT 150.0,
+    place_id TEXT DEFAULT '',
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_saved_places_user ON saved_places(user_id);
+
+CREATE TABLE IF NOT EXISTS splits (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    transaction_id INTEGER NOT NULL UNIQUE,
+    paid_by_user_id INTEGER,
+    split_type TEXT NOT NULL DEFAULT 'equal_50_50',   -- equal_50_50 | custom_pct | exact_amount | shares
+    total_amount REAL NOT NULL,
+    currency TEXT NOT NULL DEFAULT 'INR',
+    note TEXT DEFAULT '',
+    created_by_user_id INTEGER NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY (transaction_id) REFERENCES transactions(id) ON DELETE CASCADE,
+    FOREIGN KEY (paid_by_user_id) REFERENCES users(id) ON DELETE SET NULL,
+    FOREIGN KEY (created_by_user_id) REFERENCES users(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS split_participants (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    split_id INTEGER NOT NULL,
+    user_id INTEGER NOT NULL,
+    input_value REAL NOT NULL,
+    owed_amount REAL NOT NULL,
+    UNIQUE(split_id, user_id),
+    FOREIGN KEY (split_id) REFERENCES splits(id) ON DELETE CASCADE,
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_splits_txn ON splits(transaction_id);
+CREATE INDEX IF NOT EXISTS idx_split_parts_user ON split_participants(user_id);
 """
 
 
@@ -268,6 +364,20 @@ class Database:
             self._ensure_column(conn, "email_logs", "judge_model", "TEXT DEFAULT ''")
             self._ensure_column(conn, "email_logs", "judge_tokens", "INTEGER NOT NULL DEFAULT 0")
             self._ensure_column(conn, "email_logs", "judge_date", "TEXT DEFAULT ''")
+            self._ensure_column(conn, "transactions", "transfer_pair_id", "INTEGER")
+            self._ensure_column(conn, "transactions", "transfer_kind", "TEXT DEFAULT ''")
+            self._ensure_column(conn, "transactions", "settlement_to_user_id", "INTEGER")
+            self._ensure_column(conn, "transactions", "home_share_amount", "REAL")
+            self._ensure_column(conn, "transactions", "location_lat", "REAL")
+            self._ensure_column(conn, "transactions", "location_lng", "REAL")
+            self._ensure_column(conn, "transactions", "location_label", "TEXT DEFAULT ''")
+            self._ensure_column(conn, "transactions", "location_semantic_type", "TEXT DEFAULT ''")
+            self._ensure_column(conn, "transactions", "location_place_id", "TEXT DEFAULT ''")
+            self._ensure_column(conn, "transactions", "location_match_type", "TEXT DEFAULT ''")
+            self._ensure_column(conn, "transactions", "location_offset_min", "INTEGER")
+            self._ensure_column(conn, "transactions", "location_visit_id", "INTEGER")
+            self._ensure_column(conn, "transactions", "location_visit_user_id", "INTEGER")
+            self._ensure_column(conn, "transactions", "notes", "TEXT DEFAULT ''")
             conn.commit()
 
     @staticmethod

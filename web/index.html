@@ -11,7 +11,8 @@
   <link rel="manifest" href="/manifest.json" />
   <link rel="icon" href="/icon.svg" type="image/svg+xml" />
   <link rel="apple-touch-icon" href="/icon.svg" />
-  <link rel="stylesheet" href="/styles.css" />
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" crossorigin="" />
+  <link rel="stylesheet" href="/styles.css?v=27" />
 </head>
 <body>
   <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
@@ -88,14 +89,18 @@
       <nav class="tab-nav" aria-label="Primary">
         <button data-tab="overview" class="tab-btn active">Overview</button>
         <button data-tab="transactions" class="tab-btn">Transactions</button>
+        <button data-tab="splits" class="tab-btn">Splits</button>
+        <button data-tab="stories" class="tab-btn">Stories</button>
         <button data-tab="bills" class="tab-btn">Bills <span id="bills-badge" class="badge hidden">0</span></button>
         <button data-tab="accounts" class="tab-btn">Accounts</button>
         <button data-tab="settings" class="tab-btn">Sync &amp; Settings</button>
+        <button data-tab="map" class="tab-btn">Map</button>
       </nav>
 
       <!-- Overview -->
       <section id="tab-overview" class="tab-panel active">
         <div id="alert-banner" class="alert-banner hidden"></div>
+        <div id="cc-health-banner" class="alert-banner hidden"></div>
 
         <div class="stats-grid">
           <div class="stat-card accent">
@@ -157,6 +162,17 @@
             </table>
           </div>
         </div>
+
+        <div id="places-card" class="card hidden">
+          <div class="card-head">
+            <h3>Where I Spent (Timeline)</h3>
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+              <span class="muted small">Private to you</span>
+              <button type="button" id="btn-open-map-from-overview" class="btn btn-primary btn-sm">Explore on Map</button>
+            </div>
+          </div>
+          <div id="places-summary-list" class="stack-sm"></div>
+        </div>
       </section>
 
       <!-- Transactions -->
@@ -172,11 +188,98 @@
               <option value="">All cards / accounts</option>
             </select>
             <input id="txn-search" class="search-input" placeholder="Search merchant, category..." />
+            <button id="btn-reconcile-transfers" class="btn btn-ghost btn-sm" title="Detect transfers between accounts">Find Transfers</button>
             <button id="btn-open-add-txn" class="btn btn-primary btn-sm">+ Add Expense</button>
           </div>
         </div>
 
         <div id="txn-list" class="txn-list"></div>
+      </section>
+
+      <!-- Map -->
+      <section id="tab-map" class="tab-panel">
+        <div class="toolbar">
+          <div class="pill-group" role="group" aria-label="Map scope filter">
+            <button data-map-scope="all" class="map-scope-pill active">All Mine</button>
+            <button data-map-scope="home" class="map-scope-pill">Home / Shared</button>
+            <button data-map-scope="personal" class="map-scope-pill">Personal</button>
+          </div>
+          <div class="toolbar-right">
+            <select id="map-period" class="month-input" title="Time range">
+              <option value="month">Selected Month</option>
+              <option value="all">All Time</option>
+            </select>
+            <select id="map-types" class="month-input" title="Transaction types">
+              <option value="expense">Expenses Only</option>
+              <option value="all">All Types</option>
+            </select>
+            <button type="button" id="btn-map-fs" class="btn btn-ghost btn-sm">Full Screen</button>
+          </div>
+        </div>
+
+        <div id="map-stats-bar" class="muted small" style="margin-bottom:10px"></div>
+
+        <div id="map-tab-card" class="card map-card">
+          <button type="button" id="btn-map-exit-fs" class="btn btn-primary btn-sm map-exit-fs hidden">Exit Full Screen</button>
+          <div id="expense-map" class="expense-map" aria-label="Interactive expense map"></div>
+          <div id="map-empty-state" class="map-empty hidden"></div>
+        </div>
+
+        <div id="map-hotspots-wrap" class="hidden" style="margin-top:14px">
+          <div class="card-head" style="margin-bottom:8px">
+            <h3 style="margin:0">Hotspots</h3>
+            <span class="muted small">Click any place to zoom &amp; inspect expenses</span>
+          </div>
+          <div id="map-hotspots-list" class="hotspots-grid"></div>
+        </div>
+      </section>
+
+      <!-- Splits -->
+      <section id="tab-splits" class="tab-panel">
+        <div class="toolbar">
+          <div>
+            <h3 style="margin:0">Splits</h3>
+            <span class="muted small">Track shared expenses split 50/50%, custom %, exact amounts, or by shares.</span>
+          </div>
+          <div class="toolbar-right">
+            <select id="splits-period" class="month-input" title="Time range">
+              <option value="month">Selected Month</option>
+              <option value="all">All Time</option>
+            </select>
+            <button id="btn-open-add-split" class="btn btn-primary btn-sm">+ Add Split</button>
+          </div>
+        </div>
+
+        <div class="stats-grid" style="grid-template-columns:repeat(3,minmax(0,1fr));margin-bottom:14px">
+          <div class="stat-card accent">
+            <div class="stat-label">My Split Balance</div>
+            <div id="splits-stat-net" class="stat-value">₹0.00</div>
+            <div id="splits-stat-net-sub" class="stat-sub">All settled</div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-label">Total Split Volume</div>
+            <div id="splits-stat-vol" class="stat-value">₹0.00</div>
+            <div id="splits-stat-vol-sub" class="stat-sub">0 split transactions</div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-label">Settle Up</div>
+            <div id="splits-settle-box" class="small" style="margin-top:6px;font-weight:650">All even.</div>
+          </div>
+        </div>
+
+        <div id="splits-list" class="stack-sm"></div>
+      </section>
+
+      <!-- Stories -->
+      <section id="tab-stories" class="tab-panel">
+        <div class="toolbar">
+          <div>
+            <h3 style="margin:0">Transaction Stories</h3>
+            <span class="muted small">Group linked debits &amp; reimbursements (e.g. "Buy TV for parents") as a record — never excluded from monthly totals, investments, or splits.</span>
+          </div>
+          <button id="btn-open-add-story" class="btn btn-primary btn-sm">+ New Story</button>
+        </div>
+        <div id="story-list" class="stack-sm"></div>
       </section>
 
       <!-- Bills -->
@@ -188,6 +291,7 @@
             <button data-bill-status="all" class="bill-filter">All</button>
           </div>
           <div class="toolbar-right">
+            <button id="btn-match-bills" class="btn btn-ghost btn-sm">Match Payments</button>
             <button id="btn-run-reminders" class="btn btn-ghost btn-sm">Send Due Alerts Now</button>
             <button id="btn-open-add-bill" class="btn btn-primary btn-sm">+ Add Bill</button>
           </div>
@@ -197,10 +301,14 @@
 
         <div class="card">
           <div class="card-head">
-            <h3>My Reminder Alerts</h3>
-            <button id="btn-read-alerts" class="btn btn-ghost btn-sm">Mark all read</button>
+            <h3>My Reminder Alerts <span id="alerts-unread-badge" class="badge hidden">0</span></h3>
+            <button id="btn-read-alerts" class="btn btn-ghost btn-sm hidden">Mark all read</button>
           </div>
           <div id="alerts-list" class="alerts-list"></div>
+          <details id="alerts-history-details" class="details-box hidden">
+            <summary id="alerts-history-summary">Alert history</summary>
+            <div id="alerts-history-list" class="alerts-list" style="margin-top:10px"></div>
+          </details>
         </div>
       </section>
 
@@ -281,160 +389,201 @@
               </label>
               <button type="submit" class="btn btn-primary btn-sm">Save Alert Settings</button>
             </form>
-            <hr class="sep" />
-            <div id="llm-status-box" class="small muted" style="margin-bottom:8px"></div>
-            <form id="llm-form" class="form-stack">
-              <label>OpenRouter Fallback Model
-                <input name="openrouter_model" list="openrouter-model-list" placeholder="z-ai/glm-5.3-flash" autocomplete="off" />
-                <datalist id="openrouter-model-list">
-                  <option value="z-ai/glm-5.3-flash">z-ai/glm-5.3-flash ($0.075/$0.25 per 1M)</option>
-                  <option value="z-ai/glm-4.7-flash">z-ai/glm-4.7-flash ($0.0605/$0.40 per 1M)</option>
-                  <option value="google/gemini-2.5-flash-lite">google/gemini-2.5-flash-lite ($0.10/$0.40 per 1M)</option>
-                  <option value="openai/gpt-5-nano">openai/gpt-5-nano ($0.05/$0.40 per 1M)</option>
-                  <option value="openai/gpt-4o-mini">openai/gpt-4o-mini ($0.15/$0.60 per 1M)</option>
-                  <option value="z-ai/glm-5.3:free">z-ai/glm-5.3:free (free, rate-limited)</option>
-                </datalist>
-              </label>
-              <div class="row-actions">
-                <button type="button" id="btn-fetch-models" class="btn btn-ghost btn-sm">Fetch Live Models</button>
-                <button type="submit" class="btn btn-primary btn-sm">Save Model</button>
-              </div>
-            </form>
+            <details class="details-box">
+              <summary>OpenRouter Fallback Model (optional LLM)</summary>
+              <div id="llm-status-box" class="small muted" style="margin:8px 0"></div>
+              <form id="llm-form" class="form-stack">
+                <label>OpenRouter Fallback Model
+                  <input name="openrouter_model" list="openrouter-model-list" placeholder="z-ai/glm-5.3-flash" autocomplete="off" />
+                  <datalist id="openrouter-model-list">
+                    <option value="z-ai/glm-5.3-flash">z-ai/glm-5.3-flash ($0.075/$0.25 per 1M)</option>
+                    <option value="z-ai/glm-4.7-flash">z-ai/glm-4.7-flash ($0.0605/$0.40 per 1M)</option>
+                    <option value="google/gemini-2.5-flash-lite">google/gemini-2.5-flash-lite ($0.10/$0.40 per 1M)</option>
+                    <option value="openai/gpt-5-nano">openai/gpt-5-nano ($0.05/$0.40 per 1M)</option>
+                    <option value="openai/gpt-4o-mini">openai/gpt-4o-mini ($0.15/$0.60 per 1M)</option>
+                    <option value="z-ai/glm-5.3:free">z-ai/glm-5.3:free (free, rate-limited)</option>
+                  </datalist>
+                </label>
+                <div class="row-actions">
+                  <button type="button" id="btn-fetch-models" class="btn btn-ghost btn-sm">Fetch Live Models</button>
+                  <button type="submit" class="btn btn-primary btn-sm">Save Model</button>
+                </div>
+              </form>
+            </details>
           </div>
         </div>
 
         <div class="card">
           <div class="card-head">
-            <h3>Batch Preview from Mailbox (Pull 5+ Matching Emails)</h3>
+            <h3>Google Maps Timeline (Android JSON)</h3>
+            <span id="timeline-status-badge" class="pill pill-private">No Timeline imported</span>
           </div>
-          <p class="muted small">Fetches recent emails from your folder/label (Subject &amp; Body filters are both optional) and shows the exact email contents being parsed.</p>
-          <form id="batch-preview-form" class="form-stack">
+          <p class="muted small" style="margin-top:0">Export on Android via <strong>Settings → Location → Location Services → Timeline → Export Timeline data</strong> (<code>Timeline.json</code>). Parsed <strong>100% locally</strong> — raw GPS breadcrumbs (<code>rawSignals</code>) are stripped in your browser before upload, and your locations stay strictly private to you.</p>
+          <div id="timeline-status-summary" class="muted small" style="margin-bottom:10px"></div>
+          <form id="timeline-import-form" class="form-stack">
             <div class="grid-3">
-              <label>Mailbox <select name="mailbox_id" id="preview-mailbox-select" required></select></label>
-              <label>Subject Filter (optional) <input name="subject_filter" placeholder="alert, statement" /></label>
-              <label>Body Filter (optional) <input name="body_filter" placeholder="Rs., INR, due date" /></label>
-            </div>
-            <div class="grid-3">
-              <label>Match Mode
-                <select name="filter_match">
-                  <option value="any">ANY (subject or body)</option>
-                  <option value="all">ALL (subject and body)</option>
-                </select>
-              </label>
-              <label>Emails to Pull <input name="limit" type="number" min="1" max="20" value="5" /></label>
-              <div style="display:flex;align-items:flex-end;gap:12px;padding-bottom:6px;flex-wrap:wrap">
-                <label style="flex-direction:row;align-items:center;gap:6px"><input type="checkbox" name="use_llm_fallback" style="width:auto" /> Use LLM fallback</label>
-                <label style="flex-direction:row;align-items:center;gap:6px"><input type="checkbox" name="run_judge" style="width:auto" /> Run Judge</label>
-              </div>
-            </div>
-            <div class="row-actions">
-              <button type="submit" class="btn btn-primary btn-sm">Pull &amp; Preview Emails</button>
-            </div>
-          </form>
-          <div id="batch-preview-results" class="stack-sm" style="margin-top:12px"></div>
-        </div>
-
-        <div class="card">
-          <div class="card-head">
-            <h3>Paste Email Tester (Regex + OpenRouter Fallback)</h3>
-          </div>
-          <form id="ingest-form" class="form-stack">
-            <div class="grid-3">
-              <label>Sender <input name="sender" value="alerts@hdfcbank.net" /></label>
-              <label>Scope
-                <select name="owner_type">
-                  <option value="personal">My Personal</option>
-                  <option value="joint">Joint</option>
-                </select>
-              </label>
-              <label>Subject (optional if body set) <input name="subject" placeholder="HDFC Credit Card Statement - Payment Due" /></label>
-            </div>
-            <label>Email Body (optional if subject set) <textarea name="body" rows="4" placeholder="Paste a bank debit alert, SIP email, or credit card statement reminder..."></textarea></label>
-            <div class="row-actions" style="align-items:center;flex-wrap:wrap">
-              <label style="flex-direction:row;align-items:center;gap:6px;margin-right:auto;font-size:0.83rem"><input type="checkbox" name="run_judge" style="width:auto" /> Audit with LLM Judge</label>
-              <button type="button" id="btn-preview-email" class="btn btn-ghost">Preview Parse</button>
-              <button type="submit" class="btn btn-primary">Ingest into DB</button>
-            </div>
-          </form>
-          <pre id="ingest-output" class="code-box hidden"></pre>
-        </div>
-
-        <div class="card">
-          <div class="card-head">
-            <h3>LLM-as-a-Judge &amp; Learned Regex Rules</h3>
-            <span id="judge-phase-badge" class="pill pill-shared"></span>
-          </div>
-          <p id="judge-summary" class="muted small"></p>
-          <form id="judge-form" class="form-stack" style="margin-bottom:14px">
-            <div class="grid-3">
+              <label>Timeline.json File <input type="file" id="timeline-file-input" accept=".json,application/json" required /></label>
+              <label>Match Window (min) <input name="window_minutes" type="number" min="5" max="240" value="45" /></label>
               <label style="flex-direction:row;align-items:center;gap:8px;padding-top:20px">
-                <input name="enabled" type="checkbox" style="width:auto" /> Judge Enabled
+                <input name="use_start_date_cutoff" type="checkbox" checked style="width:auto" /> Skip before start date
               </label>
-              <label>Daily Sample Cap (after Week 1) <input name="daily_sample_limit" type="number" min="0" max="500" value="10" /></label>
-              <label>Random Seed <input name="random_seed" placeholder="home-ledger-judge-v1" /></label>
             </div>
-            <div class="row-actions">
-              <button type="button" id="btn-reset-judge-week1" class="btn btn-ghost btn-sm">Restart Week 1 (100%)</button>
-              <button type="submit" class="btn btn-primary btn-sm">Save Judge Settings</button>
+            <div class="row-actions" style="flex-wrap:wrap">
+              <button type="button" id="btn-timeline-clear" class="btn btn-danger btn-sm">Clear My Timeline</button>
+              <button type="button" id="btn-timeline-recorrelate" class="btn btn-ghost btn-sm">Re-correlate</button>
+              <button type="submit" class="btn btn-primary btn-sm">Upload &amp; Correlate</button>
             </div>
           </form>
-          <div class="table-wrap">
-            <table class="data-table">
-              <thead>
-                <tr>
-                  <th>Rule</th>
-                  <th>Kind</th>
-                  <th>Hits</th>
-                  <th>Judge (P/F)</th>
-                  <th>Status</th>
-                  <th>Actions</th>
-                </tr>
-              </thead>
-              <tbody id="regex-rules-body"></tbody>
-            </table>
-          </div>
-        </div>
-
-        <div class="card">
-          <div class="card-head">
-            <h3>Recent Email Ingestion Log</h3>
-            <span id="log-stats" class="muted small"></span>
-          </div>
-          <p class="muted small" style="margin-top:0">Click <strong>View email</strong> on any row to inspect the parsed contents, extracted JSON, and Judge verdict.</p>
-          <div class="table-wrap">
-            <table class="data-table">
-              <thead>
-                <tr>
-                  <th>Subject &amp; Contents</th>
-                  <th>Status</th>
-                  <th>Parser</th>
-                  <th>Judge</th>
-                  <th>Tokens</th>
-                </tr>
-              </thead>
-              <tbody id="email-logs-body"></tbody>
-            </table>
-          </div>
-        </div>
-
-        <div class="card">
-          <div class="card-head"><h3>Household Members</h3></div>
-          <div id="users-list" class="stack-sm"></div>
-          <details class="details-box">
-            <summary>+ Add Partner / Family Member</summary>
-            <form id="add-user-form" class="form-stack">
-              <div class="grid-2">
-                <label>Username <input name="username" required /></label>
-                <label>Display Name <input name="display_name" required /></label>
-              </div>
-              <div class="grid-2">
-                <label>Email <input name="email" type="email" /></label>
-                <label>Password (6+ chars) <input name="password" type="password" required minlength="6" /></label>
-              </div>
-              <button type="submit" class="btn btn-primary btn-sm">Add User</button>
-            </form>
+          <details id="saved-places-details" class="details-box hidden">
+            <summary id="saved-places-summary">Saved place labels</summary>
+            <div id="saved-places-list" class="stack-sm" style="margin-top:8px"></div>
           </details>
         </div>
+
+        <details class="card card-collapse">
+          <summary class="collapse-head">
+            <h3>Batch Preview from Mailbox (Pull 5+ Matching Emails)</h3>
+          </summary>
+          <div class="collapse-body">
+            <p class="muted small">Fetches recent emails from your folder/label (Subject &amp; Body filters are both optional) and shows the exact email contents being parsed.</p>
+            <form id="batch-preview-form" class="form-stack">
+              <div class="grid-3">
+                <label>Mailbox <select name="mailbox_id" id="preview-mailbox-select" required></select></label>
+                <label>Subject Filter (optional) <input name="subject_filter" placeholder="alert, statement" /></label>
+                <label>Body Filter (optional) <input name="body_filter" placeholder="Rs., INR, due date" /></label>
+              </div>
+              <div class="grid-3">
+                <label>Match Mode
+                  <select name="filter_match">
+                    <option value="any">ANY (subject or body)</option>
+                    <option value="all">ALL (subject and body)</option>
+                  </select>
+                </label>
+                <label>Emails to Pull <input name="limit" type="number" min="1" max="20" value="5" /></label>
+                <div style="display:flex;align-items:flex-end;gap:12px;padding-bottom:6px;flex-wrap:wrap">
+                  <label style="flex-direction:row;align-items:center;gap:6px"><input type="checkbox" name="use_llm_fallback" style="width:auto" /> Use LLM fallback</label>
+                  <label style="flex-direction:row;align-items:center;gap:6px"><input type="checkbox" name="run_judge" style="width:auto" /> Run Judge</label>
+                </div>
+              </div>
+              <div class="row-actions">
+                <button type="submit" class="btn btn-primary btn-sm">Pull &amp; Preview Emails</button>
+              </div>
+            </form>
+            <div id="batch-preview-results" class="stack-sm" style="margin-top:12px"></div>
+          </div>
+        </details>
+
+        <details class="card card-collapse">
+          <summary class="collapse-head">
+            <h3>Paste Email Tester (Regex + OpenRouter Fallback)</h3>
+          </summary>
+          <div class="collapse-body">
+            <form id="ingest-form" class="form-stack">
+              <div class="grid-3">
+                <label>Sender <input name="sender" value="alerts@hdfcbank.net" /></label>
+                <label>Scope
+                  <select name="owner_type">
+                    <option value="personal">My Personal</option>
+                    <option value="joint">Joint</option>
+                  </select>
+                </label>
+                <label>Subject (optional if body set) <input name="subject" placeholder="HDFC Credit Card Statement - Payment Due" /></label>
+              </div>
+              <label>Email Body (optional if subject set) <textarea name="body" rows="4" placeholder="Paste a bank debit alert, SIP email, or credit card statement reminder..."></textarea></label>
+              <div class="row-actions" style="align-items:center;flex-wrap:wrap">
+                <label style="flex-direction:row;align-items:center;gap:6px;margin-right:auto;font-size:0.83rem"><input type="checkbox" name="run_judge" style="width:auto" /> Audit with LLM Judge</label>
+                <button type="button" id="btn-preview-email" class="btn btn-ghost">Preview Parse</button>
+                <button type="submit" class="btn btn-primary">Ingest into DB</button>
+              </div>
+            </form>
+            <pre id="ingest-output" class="code-box hidden"></pre>
+          </div>
+        </details>
+
+        <details class="card card-collapse">
+          <summary class="collapse-head">
+            <h3>LLM-as-a-Judge &amp; Learned Regex Rules</h3>
+            <span id="judge-phase-badge" class="pill pill-shared"></span>
+          </summary>
+          <div class="collapse-body">
+            <p id="judge-summary" class="muted small"></p>
+            <form id="judge-form" class="form-stack" style="margin-bottom:14px">
+              <div class="grid-3">
+                <label style="flex-direction:row;align-items:center;gap:8px;padding-top:20px">
+                  <input name="enabled" type="checkbox" style="width:auto" /> Judge Enabled
+                </label>
+                <label>Daily Sample Cap (after Week 1) <input name="daily_sample_limit" type="number" min="0" max="500" value="10" /></label>
+                <label>Random Seed <input name="random_seed" placeholder="home-ledger-judge-v1" /></label>
+              </div>
+              <div class="row-actions">
+                <button type="button" id="btn-reset-judge-week1" class="btn btn-ghost btn-sm">Restart Week 1 (100%)</button>
+                <button type="submit" class="btn btn-primary btn-sm">Save Judge Settings</button>
+              </div>
+            </form>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Rule</th>
+                    <th>Kind</th>
+                    <th>Hits</th>
+                    <th>Judge (P/F)</th>
+                    <th>Status</th>
+                    <th>Actions</th>
+                  </tr>
+                </thead>
+                <tbody id="regex-rules-body"></tbody>
+              </table>
+            </div>
+          </div>
+        </details>
+
+        <details class="card card-collapse">
+          <summary class="collapse-head">
+            <h3>Recent Email Ingestion Log</h3>
+            <span id="log-stats" class="muted small"></span>
+          </summary>
+          <div class="collapse-body">
+            <p class="muted small" style="margin-top:0">Click <strong>View email</strong> on any row to inspect the parsed contents, extracted JSON, and Judge verdict.</p>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Subject &amp; Contents</th>
+                    <th>Status</th>
+                    <th>Parser</th>
+                    <th>Judge</th>
+                    <th>Tokens</th>
+                  </tr>
+                </thead>
+                <tbody id="email-logs-body"></tbody>
+              </table>
+            </div>
+          </div>
+        </details>
+
+        <details class="card card-collapse">
+          <summary class="collapse-head">
+            <h3>Household Members</h3>
+          </summary>
+          <div class="collapse-body">
+            <div id="users-list" class="stack-sm"></div>
+            <details class="details-box">
+              <summary>+ Add Partner / Family Member</summary>
+              <form id="add-user-form" class="form-stack">
+                <div class="grid-2">
+                  <label>Username <input name="username" required /></label>
+                  <label>Display Name <input name="display_name" required /></label>
+                </div>
+                <div class="grid-2">
+                  <label>Email <input name="email" type="email" /></label>
+                  <label>Password (6+ chars) <input name="password" type="password" required minlength="6" /></label>
+                </div>
+                <button type="submit" class="btn btn-primary btn-sm">Add User</button>
+              </form>
+            </details>
+          </div>
+        </details>
       </section>
     </main>
   </div>
@@ -450,6 +599,7 @@
     </div>
   </div>
 
-  <script src="/app.js"></script>
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin=""></script>
+  <script src="/app.js?v=27"></script>
 </body>
 </html>

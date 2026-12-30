@@ -24,7 +24,7 @@ FINANCE_SIGNAL_RE = re.compile(
     r"debited|credited|spent|purchase|transaction|payment|paid|upi|neft|imps|rtgs|"
     r"total\s+(?:amount\s+)?due|amount\s+payable|statement|bill|invoice|overdue|reminder|"
     r"due\s+date|payment\s+due|minimum\s+(?:amount\s+)?due|maintenance|upkeep|rent|charges?|"
-    r"sip|mutual\s+fund|allotted|redemption|dividend|emi|auto[- ]debit|credit\s+card|debit\s+card|"
+    r"sip|mutual\s+fund|allotted|redemption|dividend|emi|auto[- ]?debit|auto[- ]?pay|e[- ]?mandate|standing\s+instruction|\bnach\b|credit\s+card|debit\s+card|"
     r"account\s+ending|a/c"
     r")",
     re.IGNORECASE,
@@ -52,16 +52,19 @@ INVESTMENT_SIGNAL_RE = re.compile(
 BILL_PAYMENT_SIGNAL_RE = re.compile(
     r"("
     r"credit\s+card\s+payment|card\s+bill\s+payment|payment\s+received\s+(?:towards|for)|"
-    r"thank\s+you\s+for\s+(?:your\s+)?payment|bill\s+payment\s+(?:successful|confirmed)|"
-    r"paid\s+towards.*(?:card|bill)|cred\s+club|cheq\s+payment|bbps"
+    r"payment\s+(?:success\s+)?acknowledg|thank\s+you\s+for\s+(?:your\s+)?payment|"
+    r"bill\s+payment\s+(?:successful|confirmed)|paid\s+towards.*(?:card|bill)|"
+    r"sbi\s+cards?\s+and\s+pay|cred\s+club|cheq\s+payment|bbps"
     r")",
     re.IGNORECASE,
 )
 
 TRANSFER_SIGNAL_RE = re.compile(
     r"("
-    r"self[- ]?transfer|transfer\s+to\s+own|fund\s+transfer\s+to\s+joint|"
-    r"joint\s+account\s+transfer|internal\s+transfer|wallet\s+load|top[- ]?up"
+    r"self[- ]?transfer|transfer\s+to\s+own|to\s+self\b|own\s+a/c|own\s+account|"
+    r"fund\s+transfer\s+to\s+(?:joint|own|self)|joint\s+account\s+transfer|"
+    r"internal\s+transfer|wallet\s+load|top[- ]?up|moved\s+to\s+(?:your|own|joint)|"
+    r"transferred\s+to\s+(?:your|own|self|joint)|neft.*self|imps.*self|upi.*self"
     r")",
     re.IGNORECASE,
 )
@@ -110,6 +113,12 @@ TXN_DATE_RES = [
     ),
 ]
 
+TXN_TIME_RES = [
+    re.compile(r"\bat\s+([0-2]?\d:[0-5]\d(?::[0-5]\d)?\s*(?:[AaPp][Mm])?)\b"),
+    re.compile(r"\b([0-2]?\d:[0-5]\d(?::[0-5]\d)?\s*[AaPp][Mm])\b"),
+    re.compile(r"\b([0-2]\d:[0-5]\d:[0-5]\d)\s*(?:IST|UTC|GMT)?\b", re.IGNORECASE),
+]
+
 ACCOUNT_ID_RES = [
     re.compile(
         r"(?:card|account|a/c|acct|ending|no\.?)\s*(?:ending(?:\s+with|\s+in)?|number|no\.?)?\s*[:\-]?\s*[xX\*\.]{0,8}(\d{4})\b",
@@ -139,8 +148,26 @@ MERCHANT_RES = [
     ),
 ]
 
+AUTOPAY_RE = re.compile(
+    r"\b("
+    r"auto[- ]?pay|auto[- ]?debit(?:ed)?|e[- ]?mandate|standing\s+instruction(?:s)?|"
+    r"nach(?:\s+mandate)?|si\s+(?:debit|executed|processed|payment)|recurring\s+(?:payment|debit|charge)"
+    r")\b",
+    re.IGNORECASE,
+)
+
+AUTOPAY_PRE_DEBIT_RE = re.compile(
+    r"\b("
+    r"pre[- ]?debit|upcoming\s+(?:auto[- ]?pay|mandate|debit)|will\s+be\s+debited|"
+    r"scheduled\s+to\s+be\s+debited|mandate\s+notification"
+    r")\b",
+    re.IGNORECASE,
+)
+
 DEBIT_RE = re.compile(
-    r"\b(debited|spent|purchase(?:d)?|charged|withdrawn|paid|sent|auto[- ]debit(?:ed)?|"
+    r"\b(debited|spent|purchase(?:d)?|charged|withdrawn|paid|sent|auto[- ]?debit(?:ed)?|"
+    r"auto[- ]?pay\s+(?:executed|processed|successful|completed|paid)|e[- ]?mandate\s+(?:executed|debited|processed)|"
+    r"standing\s+instruction\s+(?:executed|debited|processed)|nach\s+(?:debit|debited|processed)|"
     r"deducted|payment\s+of|order\s+executed)\b",
     re.IGNORECASE,
 )
@@ -273,6 +300,23 @@ def parse_date(raw: str) -> str | None:
         except ValueError:
             continue
     return None
+
+
+def parse_time(text: str) -> str:
+    """Extract normalized 24-hour HH:MM transaction time from email text."""
+    if not text:
+        return ""
+    for rx in TXN_TIME_RES:
+        m = rx.search(text)
+        if not m:
+            continue
+        raw = re.sub(r"\s+", " ", m.group(1).strip().upper())
+        for fmt in ("%I:%M:%S %p", "%I:%M %p", "%I:%M:%S%p", "%I:%M%p", "%H:%M:%S", "%H:%M"):
+            try:
+                return datetime.strptime(raw, fmt).strftime("%H:%M")
+            except ValueError:
+                continue
+    return ""
 
 
 def guess_institution(sender: str, text: str) -> str:
@@ -464,8 +508,16 @@ def parse_transaction_regex(
 ) -> ParsedTransaction | None:
     text = f"{subject}\n{body}"
 
+    # Skip upcoming/pre-debit autopay notifications so they don't double-count before charging
+    if AUTOPAY_RE.search(text) and AUTOPAY_PRE_DEBIT_RE.search(text) and not re.search(
+        r"\b(has\s+been\s+debited|was\s+debited|successfully\s+(?:paid|debited|processed)|executed\s+successfully)\b",
+        text,
+        re.IGNORECASE,
+    ):
+        return None
+
     # Avoid parsing pure statement/bill reminder emails as debits
-    if BILL_SIGNAL_RE.search(text) and not DEBIT_RE.search(subject or "") and not BILL_PAYMENT_SIGNAL_RE.search(text):
+    if BILL_SIGNAL_RE.search(text) and not DEBIT_RE.search(subject or "") and not BILL_PAYMENT_SIGNAL_RE.search(text) and not AUTOPAY_RE.search(text):
         return None
 
     amt_match = AMT_RE.search(text)
@@ -476,7 +528,10 @@ def parse_transaction_regex(
         return None
 
     # Determine direction
-    is_debit = bool(DEBIT_RE.search(text))
+    is_autopay = bool(AUTOPAY_RE.search(text))
+    is_debit = bool(DEBIT_RE.search(text)) or (
+        is_autopay and bool(re.search(r"\b(executed|processed|successful|completed|debited|charged|paid)\b", text, re.IGNORECASE))
+    )
     is_credit = bool(CREDIT_RE.search(text))
     if BILL_PAYMENT_SIGNAL_RE.search(text):
         direction = "debit"
@@ -520,16 +575,22 @@ def parse_transaction_regex(
         merchant = institution or subject[:48].strip() or "Transaction"
 
     category = guess_category(f"{merchant} {subject} {body}", category_type)
+    if is_autopay and category == "General" and category_type == "expense":
+        category = "Subscriptions"
+    desc = subject[:140].strip()
+    if is_autopay and "autopay" not in desc.lower():
+        desc = f"[Autopay] {desc}"[:160]
 
     return ParsedTransaction(
         txn_date=txn_date,
+        txn_time=parse_time(text),
         amount=amount,
         currency=detect_currency(text, default_currency),
         direction=direction,
         category_type=category_type,
         category=category,
         merchant=merchant,
-        description=subject[:140].strip(),
+        description=desc,
         reference_id=_extract_ref(text),
         account_identifier=_extract_account_id(text),
         institution=institution,

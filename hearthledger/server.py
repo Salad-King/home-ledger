@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import mimetypes
 import re
+import secrets
 from datetime import date, timedelta
 from http import cookies
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -12,7 +13,7 @@ from urllib.parse import parse_qs, urlparse
 
 from .analytics import get_dashboard_summary
 from .auth import create_session_token, hash_password, verify_password, verify_session_token
-from .billing import format_money, match_transaction_to_bills, run_daily_bill_reminders
+from .billing import format_money, match_all_pending_bills, match_transaction_to_bills, run_daily_bill_reminders
 from .config import Settings
 from .db import Database, utc_now
 from .demo import seed_demo_data
@@ -25,6 +26,27 @@ from .imap_sync import (
 from .judge import get_judge_status
 from .llm import fetch_openrouter_models
 from .parser import compute_bill_dedup_hash, compute_txn_dedup_hash
+from .splits import (
+    delete_transaction_split,
+    get_splits_for_transactions,
+    get_splits_overview,
+    upsert_transaction_split,
+)
+from .timeline import (
+    DEFAULT_RADIUS_METERS,
+    DEFAULT_WINDOW_MINUTES,
+    clear_user_timeline,
+    correlate_user_transactions,
+    delete_saved_place,
+    get_local_tz,
+    get_map_transactions,
+    get_place_spend_summary,
+    get_timeline_status,
+    import_timeline_data,
+    parse_iso_timestamp,
+    upsert_saved_place,
+)
+from .transfers import apply_counterparty_transfer_check, reconcile_internal_transfers
 
 SESSION_COOKIE = "hl_session"
 
@@ -64,11 +86,11 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
         def _send_error(self, status: int, message: str) -> None:
             self._send_json(status, {"error": message})
 
-        def _read_json(self) -> dict[str, Any]:
+        def _read_json(self, max_bytes: int = 2_000_000) -> dict[str, Any]:
             length = int(self.headers.get("Content-Length") or 0)
             if length == 0:
                 return {}
-            if length > 2_000_000:
+            if length > max_bytes:
                 raise ValueError("Payload too large")
             raw = self.rfile.read(length)
             data = json.loads(raw.decode("utf-8"))
@@ -180,6 +202,7 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
 
             if path == "/api/settings/llm":
                 saved = ctx.db.get_setting("openrouter_model", "").strip()
+                fallback_on = ctx.db.get_setting("llm_fallback_enabled", "1").strip() not in ("0", "false", "no")
                 self._send_json(
                     200,
                     {
@@ -187,6 +210,7 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                         "openrouter_model": saved or ctx.settings.openrouter_model,
                         "env_default_model": ctx.settings.openrouter_model,
                         "is_overridden": bool(saved),
+                        "llm_fallback_enabled": fallback_on,
                     },
                 )
                 return
@@ -262,32 +286,149 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                 if category_type:
                     where.append("t.category_type = ?")
                     params.append(category_type)
+                if qs.get("show_card_acks") != "1":
+                    # Hide redundant credit-card payment acknowledgment row (bank outflow row already shows the payment once)
+                    where.append("NOT (COALESCE(t.transfer_kind, '') = 'card_payment' AND t.direction = 'credit' AND t.category_type = 'self_transfer')")
                 if q:
-                    where.append("(LOWER(t.merchant) LIKE ? OR LOWER(t.description) LIKE ? OR LOWER(t.category) LIKE ?)")
+                    where.append(
+                        "(LOWER(t.merchant) LIKE ? OR LOWER(t.description) LIKE ? OR LOWER(t.category) LIKE ? "
+                        "OR LOWER(COALESCE(t.notes, '')) LIKE ? "
+                        "OR CAST(t.amount AS TEXT) LIKE ? OR t.txn_date LIKE ? "
+                        "OR LOWER(a.name) LIKE ? OR LOWER(a.identifier) LIKE ?)"
+                    )
                     like = f"%{q}%"
-                    params.extend([like, like, like])
+                    params.extend([like, like, like, like, like, like, like, like])
 
                 sql = f"""
                     SELECT t.*, a.name AS account_name, a.identifier AS account_identifier,
                            a.owner_type AS account_owner_type,
-                           a.account_type, u.display_name AS owner_name
+                           a.account_type, u.display_name AS owner_name,
+                           e.received_at AS email_received_at
                     FROM transactions t
                     JOIN accounts a ON a.id = t.account_id
                     LEFT JOIN users u ON u.id = t.owner_user_id
+                    LEFT JOIN email_logs e ON e.id = t.raw_email_id
                     WHERE {' AND '.join(where)}
-                    ORDER BY t.txn_date DESC, t.id DESC
+                    ORDER BY t.txn_date DESC, COALESCE(NULLIF(t.txn_time, ''), '') DESC, t.id DESC
                     LIMIT ?
                 """
                 params.append(limit)
                 with ctx.db.read() as conn:
                     rows = conn.execute(sql, params).fetchall()
+                    story_links: dict[int, list[dict[str, Any]]] = {}
+                    for sr in conn.execute(
+                        """
+                        SELECT st.transaction_id, s.id, s.title
+                        FROM story_transactions st
+                        JOIN stories s ON s.id = st.story_id
+                        WHERE s.is_shared = 1 OR s.owner_user_id = ?
+                        ORDER BY s.title ASC
+                        """,
+                        (user["id"],),
+                    ).fetchall():
+                        story_links.setdefault(int(sr["transaction_id"]), []).append(
+                            {"id": int(sr["id"]), "title": sr["title"]}
+                        )
                 items = []
+                txn_ids = [int(r["id"]) for r in rows]
+                split_map = get_splits_for_transactions(ctx.db, txn_ids, user["id"])
+                from datetime import datetime as _dt
+                local_tz = get_local_tz()
                 for r in rows:
                     d = dict(r)
+                    if not (d.get("txn_time") or "").strip() and d.get("email_received_at"):
+                        rp = parse_iso_timestamp(d["email_received_at"])
+                        if rp:
+                            d["txn_time"] = _dt.fromtimestamp(rp[1], tz=local_tz).strftime("%H:%M")
                     d["is_shared"] = bool(d["is_shared"])
                     d["can_toggle_share"] = d["account_owner_type"] == "personal" and d["owner_user_id"] == user["id"]
+                    d["stories"] = story_links.get(int(d["id"]), [])
+                    d["split"] = split_map.get(int(d["id"]))
+                    # Strict privacy: never expose partner's Timeline location even on shared/joint txns
+                    if d.get("location_visit_user_id") is not None and int(d["location_visit_user_id"]) != int(user["id"]):
+                        d["location_lat"] = None
+                        d["location_lng"] = None
+                        d["location_label"] = ""
+                        d["location_semantic_type"] = ""
+                        d["location_place_id"] = ""
+                        d["location_match_type"] = ""
+                        d["location_offset_min"] = None
+                        d["location_visit_id"] = None
+                        d["location_visit_user_id"] = None
                     items.append(d)
                 self._send_json(200, {"transactions": items})
+                return
+
+            if path == "/api/splits":
+                self._send_json(200, get_splits_overview(ctx.db, user["id"], qs.get("month")))
+                return
+
+            if path == "/api/timeline/status":
+                self._send_json(200, get_timeline_status(ctx.db, user["id"]))
+                return
+
+            if path == "/api/timeline/summary":
+                places = get_place_spend_summary(ctx.db, user["id"], qs.get("month"))
+                self._send_json(200, {"month": qs.get("month") or "", "places": places})
+                return
+
+            if path == "/api/timeline/map":
+                scope = qs.get("scope", "all")
+                if scope not in ("all", "home", "personal"):
+                    scope = "all"
+                include_all = qs.get("all_types") == "1"
+                data = get_map_transactions(
+                    ctx.db,
+                    user["id"],
+                    month=qs.get("month"),
+                    scope=scope,
+                    include_all_types=include_all,
+                )
+                self._send_json(200, data)
+                return
+
+            if path == "/api/stories":
+                with ctx.db.read() as conn:
+                    srows = conn.execute(
+                        """
+                        SELECT s.*, u.display_name AS owner_name
+                        FROM stories s
+                        LEFT JOIN users u ON u.id = s.owner_user_id
+                        WHERE s.is_shared = 1 OR s.owner_user_id = ?
+                        ORDER BY CASE WHEN s.status = 'open' THEN 0 ELSE 1 END, s.updated_at DESC, s.id DESC
+                        """,
+                        (user["id"],),
+                    ).fetchall()
+                    out_stories = []
+                    for sr in srows:
+                        sd = dict(sr)
+                        sd["is_shared"] = bool(sd["is_shared"])
+                        sd["exclude_from_totals"] = bool(sd["exclude_from_totals"])
+                        sd["can_edit"] = sd["owner_user_id"] == user["id"]
+                        txns = conn.execute(
+                            """
+                            SELECT t.id, t.txn_date, t.amount, t.currency, t.direction, t.category_type,
+                                   t.merchant, t.description, a.name AS account_name, a.identifier AS account_identifier,
+                                   st.note AS story_note
+                            FROM story_transactions st
+                            JOIN transactions t ON t.id = st.transaction_id
+                            JOIN accounts a ON a.id = t.account_id
+                            WHERE st.story_id = ?
+                              AND (a.owner_type = 'joint' OR t.is_shared = 1 OR t.owner_user_id = ?)
+                            ORDER BY t.txn_date ASC, t.id ASC
+                            """,
+                            (sd["id"], user["id"]),
+                        ).fetchall()
+                        txn_list = [dict(tr) for tr in txns]
+                        total_debit = sum(float(x["amount"]) for x in txn_list if x["direction"] == "debit")
+                        total_credit = sum(float(x["amount"]) for x in txn_list if x["direction"] == "credit")
+                        sd["transactions"] = txn_list
+                        sd["total_debit"] = round(total_debit, 2)
+                        sd["total_credit"] = round(total_credit, 2)
+                        sd["net"] = round(total_credit - total_debit, 2)
+                        sd["txn_count"] = len(txn_list)
+                        out_stories.append(sd)
+                self._send_json(200, {"stories": out_stories})
                 return
 
             if path == "/api/bills":
@@ -410,8 +551,9 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
         def do_POST(self) -> None:
             parsed = urlparse(self.path)
             path = parsed.path
+            max_bytes = 60_000_000 if path == "/api/timeline/import" else 2_000_000
             try:
-                body = self._read_json()
+                body = self._read_json(max_bytes=max_bytes)
             except ValueError as exc:
                 self._send_error(400, str(exc))
                 return
@@ -526,15 +668,29 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                 return
 
             if path == "/api/settings/llm":
-                model = str(body.get("openrouter_model") or "").strip()
-                if not model:
-                    with ctx.db.write() as conn:
-                        conn.execute("DELETE FROM app_settings WHERE key = 'openrouter_model'")
-                    effective = ctx.settings.openrouter_model
+                if "openrouter_model" in body:
+                    model = str(body.get("openrouter_model") or "").strip()
+                    if not model:
+                        with ctx.db.write() as conn:
+                            conn.execute("DELETE FROM app_settings WHERE key = 'openrouter_model'")
+                        effective = ctx.settings.openrouter_model
+                    else:
+                        ctx.db.set_setting("openrouter_model", model[:120])
+                        effective = model[:120]
                 else:
-                    ctx.db.set_setting("openrouter_model", model[:120])
-                    effective = model[:120]
-                self._send_json(200, {"ok": True, "openrouter_model": effective, "is_overridden": bool(model)})
+                    effective = ctx.db.get_setting("openrouter_model", "").strip() or ctx.settings.openrouter_model
+                if body.get("llm_fallback_enabled") is not None:
+                    ctx.db.set_setting("llm_fallback_enabled", "1" if body.get("llm_fallback_enabled") else "0")
+                fallback_on = ctx.db.get_setting("llm_fallback_enabled", "1").strip() not in ("0", "false", "no")
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "openrouter_model": effective,
+                        "is_overridden": bool(ctx.db.get_setting("openrouter_model", "").strip()),
+                        "llm_fallback_enabled": fallback_on,
+                    },
+                )
                 return
 
             if path == "/api/profile/notifications":
@@ -583,6 +739,55 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                 self._send_json(201, {"ok": True, "id": aid})
                 return
 
+            m_acct_paid = re.fullmatch(r"/api/accounts/(\d+)/mark-paid", path)
+            if m_acct_paid:
+                aid = int(m_acct_paid.group(1))
+                with ctx.db.read() as conn:
+                    acct = conn.execute("SELECT * FROM accounts WHERE id = ? AND is_active = 1", (aid,)).fetchone()
+                if not acct or (acct["owner_type"] == "personal" and acct["owner_user_id"] != user["id"]):
+                    self._send_error(404, "Account not found")
+                    return
+                paid_date = str(body.get("paid_date") or "").strip()[:10]
+                try:
+                    amount = round(float(body.get("amount") or 0.0), 2)
+                except (TypeError, ValueError):
+                    amount = 0.0
+                if not paid_date or amount <= 0:
+                    self._send_error(400, "paid_date and a positive amount are required")
+                    return
+                now = utc_now()
+                dhash = compute_txn_dedup_hash(aid, paid_date, amount, "debit", "Manual Bill Payment", f"paid-{secrets.token_hex(6)}")
+                with ctx.db.write() as conn:
+                    tid = conn.execute(
+                        "INSERT INTO transactions(account_id, owner_user_id, txn_date, amount, currency, direction, "
+                        "category_type, category, merchant, description, dedup_hash, is_shared, "
+                        "split_mode, home_share_pct, source, parse_method, created_at, updated_at) "
+                        "VALUES (?, ?, ?, ?, ?, 'debit', 'bill_payment', 'Bill Payment', ?, ?, ?, ?, "
+                        "'joint_covered', 100.0, 'manual', 'manual', ?, ?)",
+                        (
+                            aid,
+                            acct["owner_user_id"],
+                            paid_date,
+                            amount,
+                            acct["currency"],
+                            f"{acct['name']} Payment",
+                            "Marked paid manually (no email alert)",
+                            dhash,
+                            1 if acct["owner_type"] == "joint" else 0,
+                            now,
+                            now,
+                        ),
+                    ).lastrowid
+                    # Also clear any pending/partial bills tied directly to this card
+                    conn.execute(
+                        "UPDATE bills SET paid_amount = total_amount_due, status = 'paid', paid_at = ?, "
+                        "silenced_until = NULL, updated_at = ? "
+                        "WHERE account_id = ? AND status IN ('pending', 'partial')",
+                        (now, now, aid),
+                    )
+                self._send_json(201, {"ok": True, "account_id": aid, "transaction_id": tid, "paid_date": paid_date, "amount": amount})
+                return
+
             if path == "/api/transactions":
                 account_id = int(body.get("account_id") or 0)
                 try:
@@ -614,7 +819,7 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                 home_share_pct = max(0.0, min(100.0, home_share_pct))
 
                 now = utc_now()
-                dedup_hash = compute_txn_dedup_hash(account_id, txn_date, amount, direction, merchant, ref or f"man-{now}")
+                dedup_hash = compute_txn_dedup_hash(account_id, txn_date, amount, direction, merchant, ref or f"man-{secrets.token_hex(6)}")
                 with ctx.db.write() as conn:
                     tid = conn.execute(
                         "INSERT INTO transactions(account_id, owner_user_id, txn_date, amount, currency, direction, "
@@ -644,7 +849,223 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                         ),
                     ).lastrowid
                 matched = match_transaction_to_bills(ctx.db, int(tid), ctx.settings)
-                self._send_json(201, {"ok": True, "id": tid, "matched_bills": matched})
+                transfer_hit = apply_counterparty_transfer_check(ctx.db, int(tid))
+                transfer_pairs = reconcile_internal_transfers(ctx.db)
+                self._send_json(
+                    201,
+                    {
+                        "ok": True,
+                        "id": tid,
+                        "matched_bills": matched,
+                        "marked_transfer": bool(transfer_hit),
+                        "transfer_pairs": transfer_pairs,
+                    },
+                )
+                return
+
+            if path == "/api/timeline/import":
+                payload = body.get("data") if isinstance(body.get("data"), dict) else body
+                try:
+                    win = max(5, min(240, int(body.get("window_minutes") or DEFAULT_WINDOW_MINUTES)))
+                except (TypeError, ValueError):
+                    win = DEFAULT_WINDOW_MINUTES
+                use_cutoff = bool(body.get("use_start_date_cutoff", True))
+                cutoff = ctx.settings.email_start_date if use_cutoff else ""
+                res = import_timeline_data(
+                    ctx.db,
+                    user["id"],
+                    payload,
+                    correlate=bool(body.get("correlate", True)),
+                    window_minutes=win,
+                    start_date_cutoff=cutoff,
+                )
+                self._send_json(200, res)
+                return
+
+            if path == "/api/timeline/correlate":
+                try:
+                    win = max(5, min(240, int(body.get("window_minutes") or DEFAULT_WINDOW_MINUTES)))
+                except (TypeError, ValueError):
+                    win = DEFAULT_WINDOW_MINUTES
+                res = correlate_user_transactions(
+                    ctx.db,
+                    user["id"],
+                    window_minutes=win,
+                    overwrite=bool(body.get("overwrite", True)),
+                )
+                self._send_json(200, {"ok": True, **res})
+                return
+
+            if path == "/api/timeline/places":
+                label = str(body.get("label") or "").strip()
+                try:
+                    lat = float(body.get("lat"))
+                    lng = float(body.get("lng"))
+                    radius_m = float(body.get("radius_m") or DEFAULT_RADIUS_METERS)
+                except (TypeError, ValueError):
+                    self._send_error(400, "Valid label, lat, and lng are required")
+                    return
+                if not label or not (-90.0 <= lat <= 90.0) or not (-180.0 <= lng <= 180.0):
+                    self._send_error(400, "Valid label, lat, and lng are required")
+                    return
+                res = upsert_saved_place(
+                    ctx.db,
+                    user["id"],
+                    label=label,
+                    lat=lat,
+                    lng=lng,
+                    radius_m=radius_m,
+                    place_id=str(body.get("place_id") or ""),
+                )
+                self._send_json(201, {"ok": True, "place": res})
+                return
+
+            m_split_post = re.fullmatch(r"/api/transactions/(\d+)/split", path)
+            if m_split_post:
+                tid = int(m_split_post.group(1))
+                split_type = str(body.get("split_type") or "equal_50_50").strip()
+                participants = body.get("participants")
+                if not isinstance(participants, list):
+                    self._send_error(400, "participants array is required")
+                    return
+                payer_raw = body.get("paid_by_user_id")
+                paid_by_uid = int(payer_raw) if str(payer_raw or "").isdigit() else None
+                try:
+                    res = upsert_transaction_split(
+                        ctx.db,
+                        tid,
+                        user["id"],
+                        split_type=split_type,
+                        participants=participants,
+                        paid_by_user_id=paid_by_uid,
+                        note=str(body.get("note") or ""),
+                    )
+                    self._send_json(200, {"ok": True, "split": res})
+                except LookupError as exc:
+                    self._send_error(404, str(exc))
+                except ValueError as exc:
+                    self._send_error(400, str(exc))
+                return
+
+            m_note_post = re.fullmatch(r"/api/transactions/(\d+)/note", path)
+            if m_note_post:
+                tid = int(m_note_post.group(1))
+                with ctx.db.read() as conn:
+                    row = conn.execute(
+                        "SELECT t.id, t.owner_user_id, a.owner_type AS acct_owner_type "
+                        "FROM transactions t JOIN accounts a ON a.id = t.account_id WHERE t.id = ?",
+                        (tid,),
+                    ).fetchone()
+                if not row or (row["acct_owner_type"] == "personal" and row["owner_user_id"] != user["id"]):
+                    self._send_error(404, "Transaction not found")
+                    return
+                note_txt = str(body.get("note") or "").strip()[:500]
+                with ctx.db.write() as conn:
+                    conn.execute(
+                        "UPDATE transactions SET notes = ?, updated_at = ? WHERE id = ?",
+                        (note_txt, utc_now(), tid),
+                    )
+                self._send_json(200, {"ok": True, "id": tid, "notes": note_txt})
+                return
+
+            if path == "/api/transactions/reconcile-transfers":
+                pairs = reconcile_internal_transfers(
+                    ctx.db,
+                    max_days=max(0, min(7, int(body.get("max_days", 2)))),
+                )
+                self._send_json(200, {"ok": True, "pairs_found": len(pairs), "pairs": pairs})
+                return
+
+            m_ctype = re.fullmatch(r"/api/transactions/(\d+)/category-type", path)
+            if m_ctype:
+                tid = int(m_ctype.group(1))
+                new_type = str(body.get("category_type") or "").strip().lower()
+                if new_type not in ("expense", "income", "investment", "self_transfer", "bill_payment", "settlement", "refunded", "borrowed"):
+                    self._send_error(400, "Invalid category_type")
+                    return
+                with ctx.db.read() as conn:
+                    row = conn.execute(
+                        "SELECT t.*, a.owner_type AS acct_owner_type FROM transactions t JOIN accounts a ON a.id = t.account_id WHERE t.id = ?",
+                        (tid,),
+                    ).fetchone()
+                if not row or (row["acct_owner_type"] == "personal" and row["owner_user_id"] != user["id"]):
+                    self._send_error(404, "Transaction not found")
+                    return
+                cat_map = {
+                    "self_transfer": "Transfer",
+                    "settlement": "Settlement",
+                    "investment": "Investments",
+                    "income": "Income",
+                    "bill_payment": "Bill Payment",
+                    "refunded": "Refunded",
+                    "borrowed": "Borrowed",
+                }
+                new_cat = cat_map.get(new_type, "General")
+                now = utc_now()
+                with ctx.db.write() as conn:
+                    if new_type == "settlement":
+                        # Determine recipient user (explicit, paired leg's owner, or the other household user)
+                        to_uid = body.get("settlement_to_user_id")
+                        pair_row = None
+                        if row["transfer_pair_id"]:
+                            pair_row = conn.execute(
+                                "SELECT id, owner_user_id, direction FROM transactions WHERE id = ?",
+                                (int(row["transfer_pair_id"]),),
+                            ).fetchone()
+                        if not to_uid and pair_row and pair_row["owner_user_id"] and pair_row["owner_user_id"] != row["owner_user_id"]:
+                            to_uid = int(pair_row["owner_user_id"])
+                        if not to_uid:
+                            other_u = conn.execute(
+                                "SELECT id FROM users WHERE id != ? ORDER BY id ASC LIMIT 1",
+                                (user["id"],),
+                            ).fetchone()
+                            to_uid = int(other_u["id"]) if other_u else None
+                        to_uid_val = int(to_uid) if str(to_uid or "").isdigit() else None
+                        conn.execute(
+                            "UPDATE transactions SET category_type = 'settlement', category = 'Settlement', "
+                            "transfer_kind = 'settlement', settlement_to_user_id = ?, is_shared = 0, updated_at = ? WHERE id = ?",
+                            (to_uid_val, now, tid),
+                        )
+                        # Sync paired leg as settlement too (privacy-safe: only updates category_type/settlement_to_user_id)
+                        if pair_row:
+                            conn.execute(
+                                "UPDATE transactions SET category_type = 'settlement', category = 'Settlement', "
+                                "transfer_kind = 'settlement', settlement_to_user_id = ?, updated_at = ? WHERE id = ?",
+                                (to_uid_val, now, int(pair_row["id"])),
+                            )
+                        self._send_json(
+                            200,
+                            {
+                                "ok": True,
+                                "id": tid,
+                                "category_type": "settlement",
+                                "category": "Settlement",
+                                "settlement_to_user_id": to_uid_val,
+                            },
+                        )
+                        return
+                    if new_type == "borrowed":
+                        conn.execute(
+                            "UPDATE transactions SET category_type = 'borrowed', category = 'Borrowed', "
+                            "transfer_kind = 'borrowed', is_shared = 0, settlement_to_user_id = NULL, updated_at = ? WHERE id = ?",
+                            (now, tid),
+                        )
+                        if row["transfer_pair_id"]:
+                            conn.execute(
+                                "UPDATE transactions SET category_type = 'borrowed', category = 'Borrowed', "
+                                "transfer_kind = 'borrowed', settlement_to_user_id = NULL, updated_at = ? WHERE id = ?",
+                                (now, int(row["transfer_pair_id"])),
+                            )
+                        self._send_json(200, {"ok": True, "id": tid, "category_type": "borrowed", "category": "Borrowed"})
+                        return
+                    conn.execute(
+                        "UPDATE transactions SET category_type = ?, category = ?, "
+                        "transfer_pair_id = CASE WHEN ? = 'self_transfer' THEN transfer_pair_id ELSE NULL END, "
+                        "transfer_kind = CASE WHEN ? = 'self_transfer' THEN transfer_kind ELSE '' END, "
+                        "settlement_to_user_id = NULL, updated_at = ? WHERE id = ?",
+                        (new_type, new_cat, new_type, new_type, now, tid),
+                    )
+                self._send_json(200, {"ok": True, "id": tid, "category_type": new_type, "category": new_cat})
                 return
 
             # Toggle visibility (#5): private personal expense <-> Home Expense
@@ -673,16 +1094,97 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                 split_mode = str(body.get("split_mode") or row["split_mode"] or "joint_covered")
                 if split_mode not in ("joint_covered", "split_50_50", "custom"):
                     split_mode = "joint_covered"
-                pct = float(body.get("home_share_pct", row["home_share_pct"] if row["home_share_pct"] else 100.0))
-                pct = max(0.0, min(100.0, pct))
+                txn_amt = float(row["amount"])
+                raw_exact = body.get("home_share_amount")
+                exact_amt: float | None = None
+                if not new_shared:
+                    pct = 100.0
+                    exact_amt = None
+                elif raw_exact not in (None, ""):
+                    exact_amt = round(max(0.0, min(txn_amt, float(raw_exact))), 2)
+                    pct = round((exact_amt / txn_amt) * 100.0, 2) if txn_amt > 0 else 0.0
+                    split_mode = "custom"
+                elif split_mode == "split_50_50":
+                    exact_amt = round(txn_amt / 2.0, 2)
+                    pct = 50.0
+                elif split_mode == "joint_covered":
+                    exact_amt = None
+                    pct = 100.0
+                else:
+                    pct = float(body.get("home_share_pct", row["home_share_pct"] if row["home_share_pct"] else 100.0))
+                    pct = max(0.0, min(100.0, pct))
                 now = utc_now()
                 with ctx.db.write() as conn:
                     conn.execute(
                         "UPDATE transactions SET is_shared = ?, shared_by_user_id = ?, shared_at = ?, "
-                        "split_mode = ?, home_share_pct = ?, updated_at = ? WHERE id = ?",
-                        (new_shared, user["id"] if new_shared else None, now if new_shared else None, split_mode, pct, now, tid),
+                        "split_mode = ?, home_share_pct = ?, home_share_amount = ?, updated_at = ? WHERE id = ?",
+                        (new_shared, user["id"] if new_shared else None, now if new_shared else None, split_mode, pct, exact_amt, now, tid),
                     )
-                self._send_json(200, {"ok": True, "id": tid, "is_shared": bool(new_shared), "split_mode": split_mode, "home_share_pct": pct})
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "id": tid,
+                        "is_shared": bool(new_shared),
+                        "split_mode": split_mode,
+                        "home_share_pct": pct,
+                        "home_share_amount": exact_amt,
+                    },
+                )
+                return
+
+            if path == "/api/stories":
+                title = str(body.get("title") or "").strip()
+                if not title:
+                    self._send_error(400, "Story title is required")
+                    return
+                now = utc_now()
+                with ctx.db.write() as conn:
+                    sid = conn.execute(
+                        "INSERT INTO stories(title, notes, owner_user_id, is_shared, status, exclude_from_totals, created_at, updated_at) "
+                        "VALUES (?, ?, ?, ?, 'open', ?, ?, ?)",
+                        (
+                            title[:120],
+                            str(body.get("notes") or "").strip()[:500],
+                            user["id"],
+                            1 if body.get("is_shared", False) else 0,
+                            0,  # Stories are purely a record and never exclude transactions from monthly totals
+                            now,
+                            now,
+                        ),
+                    ).lastrowid
+                self._send_json(201, {"ok": True, "id": sid})
+                return
+
+            m_story_add = re.fullmatch(r"/api/stories/(\d+)/transactions", path)
+            if m_story_add:
+                sid = int(m_story_add.group(1))
+                tid = int(body.get("transaction_id") or 0)
+                if tid <= 0:
+                    self._send_error(400, "transaction_id is required")
+                    return
+                with ctx.db.read() as conn:
+                    story = conn.execute("SELECT * FROM stories WHERE id = ?", (sid,)).fetchone()
+                    txn = conn.execute(
+                        "SELECT t.*, a.owner_type AS acct_owner_type FROM transactions t JOIN accounts a ON a.id = t.account_id WHERE t.id = ?",
+                        (tid,),
+                    ).fetchone()
+                if not story or (not story["is_shared"] and story["owner_user_id"] != user["id"]):
+                    self._send_error(404, "Story not found")
+                    return
+                if not txn or (txn["acct_owner_type"] == "personal" and not txn["is_shared"] and txn["owner_user_id"] != user["id"]):
+                    self._send_error(404, "Transaction not found")
+                    return
+                note = str(body.get("note") or "").strip()[:200]
+                now = utc_now()
+                with ctx.db.write() as conn:
+                    conn.execute(
+                        "INSERT INTO story_transactions(story_id, transaction_id, note, created_at) VALUES (?, ?, ?, ?) "
+                        "ON CONFLICT(story_id, transaction_id) DO UPDATE SET note = excluded.note",
+                        (sid, tid, note, now),
+                    )
+                    conn.execute("UPDATE stories SET updated_at = ? WHERE id = ?", (now, sid))
+                self._send_json(201, {"ok": True, "story_id": sid, "transaction_id": tid})
                 return
 
             if path == "/api/bills":
@@ -731,7 +1233,13 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                             now,
                         ),
                     ).lastrowid
-                self._send_json(201, {"ok": True, "id": bid})
+                matched = match_all_pending_bills(ctx.db, ctx.settings)
+                self._send_json(201, {"ok": True, "id": bid, "matched": matched})
+                return
+
+            if path == "/api/bills/match-payments":
+                matched = match_all_pending_bills(ctx.db, ctx.settings)
+                self._send_json(200, {"ok": True, "matched": matched})
                 return
 
             m_bill_action = re.fullmatch(r"/api/bills/(\d+)/(silence|unsilence|mark-paid|assign)", path)
@@ -1030,6 +1538,37 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                 self._send_json(200, {"ok": True, "id": aid})
                 return
 
+            m_story_put = re.fullmatch(r"/api/stories/(\d+)", path)
+            if m_story_put:
+                sid = int(m_story_put.group(1))
+                with ctx.db.read() as conn:
+                    existing = conn.execute("SELECT * FROM stories WHERE id = ?", (sid,)).fetchone()
+                if not existing or existing["owner_user_id"] != user["id"]:
+                    self._send_error(404, "Story not found")
+                    return
+                title = str(body.get("title", existing["title"])).strip()
+                if not title:
+                    self._send_error(400, "Story title is required")
+                    return
+                status_val = str(body.get("status", existing["status"])).lower()
+                if status_val not in ("open", "settled"):
+                    status_val = existing["status"]
+                with ctx.db.write() as conn:
+                    conn.execute(
+                        "UPDATE stories SET title = ?, notes = ?, is_shared = ?, status = ?, exclude_from_totals = ?, updated_at = ? WHERE id = ?",
+                        (
+                            title[:120],
+                            str(body.get("notes", existing["notes"] or "")).strip()[:500],
+                            1 if body.get("is_shared", bool(existing["is_shared"])) else 0,
+                            status_val,
+                            1 if body.get("exclude_from_totals", bool(existing["exclude_from_totals"])) else 0,
+                            utc_now(),
+                            sid,
+                        ),
+                    )
+                self._send_json(200, {"ok": True, "id": sid})
+                return
+
             m_mb_put = re.fullmatch(r"/api/mailboxes/(\d+)", path)
             if m_mb_put:
                 mid = int(m_mb_put.group(1))
@@ -1067,6 +1606,20 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
             if not user:
                 return
 
+            m_split_del = re.fullmatch(r"/api/transactions/(\d+)/split", path)
+            if m_split_del:
+                tid = int(m_split_del.group(1))
+                try:
+                    ok = delete_transaction_split(ctx.db, tid, user["id"])
+                except LookupError as exc:
+                    self._send_error(404, str(exc))
+                    return
+                if not ok:
+                    self._send_error(404, "Split not found")
+                    return
+                self._send_json(200, {"ok": True, "transaction_id": tid})
+                return
+
             m_txn = re.fullmatch(r"/api/transactions/(\d+)", path)
             if m_txn:
                 tid = int(m_txn.group(1))
@@ -1093,6 +1646,48 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                     return
                 with ctx.db.write() as conn:
                     conn.execute("DELETE FROM mailboxes WHERE id = ?", (mid,))
+                self._send_json(200, {"ok": True})
+                return
+
+            m_story_rm_txn = re.fullmatch(r"/api/stories/(\d+)/transactions/(\d+)", path)
+            if m_story_rm_txn:
+                sid = int(m_story_rm_txn.group(1))
+                tid = int(m_story_rm_txn.group(2))
+                with ctx.db.read() as conn:
+                    story = conn.execute("SELECT * FROM stories WHERE id = ?", (sid,)).fetchone()
+                if not story or (not story["is_shared"] and story["owner_user_id"] != user["id"]):
+                    self._send_error(404, "Story not found")
+                    return
+                with ctx.db.write() as conn:
+                    conn.execute("DELETE FROM story_transactions WHERE story_id = ? AND transaction_id = ?", (sid, tid))
+                    conn.execute("UPDATE stories SET updated_at = ? WHERE id = ?", (utc_now(), sid))
+                self._send_json(200, {"ok": True})
+                return
+
+            m_story_del = re.fullmatch(r"/api/stories/(\d+)", path)
+            if m_story_del:
+                sid = int(m_story_del.group(1))
+                with ctx.db.read() as conn:
+                    story = conn.execute("SELECT * FROM stories WHERE id = ?", (sid,)).fetchone()
+                if not story or story["owner_user_id"] != user["id"]:
+                    self._send_error(404, "Story not found")
+                    return
+                with ctx.db.write() as conn:
+                    conn.execute("DELETE FROM stories WHERE id = ?", (sid,))
+                self._send_json(200, {"ok": True})
+                return
+
+            if path == "/api/timeline":
+                res = clear_user_timeline(ctx.db, user["id"])
+                self._send_json(200, {"ok": True, **res})
+                return
+
+            m_place_del = re.fullmatch(r"/api/timeline/places/(\d+)", path)
+            if m_place_del:
+                ok = delete_saved_place(ctx.db, user["id"], int(m_place_del.group(1)))
+                if not ok:
+                    self._send_error(404, "Saved place not found")
+                    return
                 self._send_json(200, {"ok": True})
                 return
 

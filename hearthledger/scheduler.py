@@ -3,7 +3,7 @@ from __future__ import annotations
 import logging
 import threading
 
-from .billing import run_daily_bill_reminders
+from .billing import match_all_pending_bills, run_daily_bill_reminders, run_monthly_cc_settlement_reminders
 from .config import Settings
 from .db import Database
 from .imap_sync import sync_all_mailboxes
@@ -51,7 +51,9 @@ class BackgroundScheduler:
             return
         while not self._stop.is_set():
             try:
+                match_all_pending_bills(self.db, self.settings)
                 run_daily_bill_reminders(self.db, self.settings, force=False)
+                run_monthly_cc_settlement_reminders(self.db, self.settings, force=False)
             except Exception as exc:
                 logger.warning("Scheduled bill reminder error: %s", exc)
             if self._stop.wait(interval):
