@@ -10,7 +10,7 @@ A lightweight, **self-hosted, email-only** family expense, investment, and bill-
 - **Email-only ingestion (works equally for Android & iOS):**
   - Polls any IMAP mailbox (separate Gmail/Outlook inboxes or a single forwarded inbox) using a dedicated label/folder so your personal emails stay untouched.
   - Tracks **spends**, **investments/SIPs**, **income**, and **self-transfers** per account (transfers don't inflate spending totals).
-  - Fast offline **regex parser** first + **OpenRouter cheap-LLM fallback** (default `google/gemini-2.0-flash-lite-001`) only when regex can't parse a finance-looking email. Token usage is logged in Sync & Settings.
+  - Fast offline **regex parser** first + **OpenRouter cheap-LLM fallback** (default `google/gemini-2.5-flash-lite`) only when regex can't parse a finance-looking email. Token usage is logged in Sync & Settings.
 - **Daily payment reminder alerts (TOTAL amount due, never minimum):**
   - Extracts `total_amount_due` and stores `minimum_amount_due` separately purely for display.
   - Paying only the minimum amount due marks the bill **Partial** and **keeps firing daily alerts** for the remaining balance.

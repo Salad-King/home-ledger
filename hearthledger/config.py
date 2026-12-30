@@ -101,7 +101,7 @@ class Settings:
             enable_scheduler=_env_bool("ENABLE_SCHEDULER", True),
             openrouter_api_key=os.environ.get("OPENROUTER_API_KEY", "").strip(),
             openrouter_model=os.environ.get(
-                "OPENROUTER_MODEL", "google/gemini-2.0-flash-lite-001"
+                "OPENROUTER_MODEL", "google/gemini-2.5-flash-lite"
             ).strip(),
             openrouter_base_url=os.environ.get(
                 "OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1"

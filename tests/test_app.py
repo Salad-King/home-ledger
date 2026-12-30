@@ -33,7 +33,7 @@ def _make_settings(tmp_dir: Path, port: int = 0) -> Settings:
         reminder_check_interval_seconds=1800,
         enable_scheduler=False,
         openrouter_api_key="sk-or-test-key",
-        openrouter_model="google/gemini-2.0-flash-lite-001",
+        openrouter_model="google/gemini-2.5-flash-lite",
         openrouter_base_url="https://openrouter.ai/api/v1",
         openrouter_app_name="HearthLedgerTest",
         ntfy_server_url="https://ntfy.sh",
@@ -118,7 +118,7 @@ class TestOpenRouterFallbackAndBilling(unittest.TestCase):
 
             fake_response_body = json.dumps(
                 {
-                    "model": "google/gemini-2.0-flash-lite-001",
+                    "model": "google/gemini-2.5-flash-lite",
                     "usage": {"total_tokens": 182},
                     "choices": [
                         {
