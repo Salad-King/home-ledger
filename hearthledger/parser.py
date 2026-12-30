@@ -1,0 +1,559 @@
+from __future__ import annotations
+
+import hashlib
+import html
+import re
+from dataclasses import dataclass, field
+from datetime import datetime
+from typing import Any
+
+# Fast skip patterns for non-transaction noise (saves OpenRouter tokens)
+NOISE_SUBJECT_RE = re.compile(
+    r"\b("
+    r"otp|one[- ]time password|verification code|login alert|password reset|"
+    r"new sign[- ]?in|welcome to|newsletter|exclusive offer|pre[- ]?approved|"
+    r"cashback offer|flat \d+%|up to \d+% off|survey|feedback|webinar|unsubscribe"
+    r")\b",
+    re.IGNORECASE,
+)
+
+# Finance-signal keywords used to decide whether an unmatched email merits an LLM fallback call
+FINANCE_SIGNAL_RE = re.compile(
+    r"("
+    r"rs\.?|inr|₹|rupees?|\$|usd|dollars?|€|eur|euros?|£|gbp|pounds?|"
+    r"debited|credited|spent|purchase|transaction|payment|paid|upi|neft|imps|rtgs|"
+    r"total\s+(?:amount\s+)?due|amount\s+payable|statement|bill|invoice|overdue|reminder|"
+    r"due\s+date|payment\s+due|minimum\s+(?:amount\s+)?due|maintenance|upkeep|rent|charges?|"
+    r"sip|mutual\s+fund|allotted|redemption|dividend|emi|auto[- ]debit|credit\s+card|debit\s+card|"
+    r"account\s+ending|a/c"
+    r")",
+    re.IGNORECASE,
+)
+
+BILL_SIGNAL_RE = re.compile(
+    r"("
+    r"total\s+(?:amount\s+)?due|minimum\s+(?:amount\s+)?due|min\.?\s+due|"
+    r"payment\s+reminder|bill\s+reminder|statement\s+generated|e[- ]?statement|"
+    r"amount\s+payable|total\s+outstanding|due\s+date|payment\s+due\s+(?:on|by|date)|"
+    r"electricity\s+bill|broadband\s+bill|water\s+bill|gas\s+bill|emi\s+due"
+    r")",
+    re.IGNORECASE,
+)
+
+INVESTMENT_SIGNAL_RE = re.compile(
+    r"("
+    r"\bsip\b|mutual\s+fund|units?\s+allotted|nav\s+of|folio|demat|equity|etf|"
+    r"zerodha|groww|kuvera|coin\s+by|upstox|angel\s+one|ppf|nps|fixed\s+deposit|\bfd\b|"
+    r"recurring\s+deposit|stock\s+purchase|order\s+executed.*(?:buy|shares)"
+    r")",
+    re.IGNORECASE,
+)
+
+BILL_PAYMENT_SIGNAL_RE = re.compile(
+    r"("
+    r"credit\s+card\s+payment|card\s+bill\s+payment|payment\s+received\s+(?:towards|for)|"
+    r"thank\s+you\s+for\s+(?:your\s+)?payment|bill\s+payment\s+(?:successful|confirmed)|"
+    r"paid\s+towards.*(?:card|bill)|cred\s+club|cheq\s+payment|bbps"
+    r")",
+    re.IGNORECASE,
+)
+
+TRANSFER_SIGNAL_RE = re.compile(
+    r"("
+    r"self[- ]?transfer|transfer\s+to\s+own|fund\s+transfer\s+to\s+joint|"
+    r"joint\s+account\s+transfer|internal\s+transfer|wallet\s+load|top[- ]?up"
+    r")",
+    re.IGNORECASE,
+)
+
+AMT_PATTERN = r"(?:₹|rs\.?|inr|usd|\$|eur|€|gbp|£)\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)"
+AMT_RE = re.compile(AMT_PATTERN, re.IGNORECASE)
+
+TOTAL_DUE_RES = [
+    re.compile(
+        r"(?:total\s+(?:amount\s+)?due|total\s+outstanding|total\s+balance\s+due|"
+        r"total\s+payable|amount\s+payable|bill\s+amount|statement\s+amount|"
+        r"current\s+bill\s+amount|net\s+amount\s+due)\s*[:\-–=]?\s*" + AMT_PATTERN,
+        re.IGNORECASE,
+    ),
+    re.compile(
+        AMT_PATTERN + r"\s*(?:is\s+)?(?:the\s+)?(?:total\s+(?:amount\s+)?due|total\s+payable)",
+        re.IGNORECASE,
+    ),
+]
+
+MIN_DUE_RES = [
+    re.compile(
+        r"(?:minimum\s+(?:amount\s+)?due|min\.?\s+(?:amount\s+)?due|minimum\s+payment)"
+        r"\s*[:\-–=]?\s*" + AMT_PATTERN,
+        re.IGNORECASE,
+    ),
+]
+
+DUE_DATE_RES = [
+    re.compile(
+        r"(?:payment\s+due\s+(?:date|on|by)|due\s+(?:date|on|by)|pay\s+by|last\s+date(?:\s+to\s+pay)?)"
+        r"\s*[:\-–]?\s*"
+        r"([0-9]{1,2}[\-\/\s](?:[A-Za-z]{3,9}|[0-9]{1,2})[\-\/\s][0-9]{2,4}|[0-9]{4}\-[0-9]{2}\-[0-9]{2})",
+        re.IGNORECASE,
+    ),
+]
+
+TXN_DATE_RES = [
+    re.compile(
+        r"\bon\s+([0-9]{1,2}[\-\/\s](?:[A-Za-z]{3,9}|[0-9]{1,2})[\-\/\s][0-9]{2,4}|[0-9]{4}\-[0-9]{2}\-[0-9]{2})",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\bdate\s*[:\-]?\s*([0-9]{1,2}[\-\/\s](?:[A-Za-z]{3,9}|[0-9]{1,2})[\-\/\s][0-9]{2,4}|[0-9]{4}\-[0-9]{2}\-[0-9]{2})",
+        re.IGNORECASE,
+    ),
+]
+
+ACCOUNT_ID_RES = [
+    re.compile(
+        r"(?:card|account|a/c|acct|ending|no\.?)\s*(?:ending(?:\s+with|\s+in)?|number|no\.?)?\s*[:\-]?\s*[xX\*\.]{0,8}(\d{4})\b",
+        re.IGNORECASE,
+    ),
+    re.compile(r"[xX\*]{2,}(\d{4})\b"),
+]
+
+REF_ID_RE = re.compile(
+    r"(?:utr|ref(?:erence)?(?:\s*no\.?|\s*id|\s*number)?|txn\s*id|rrn|order\s*id|folio)\s*[:\-#]?\s*([A-Za-z0-9]{6,28})",
+    re.IGNORECASE,
+)
+
+MERCHANT_RES = [
+    re.compile(
+        r"(?:\bat\b|\bto\b|\btowards\b|\binfo\s*:\s*|\bvpa\s*)\s+([A-Za-z0-9][A-Za-z0-9\s&\.\-_@\/]{1,42}?)"
+        r"(?=\s+(?:on|via|ref|utr|avl|avail|if\s+not|for\s+any|dated|using)\b|[\.,;\n]|$)",
+        re.IGNORECASE,
+    ),
+    re.compile(r"(?:merchant|payee|beneficiary|biller)\s*[:\-]\s*([^\n,;]{2,48})", re.IGNORECASE),
+]
+
+DEBIT_RE = re.compile(
+    r"\b(debited|spent|purchase(?:d)?|charged|withdrawn|paid|sent|auto[- ]debit(?:ed)?|"
+    r"deducted|payment\s+of|order\s+executed)\b",
+    re.IGNORECASE,
+)
+CREDIT_RE = re.compile(
+    r"\b(credited|received|refund(?:ed)?|cashback|salary|deposit(?:ed)?|dividend|reversal)\b",
+    re.IGNORECASE,
+)
+
+DATE_FORMATS = (
+    "%Y-%m-%d",
+    "%d-%m-%Y",
+    "%d/%m/%Y",
+    "%d-%m-%y",
+    "%d/%m/%y",
+    "%d-%b-%Y",
+    "%d %b %Y",
+    "%d-%b-%y",
+    "%d %b %y",
+    "%d-%B-%Y",
+    "%d %B %Y",
+    "%d-%B-%y",
+    "%d %B %y",
+    "%b %d, %Y",
+    "%B %d, %Y",
+    "%Y/%m/%d",
+)
+
+CATEGORY_KEYWORDS: list[tuple[str, list[str]]] = [
+    ("Groceries", ["bigbasket", "blinkit", "zepto", "instamart", "dmart", "grocery", "supermarket", "fresh", "nature's basket", "more retail"]),
+    ("Dining", ["swiggy", "zomato", "restaurant", "cafe", "starbucks", "mcdonald", "kfc", "domino", "pizza", "bakery", "dining"]),
+    ("Utilities", ["bescom", "electricity", "power", "water", "gas", "indane", "hp gas", "airtel", "jio", "act fibernet", "broadband", "tata power", "adani electricity", "mseb"]),
+    ("Transport", ["uber", "ola", "rapido", "metro", "irctc", "indigo", "air india", "makemytrip", "petrol", "fuel", "shell", "hpcl", "bpcl", "fastag", "parking"]),
+    ("Shopping", ["amazon", "flipkart", "myntra", "ajio", "nykaa", "ikea", "croma", "reliance digital", "apple", "decathlon"]),
+    ("Healthcare", ["apollo", "pharmeasy", "1mg", "medplus", "hospital", "clinic", "pharmacy", "diagnostics", "doctor", "dental"]),
+    ("Rent & Home", ["rent", "nobroker", "society", "maintenance", "urban company", "mygate", "appliance", "furniture"]),
+    ("Subscriptions", ["netflix", "spotify", "prime", "youtube", "hotstar", "icloud", "google one", "chatgpt", "openai", "subscription"]),
+    ("Investments", ["sip", "mutual fund", "zerodha", "groww", "kuvera", "coin", "upstox", "nps", "ppf", "equity", "etf", "dividend"]),
+    ("Salary", ["salary", "payroll", "wages"]),
+]
+
+
+@dataclass
+class ParsedTransaction:
+    txn_date: str
+    amount: float
+    currency: str = "INR"
+    direction: str = "debit"
+    category_type: str = "expense"
+    category: str = "General"
+    merchant: str = ""
+    description: str = ""
+    reference_id: str = ""
+    account_identifier: str = ""
+    institution: str = ""
+    txn_time: str = ""
+    parse_method: str = "regex"
+    confidence: float = 0.85
+
+
+@dataclass
+class ParsedBill:
+    biller_name: str
+    total_amount_due: float
+    due_date: str
+    minimum_amount_due: float | None = None
+    currency: str = "INR"
+    bill_type: str = "credit_card"
+    account_identifier: str = ""
+    statement_key: str = ""
+    parse_method: str = "regex"
+    confidence: float = 0.85
+
+
+@dataclass
+class ParseResult:
+    kind: str  # "transaction" | "bill" | "skip" | "unknown"
+    transaction: ParsedTransaction | None = None
+    bill: ParsedBill | None = None
+    reason: str = ""
+    parse_method: str = "none"
+    llm_model: str = ""
+    llm_tokens: int = 0
+    extra: dict[str, Any] = field(default_factory=dict)
+
+
+def strip_html(raw: str) -> str:
+    if not raw:
+        return ""
+    if "<" not in raw:
+        return html.unescape(raw)
+    text = re.sub(r"(?is)<(script|style).*?>.*?</\1>", " ", raw)
+    text = re.sub(r"(?i)<br\s*/?>", "\n", text)
+    text = re.sub(r"(?i)</(p|div|tr|li|h[1-6])>", "\n", text)
+    text = re.sub(r"<[^>]+>", " ", text)
+    text = html.unescape(text)
+    text = re.sub(r"[ \t]+", " ", text)
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    return text.strip()
+
+
+def detect_currency(text: str, default: str = "INR") -> str:
+    if re.search(r"₹|\brs\.?\b|\binr\b", text, re.IGNORECASE):
+        return "INR"
+    if re.search(r"\busd\b|\$", text, re.IGNORECASE):
+        return "USD"
+    if re.search(r"\beur\b|€", text, re.IGNORECASE):
+        return "EUR"
+    if re.search(r"\bgbp\b|£", text, re.IGNORECASE):
+        return "GBP"
+    return default
+
+
+def parse_amount(raw: str) -> float | None:
+    try:
+        val = float(raw.replace(",", "").strip())
+        return round(val, 2) if val > 0 else None
+    except ValueError:
+        return None
+
+
+def parse_date(raw: str) -> str | None:
+    if not raw:
+        return None
+    cleaned = re.sub(r"\s+", " ", raw.strip().rstrip(".,;"))
+    cleaned = re.sub(r"(\d+)(st|nd|rd|th)\b", r"\1", cleaned, flags=re.IGNORECASE)
+    for fmt in DATE_FORMATS:
+        try:
+            dt = datetime.strptime(cleaned, fmt)
+            return dt.date().isoformat()
+        except ValueError:
+            continue
+    return None
+
+
+def guess_institution(sender: str, text: str) -> str:
+    combined = f"{sender} {text}".lower()
+    known = [
+        ("hdfc", "HDFC Bank"),
+        ("icici", "ICICI Bank"),
+        ("sbi", "SBI"),
+        ("axis", "Axis Bank"),
+        ("kotak", "Kotak Bank"),
+        ("idfc", "IDFC FIRST"),
+        ("amex", "American Express"),
+        ("american express", "American Express"),
+        ("citibank", "Citibank"),
+        ("hsbc", "HSBC"),
+        ("indusind", "IndusInd"),
+        ("onecard", "OneCard"),
+        ("zerodha", "Zerodha"),
+        ("groww", "Groww"),
+        ("kuvera", "Kuvera"),
+        ("paytm", "Paytm"),
+        ("phonepe", "PhonePe"),
+        ("cred", "CRED"),
+        ("bescom", "BESCOM"),
+        ("tata power", "Tata Power"),
+        ("adani", "Adani Electricity"),
+        ("airtel", "Airtel"),
+        ("jio", "Jio"),
+        ("act fibernet", "ACT Fibernet"),
+        ("chase", "Chase"),
+    ]
+    for needle, label in known:
+        if needle in combined:
+            return label
+    return ""
+
+
+def guess_category(text: str, category_type: str = "expense") -> str:
+    if category_type == "investment":
+        return "Investments"
+    if category_type == "self_transfer":
+        return "Transfer"
+    if category_type == "bill_payment":
+        return "Bill Payment"
+    low = text.lower()
+    for category, keywords in CATEGORY_KEYWORDS:
+        if any(kw in low for kw in keywords):
+            return category
+    if category_type == "income":
+        return "Income"
+    return "General"
+
+
+def _extract_account_id(text: str) -> str:
+    for rx in ACCOUNT_ID_RES:
+        m = rx.search(text)
+        if m:
+            return m.group(1)
+    return ""
+
+
+def _extract_ref(text: str) -> str:
+    m = REF_ID_RE.search(text)
+    return m.group(1) if m else ""
+
+
+def is_noise_email(subject: str, body: str) -> bool:
+    if NOISE_SUBJECT_RE.search(subject or ""):
+        # Make sure a genuine "total amount due" or "debited" statement isn't mistakenly dropped
+        if not (re.search(r"debited|total\s+(?:amount\s+)?due", body or "", re.IGNORECASE)):
+            return True
+    return False
+
+
+def has_finance_signal(subject: str, body: str) -> bool:
+    return bool(FINANCE_SIGNAL_RE.search(f"{subject}\n{body}"))
+
+
+def compute_txn_dedup_hash(
+    account_id: int | None,
+    txn_date: str,
+    amount: float,
+    direction: str,
+    merchant: str,
+    reference_id: str,
+) -> str:
+    if reference_id:
+        key = f"ref|{account_id or 0}|{reference_id.lower()}|{amount:.2f}|{direction}"
+    else:
+        norm_merchant = re.sub(r"[^a-z0-9]+", "", (merchant or "").lower())[:24]
+        key = f"fuzzy|{account_id or 0}|{txn_date}|{amount:.2f}|{direction}|{norm_merchant}"
+    return hashlib.sha256(key.encode("utf-8")).hexdigest()[:32]
+
+
+def compute_bill_dedup_hash(
+    biller_name: str,
+    account_identifier: str,
+    due_date: str,
+    total_amount_due: float,
+) -> str:
+    norm_biller = re.sub(r"[^a-z0-9]+", "", (biller_name or "").lower())[:32]
+    norm_id = re.sub(r"[^a-z0-9]+", "", (account_identifier or "").lower())[:16]
+    key = f"bill|{norm_biller}|{norm_id}|{due_date}|{total_amount_due:.2f}"
+    return hashlib.sha256(key.encode("utf-8")).hexdigest()[:32]
+
+
+def parse_bill_regex(sender: str, subject: str, body: str, default_currency: str = "INR") -> ParsedBill | None:
+    text = f"{subject}\n{body}"
+    if not BILL_SIGNAL_RE.search(text):
+        return None
+    # Do not confuse a completed bill payment confirmation with a due reminder
+    if BILL_PAYMENT_SIGNAL_RE.search(subject or "") and not re.search(
+        r"total\s+(?:amount\s+)?due", text, re.IGNORECASE
+    ):
+        return None
+
+    total_due: float | None = None
+    for rx in TOTAL_DUE_RES:
+        m = rx.search(text)
+        if m:
+            total_due = parse_amount(m.group(1))
+            if total_due:
+                break
+
+    min_due: float | None = None
+    for rx in MIN_DUE_RES:
+        m = rx.search(text)
+        if m:
+            min_due = parse_amount(m.group(1))
+            break
+
+    due_date: str | None = None
+    for rx in DUE_DATE_RES:
+        m = rx.search(text)
+        if m:
+            due_date = parse_date(m.group(1))
+            if due_date:
+                break
+
+    # Safety: NEVER fall back to minimum_amount_due as total_amount_due!
+    if total_due is None or due_date is None:
+        return None
+    if min_due is not None and abs(total_due - min_due) < 0.01 and total_due < 500:
+        # Suspicious match — let LLM fallback verify rather than alerting the wrong number
+        return None
+
+    institution = guess_institution(sender, text)
+    acct_id = _extract_account_id(text)
+    low = text.lower()
+    if any(w in low for w in ["credit card", "card ending", "card statement", "statement balance"]):
+        bill_type = "credit_card"
+        biller_name = f"{institution} Credit Card" if institution else "Credit Card Bill"
+    elif any(w in low for w in ["emi", "loan"]):
+        bill_type = "loan"
+        biller_name = f"{institution} Loan EMI" if institution else "Loan EMI"
+    elif any(w in low for w in ["electricity", "power", "bescom", "water", "gas", "broadband", "airtel", "jio", "fibernet"]):
+        bill_type = "utility"
+        biller_name = f"{institution} Bill" if institution else "Utility Bill"
+    elif any(w in low for w in ["subscription", "renewal", "membership"]):
+        bill_type = "subscription"
+        biller_name = f"{institution} Subscription" if institution else (subject[:40].strip() or "Subscription")
+    else:
+        bill_type = "other"
+        biller_name = institution or subject[:40].strip() or "Bill Reminder"
+
+    if acct_id and bill_type == "credit_card" and acct_id not in biller_name:
+        biller_name = f"{biller_name} {acct_id}"
+
+    return ParsedBill(
+        biller_name=biller_name,
+        total_amount_due=total_due,
+        minimum_amount_due=min_due,
+        due_date=due_date,
+        currency=detect_currency(text, default_currency),
+        bill_type=bill_type,
+        account_identifier=acct_id,
+        statement_key=due_date[:7],
+        parse_method="regex",
+        confidence=0.9,
+    )
+
+
+def parse_transaction_regex(
+    sender: str,
+    subject: str,
+    body: str,
+    fallback_date: str | None = None,
+    default_currency: str = "INR",
+) -> ParsedTransaction | None:
+    text = f"{subject}\n{body}"
+
+    # Avoid parsing pure statement/bill reminder emails as debits
+    if BILL_SIGNAL_RE.search(text) and not DEBIT_RE.search(subject or "") and not BILL_PAYMENT_SIGNAL_RE.search(text):
+        return None
+
+    amt_match = AMT_RE.search(text)
+    if not amt_match:
+        return None
+    amount = parse_amount(amt_match.group(1))
+    if amount is None:
+        return None
+
+    # Determine direction
+    is_debit = bool(DEBIT_RE.search(text))
+    is_credit = bool(CREDIT_RE.search(text))
+    if BILL_PAYMENT_SIGNAL_RE.search(text):
+        direction = "debit"
+        category_type = "bill_payment"
+    elif INVESTMENT_SIGNAL_RE.search(text):
+        direction = "credit" if "dividend" in text.lower() or "redemption" in text.lower() else "debit"
+        category_type = "income" if direction == "credit" else "investment"
+    elif TRANSFER_SIGNAL_RE.search(text):
+        direction = "credit" if (is_credit and not is_debit) else "debit"
+        category_type = "self_transfer"
+    elif is_debit:
+        direction = "debit"
+        category_type = "expense"
+    elif is_credit:
+        direction = "credit"
+        category_type = "income"
+    else:
+        return None
+
+    txn_date = None
+    for rx in TXN_DATE_RES:
+        m = rx.search(text)
+        if m:
+            txn_date = parse_date(m.group(1))
+            if txn_date:
+                break
+    if not txn_date:
+        txn_date = fallback_date or datetime.now().date().isoformat()
+
+    merchant = ""
+    for rx in MERCHANT_RES:
+        m = rx.search(text)
+        if m:
+            cand = re.sub(r"\s+", " ", m.group(1)).strip(" .,-:")
+            if cand and len(cand) >= 2 and cand.lower() not in ("your", "the", "a/c", "account", "card"):
+                merchant = cand[:60]
+                break
+
+    institution = guess_institution(sender, text)
+    if not merchant:
+        merchant = institution or subject[:48].strip() or "Transaction"
+
+    category = guess_category(f"{merchant} {subject} {body}", category_type)
+
+    return ParsedTransaction(
+        txn_date=txn_date,
+        amount=amount,
+        currency=detect_currency(text, default_currency),
+        direction=direction,
+        category_type=category_type,
+        category=category,
+        merchant=merchant,
+        description=subject[:140].strip(),
+        reference_id=_extract_ref(text),
+        account_identifier=_extract_account_id(text),
+        institution=institution,
+        parse_method="regex",
+        confidence=0.85,
+    )
+
+
+def parse_email_regex(
+    sender: str,
+    subject: str,
+    body: str,
+    fallback_date: str | None = None,
+    default_currency: str = "INR",
+) -> ParseResult:
+    clean_body = strip_html(body)
+    if is_noise_email(subject, clean_body):
+        return ParseResult(kind="skip", reason="noise_or_otp")
+
+    # Try bill reminder first when bill/due cues are present
+    bill = parse_bill_regex(sender, subject, clean_body, default_currency=default_currency)
+    if bill is not None:
+        return ParseResult(kind="bill", bill=bill, parse_method="regex")
+
+    txn = parse_transaction_regex(
+        sender, subject, clean_body, fallback_date=fallback_date, default_currency=default_currency
+    )
+    if txn is not None:
+        return ParseResult(kind="transaction", transaction=txn, parse_method="regex")
+
+    if not has_finance_signal(subject, clean_body):
+        return ParseResult(kind="skip", reason="no_finance_signal")
+
+    return ParseResult(kind="unknown", reason="regex_miss")

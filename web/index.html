@@ -1,0 +1,355 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="theme-color" content="#0f6e5b" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+  <meta name="apple-mobile-web-app-title" content="HearthLedger" />
+  <title>HearthLedger — Family Expense &amp; Bill Tracker</title>
+  <link rel="manifest" href="/manifest.json" />
+  <link rel="icon" href="/icon.svg" type="image/svg+xml" />
+  <link rel="apple-touch-icon" href="/icon.svg" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+  <!-- Auth / Initial Setup View -->
+  <div id="auth-view" class="auth-shell hidden">
+    <div class="auth-card">
+      <div class="brand-row">
+        <img src="/icon.svg" alt="" class="brand-logo" />
+        <div>
+          <h1>HearthLedger</h1>
+          <p class="muted">Email-first family expenses, investments &amp; bill alerts</p>
+        </div>
+      </div>
+
+      <div id="setup-panel" class="hidden">
+        <h2>Initial Household Setup</h2>
+        <p class="muted small">Create your account and optionally your partner's login right away.</p>
+        <form id="setup-form" class="form-stack">
+          <div class="grid-2">
+            <label>Your Username <input name="username" required placeholder="alice" /></label>
+            <label>Display Name <input name="display_name" placeholder="Alice" /></label>
+          </div>
+          <div class="grid-2">
+            <label>Your Email <input name="email" type="email" placeholder="alice@gmail.com" /></label>
+            <label>Password (6+ chars) <input name="password" type="password" required minlength="6" /></label>
+          </div>
+          <hr class="sep" />
+          <p class="muted small"><strong>Partner (optional — can add later)</strong></p>
+          <div class="grid-2">
+            <label>Partner Username <input name="partner_username" placeholder="bob" /></label>
+            <label>Display Name <input name="partner_display_name" placeholder="Bob" /></label>
+          </div>
+          <div class="grid-2">
+            <label>Partner Email <input name="partner_email" type="email" placeholder="bob@gmail.com" /></label>
+            <label>Password <input name="partner_password" type="password" minlength="6" /></label>
+          </div>
+          <button type="submit" class="btn btn-primary">Create Household</button>
+        </form>
+        <div class="demo-bar">
+          <span class="muted small">Want to preview first?</span>
+          <button type="button" id="btn-seed-demo" class="btn btn-ghost">Load Demo Household</button>
+        </div>
+      </div>
+
+      <div id="login-panel" class="hidden">
+        <h2>Sign In</h2>
+        <form id="login-form" class="form-stack">
+          <label>Username <input name="username" required autocomplete="username" placeholder="alice" /></label>
+          <label>Password <input name="password" type="password" required autocomplete="current-password" /></label>
+          <button type="submit" class="btn btn-primary">Sign In</button>
+        </form>
+        <p id="demo-hint" class="muted small center hidden">Demo logins: <code>alice</code> / <code>bob</code> · password: <code>demo1234</code></p>
+      </div>
+    </div>
+  </div>
+
+  <!-- Main App Shell -->
+  <div id="app-shell" class="app-shell hidden">
+    <header class="topbar">
+      <div class="brand-row compact">
+        <img src="/icon.svg" alt="" class="brand-logo-sm" />
+        <span class="brand-name">HearthLedger</span>
+      </div>
+      <div class="topbar-actions">
+        <input type="month" id="month-picker" class="month-input" title="Month" />
+        <button id="btn-sync-top" class="btn btn-ghost btn-sm" title="Sync mailboxes now">Sync</button>
+        <span id="user-pill" class="user-pill"></span>
+        <button id="btn-logout" class="btn btn-ghost btn-sm">Sign out</button>
+      </div>
+    </header>
+
+    <main class="main-content">
+      <nav class="tab-nav" aria-label="Primary">
+        <button data-tab="overview" class="tab-btn active">Overview</button>
+        <button data-tab="transactions" class="tab-btn">Transactions</button>
+        <button data-tab="bills" class="tab-btn">Bills <span id="bills-badge" class="badge hidden">0</span></button>
+        <button data-tab="accounts" class="tab-btn">Accounts</button>
+        <button data-tab="settings" class="tab-btn">Sync &amp; Settings</button>
+      </nav>
+
+      <!-- Overview -->
+      <section id="tab-overview" class="tab-panel active">
+        <div id="alert-banner" class="alert-banner hidden"></div>
+
+        <div class="stats-grid">
+          <div class="stat-card accent">
+            <div class="stat-label">Home Expenses (Shared)</div>
+            <div id="stat-home-total" class="stat-value">₹0.00</div>
+            <div id="stat-home-sub" class="stat-sub">Joint + shared personal</div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-label">My Personal Spends</div>
+            <div id="stat-personal-spend" class="stat-value">₹0.00</div>
+            <div id="stat-personal-shared" class="stat-sub">Private unless marked Home</div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-label">Investments This Month</div>
+            <div id="stat-investments" class="stat-value">₹0.00</div>
+            <div id="stat-inv-sub" class="stat-sub">Personal + Joint SIPs</div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-label">Unpaid Bills (Total Due)</div>
+            <div id="stat-bills-due" class="stat-value">₹0.00</div>
+            <div id="stat-bills-sub" class="stat-sub">0 pending bills</div>
+          </div>
+        </div>
+
+        <div class="split-grid">
+          <div class="card">
+            <div class="card-head">
+              <h3>Month-End Home Reconciliation</h3>
+              <span class="pill pill-shared">Both Visible</span>
+            </div>
+            <div id="settlement-box"></div>
+          </div>
+          <div class="card">
+            <div class="card-head">
+              <h3>Home Spending by Category</h3>
+            </div>
+            <div id="category-bars"></div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h3>Spends &amp; Investments per Account</h3>
+            <span class="muted small">Partner's private accounts stay hidden</span>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Account</th>
+                  <th>Scope</th>
+                  <th class="num">Spends</th>
+                  <th class="num">Investments</th>
+                  <th class="num">Income</th>
+                  <th class="num">Shared to Home</th>
+                </tr>
+              </thead>
+              <tbody id="overview-accounts-body"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- Transactions -->
+      <section id="tab-transactions" class="tab-panel">
+        <div class="toolbar">
+          <div class="pill-group" role="group" aria-label="Scope filter">
+            <button data-scope="all" class="filter-pill active">All Visible</button>
+            <button data-scope="home" class="filter-pill">Home / Shared</button>
+            <button data-scope="personal" class="filter-pill">My Personal</button>
+          </div>
+          <div class="toolbar-right">
+            <input id="txn-search" class="search-input" placeholder="Search merchant, category..." />
+            <button id="btn-open-add-txn" class="btn btn-primary btn-sm">+ Add Expense</button>
+          </div>
+        </div>
+
+        <div id="txn-list" class="txn-list"></div>
+      </section>
+
+      <!-- Bills -->
+      <section id="tab-bills" class="tab-panel">
+        <div class="toolbar">
+          <div class="pill-group">
+            <button data-bill-status="active" class="bill-filter active">Active</button>
+            <button data-bill-status="paid" class="bill-filter">Paid</button>
+            <button data-bill-status="all" class="bill-filter">All</button>
+          </div>
+          <div class="toolbar-right">
+            <button id="btn-run-reminders" class="btn btn-ghost btn-sm">Send Due Alerts Now</button>
+            <button id="btn-open-add-bill" class="btn btn-primary btn-sm">+ Add Bill</button>
+          </div>
+        </div>
+
+        <div id="bill-list" class="bill-list"></div>
+
+        <div class="card">
+          <div class="card-head">
+            <h3>My Reminder Alerts</h3>
+            <button id="btn-read-alerts" class="btn btn-ghost btn-sm">Mark all read</button>
+          </div>
+          <div id="alerts-list" class="alerts-list"></div>
+        </div>
+      </section>
+
+      <!-- Accounts -->
+      <section id="tab-accounts" class="tab-panel">
+        <div class="toolbar">
+          <h3>Accounts &amp; Visibility</h3>
+          <button id="btn-open-add-acct" class="btn btn-primary btn-sm">+ Add Account</button>
+        </div>
+        <div id="accounts-grid" class="accounts-grid"></div>
+      </section>
+
+      <!-- Sync & Settings -->
+      <section id="tab-settings" class="tab-panel">
+        <div class="split-grid">
+          <div class="card">
+            <div class="card-head">
+              <h3>Email Mailboxes (IMAP)</h3>
+              <button id="btn-sync-now" class="btn btn-primary btn-sm">Sync Now</button>
+            </div>
+            <p class="muted small">Tip: create a Gmail/Outlook filter to label only bank &amp; investment alert emails (e.g. <code>bank-alerts</code>) and connect with an App Password. Your personal emails stay untouched.</p>
+            <div id="mailbox-list" class="stack-sm"></div>
+            <details class="details-box">
+              <summary>+ Connect IMAP Mailbox</summary>
+              <form id="mailbox-form" class="form-stack">
+                <div class="grid-2">
+                  <label>Label <input name="label" required placeholder="Alice Gmail Alerts" /></label>
+                  <label>Scope
+                    <select name="owner_type">
+                      <option value="personal">Personal (private by default)</option>
+                      <option value="joint">Joint (shared by default)</option>
+                    </select>
+                  </label>
+                </div>
+                <div class="grid-2">
+                  <label>IMAP Host <input name="imap_host" value="imap.gmail.com" required /></label>
+                  <label>Port <input name="imap_port" type="number" value="993" required /></label>
+                </div>
+                <div class="grid-2">
+                  <label>IMAP User/Email <input name="imap_user" required placeholder="alice@gmail.com" /></label>
+                  <label>Folder/Label <input name="folder" value="bank-alerts" /></label>
+                </div>
+                <div class="grid-2">
+                  <label>Password Env Var (recommended) <input name="password_env" placeholder="IMAP_PASS_ALICE" /></label>
+                  <label>Or App Password <input name="password_value" type="password" placeholder="Optional if env set" /></label>
+                </div>
+                <button type="submit" class="btn btn-primary btn-sm">Save Mailbox</button>
+              </form>
+            </details>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h3>My Alert Delivery Channels</h3>
+            </div>
+            <p class="muted small">Daily bill reminders fire strictly for the person assigned to pay the bill.</p>
+            <form id="notif-form" class="form-stack">
+              <label>ntfy.sh Topic <input name="ntfy_topic" placeholder="hearth-alice-9x3k" /></label>
+              <label>Telegram Chat ID <input name="telegram_chat_id" placeholder="123456789" /></label>
+              <label>Webhook URL <input name="webhook_url" placeholder="https://..." /></label>
+              <label>Default Split when Sharing Personal Expense
+                <select name="default_split_mode">
+                  <option value="joint_covered">100% Home Expense (joint owes me)</option>
+                  <option value="split_50_50">50/50 Split</option>
+                  <option value="custom">Custom %</option>
+                </select>
+              </label>
+              <button type="submit" class="btn btn-primary btn-sm">Save Alert Settings</button>
+            </form>
+            <hr class="sep" />
+            <div id="llm-status-box" class="small muted"></div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h3>Paste Email Tester (Regex + OpenRouter Fallback)</h3>
+          </div>
+          <form id="ingest-form" class="form-stack">
+            <div class="grid-3">
+              <label>Sender <input name="sender" value="alerts@hdfcbank.net" /></label>
+              <label>Scope
+                <select name="owner_type">
+                  <option value="personal">My Personal</option>
+                  <option value="joint">Joint</option>
+                </select>
+              </label>
+              <label>Subject <input name="subject" required placeholder="HDFC Credit Card Statement - Payment Due" /></label>
+            </div>
+            <label>Email Body <textarea name="body" rows="4" required placeholder="Paste a bank debit alert, SIP email, or credit card statement reminder..."></textarea></label>
+            <div class="row-actions">
+              <button type="button" id="btn-preview-email" class="btn btn-ghost">Preview Parse</button>
+              <button type="submit" class="btn btn-primary">Ingest into DB</button>
+            </div>
+          </form>
+          <pre id="ingest-output" class="code-box hidden"></pre>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h3>Recent Email Ingestion Log</h3>
+            <span id="log-stats" class="muted small"></span>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Subject</th>
+                  <th>Status</th>
+                  <th>Parser</th>
+                  <th>Tokens</th>
+                  <th>Detail</th>
+                </tr>
+              </thead>
+              <tbody id="email-logs-body"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head"><h3>Household Members</h3></div>
+          <div id="users-list" class="stack-sm"></div>
+          <details class="details-box">
+            <summary>+ Add Partner / Family Member</summary>
+            <form id="add-user-form" class="form-stack">
+              <div class="grid-2">
+                <label>Username <input name="username" required /></label>
+                <label>Display Name <input name="display_name" required /></label>
+              </div>
+              <div class="grid-2">
+                <label>Email <input name="email" type="email" /></label>
+                <label>Password (6+ chars) <input name="password" type="password" required minlength="6" /></label>
+              </div>
+              <button type="submit" class="btn btn-primary btn-sm">Add User</button>
+            </form>
+          </details>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Modal -->
+  <div id="modal-backdrop" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <div class="card-head">
+        <h3 id="modal-title">Modal</h3>
+        <button id="modal-close" class="btn btn-ghost btn-sm" aria-label="Close">✕</button>
+      </div>
+      <div id="modal-body"></div>
+    </div>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

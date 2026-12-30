@@ -1,0 +1,243 @@
+from __future__ import annotations
+
+from datetime import datetime
+from typing import Any
+
+from .db import Database
+
+
+def current_month() -> str:
+    return datetime.now().strftime("%Y-%m")
+
+
+def get_dashboard_summary(db: Database, user_id: int, month: str | None = None) -> dict[str, Any]:
+    """Compute privacy-safe dashboard totals for the logged-in user.
+
+    Strict visibility invariant:
+    - Personal accounts & transactions belonging to the partner with is_shared = 0
+      are NEVER included in any list or aggregate returned here.
+    - Joint accounts & transactions are visible to both users by default.
+    - Any personal transaction with is_shared = 1 counts toward Home Expenses
+      and Month-End Reconciliation for both users.
+    """
+    ym = month or current_month()
+    month_like = f"{ym}%"
+
+    with db.read() as conn:
+        users = {
+            int(r["id"]): {"id": int(r["id"]), "username": r["username"], "display_name": r["display_name"]}
+            for r in conn.execute("SELECT id, username, display_name FROM users ORDER BY id ASC").fetchall()
+        }
+
+        # Only fetch accounts visible to this user (joint + own personal)
+        visible_accounts = conn.execute(
+            """
+            SELECT * FROM accounts
+            WHERE is_active = 1 AND (owner_type = 'joint' OR owner_user_id = ?)
+            ORDER BY CASE WHEN owner_type = 'joint' THEN 0 ELSE 1 END, name ASC
+            """,
+            (user_id,),
+        ).fetchall()
+
+        per_account: list[dict[str, Any]] = []
+        for acct in visible_accounts:
+            agg = conn.execute(
+                """
+                SELECT
+                    COALESCE(SUM(CASE WHEN category_type = 'expense' AND direction = 'debit' THEN amount ELSE 0 END), 0) AS spends,
+                    COALESCE(SUM(CASE WHEN category_type = 'investment' AND direction = 'debit' THEN amount ELSE 0 END), 0) AS investments,
+                    COALESCE(SUM(CASE WHEN category_type = 'income' AND direction = 'credit' THEN amount ELSE 0 END), 0) AS income,
+                    COALESCE(SUM(CASE WHEN category_type = 'bill_payment' AND direction = 'debit' THEN amount ELSE 0 END), 0) AS bill_payments,
+                    COALESCE(SUM(CASE WHEN category_type = 'self_transfer' AND direction = 'debit' THEN amount ELSE 0 END), 0) AS transfers_out,
+                    COALESCE(SUM(CASE WHEN is_shared = 1 AND category_type = 'expense' AND direction = 'debit'
+                        THEN amount * (home_share_pct / 100.0) ELSE 0 END), 0) AS shared_home_spend,
+                    COUNT(*) AS txn_count
+                FROM transactions
+                WHERE account_id = ? AND txn_date LIKE ?
+                """,
+                (acct["id"], month_like),
+            ).fetchone()
+            per_account.append(
+                {
+                    "id": acct["id"],
+                    "name": acct["name"],
+                    "institution": acct["institution"],
+                    "account_type": acct["account_type"],
+                    "owner_type": acct["owner_type"],
+                    "owner_user_id": acct["owner_user_id"],
+                    "identifier": acct["identifier"],
+                    "currency": acct["currency"],
+                    "spends": round(float(agg["spends"]), 2),
+                    "investments": round(float(agg["investments"]), 2),
+                    "income": round(float(agg["income"]), 2),
+                    "bill_payments": round(float(agg["bill_payments"]), 2),
+                    "transfers_out": round(float(agg["transfers_out"]), 2),
+                    "shared_home_spend": round(float(agg["shared_home_spend"]), 2),
+                    "txn_count": int(agg["txn_count"]),
+                }
+            )
+
+        # Personal totals (strictly current user's personal accounts)
+        personal_agg = conn.execute(
+            """
+            SELECT
+                COALESCE(SUM(CASE WHEN t.category_type = 'expense' AND t.direction = 'debit' THEN t.amount ELSE 0 END), 0) AS spends,
+                COALESCE(SUM(CASE WHEN t.category_type = 'investment' AND t.direction = 'debit' THEN t.amount ELSE 0 END), 0) AS investments,
+                COALESCE(SUM(CASE WHEN t.category_type = 'income' AND t.direction = 'credit' THEN t.amount ELSE 0 END), 0) AS income,
+                COALESCE(SUM(CASE WHEN t.is_shared = 1 AND t.category_type IN ('expense', 'bill_payment') AND t.direction = 'debit'
+                    THEN t.amount * (t.home_share_pct / 100.0) ELSE 0 END), 0) AS shared_to_home
+            FROM transactions t
+            JOIN accounts a ON a.id = t.account_id
+            WHERE a.owner_type = 'personal' AND a.owner_user_id = ? AND t.txn_date LIKE ?
+            """,
+            (user_id, month_like),
+        ).fetchone()
+
+        # Home / Shared totals (ALL joint account spends + ANY personal txn marked is_shared = 1)
+        shared_txns = conn.execute(
+            """
+            SELECT t.amount, t.category_type, t.category, t.direction, t.owner_user_id,
+                   t.split_mode, t.home_share_pct, a.owner_type AS acct_owner_type
+            FROM transactions t
+            JOIN accounts a ON a.id = t.account_id
+            WHERE t.txn_date LIKE ?
+              AND t.direction = 'debit'
+              AND t.category_type IN ('expense', 'bill_payment')
+              AND (a.owner_type = 'joint' OR t.is_shared = 1)
+            """,
+            (month_like,),
+        ).fetchall()
+
+        joint_spend = 0.0
+        joint_investments = float(
+            conn.execute(
+                """
+                SELECT COALESCE(SUM(t.amount), 0) AS inv
+                FROM transactions t
+                JOIN accounts a ON a.id = t.account_id
+                WHERE a.owner_type = 'joint' AND t.category_type = 'investment'
+                  AND t.direction = 'debit' AND t.txn_date LIKE ?
+                """,
+                (month_like,),
+            ).fetchone()["inv"]
+        )
+        paid_from_personal: dict[int, float] = {uid: 0.0 for uid in users}
+        category_totals: dict[str, float] = {}
+
+        for row in shared_txns:
+            effective = float(row["amount"]) * (float(row["home_share_pct"]) / 100.0)
+            cat = row["category"] or "General"
+            # Avoid counting bill_payment twice in expense breakdown if user prefers, track separately in home total only for expense
+            if row["category_type"] == "expense":
+                category_totals[cat] = category_totals.get(cat, 0.0) + effective
+                if row["acct_owner_type"] == "joint":
+                    joint_spend += effective
+                elif row["owner_user_id"] is not None:
+                    uid = int(row["owner_user_id"])
+                    paid_from_personal[uid] = paid_from_personal.get(uid, 0.0) + effective
+            elif row["category_type"] == "bill_payment" and row["acct_owner_type"] == "personal" and row["owner_user_id"] is not None:
+                uid = int(row["owner_user_id"])
+                paid_from_personal[uid] = paid_from_personal.get(uid, 0.0) + effective
+
+        total_personal_covered = sum(paid_from_personal.values())
+        total_home_expenses = joint_spend + total_personal_covered
+
+        # Compute simple 2-person month-end settlement for personal-covered home expenses
+        user_ids = sorted(users.keys())
+        settlement_lines: list[dict[str, Any]] = []
+        contributions: list[dict[str, Any]] = []
+        for uid in user_ids:
+            contributions.append(
+                {
+                    "user_id": uid,
+                    "display_name": users[uid]["display_name"],
+                    "paid_from_personal": round(paid_from_personal.get(uid, 0.0), 2),
+                }
+            )
+        if len(user_ids) == 2:
+            u1, u2 = user_ids[0], user_ids[1]
+            p1 = paid_from_personal.get(u1, 0.0)
+            p2 = paid_from_personal.get(u2, 0.0)
+            diff = round((p1 - p2) / 2.0, 2)
+            if diff > 0.01:
+                settlement_lines.append(
+                    {
+                        "from_user_id": u2,
+                        "from_name": users[u2]["display_name"],
+                        "to_user_id": u1,
+                        "to_name": users[u1]["display_name"],
+                        "amount": diff,
+                        "summary": f"{users[u2]['display_name']} owes {users[u1]['display_name']}",
+                    }
+                )
+            elif diff < -0.01:
+                settlement_lines.append(
+                    {
+                        "from_user_id": u1,
+                        "from_name": users[u1]["display_name"],
+                        "to_user_id": u2,
+                        "to_name": users[u2]["display_name"],
+                        "amount": abs(diff),
+                        "summary": f"{users[u1]['display_name']} owes {users[u2]['display_name']}",
+                    }
+                )
+
+        # Upcoming/overdue bills visible to this user
+        bills_agg = conn.execute(
+            """
+            SELECT
+                COUNT(*) AS pending_count,
+                COALESCE(SUM(total_amount_due - paid_amount), 0) AS total_remaining
+            FROM bills
+            WHERE status IN ('pending', 'partial')
+              AND (is_shared = 1 OR assigned_to_user_id = ?)
+            """,
+            (user_id,),
+        ).fetchone()
+
+        my_alerts_due = conn.execute(
+            """
+            SELECT COUNT(*) AS cnt
+            FROM bills
+            WHERE status IN ('pending', 'partial')
+              AND assigned_to_user_id = ?
+              AND (silenced_until IS NULL OR silenced_until = '' OR (silenced_until != 'forever' AND silenced_until < date('now')))
+            """,
+            (user_id,),
+        ).fetchone()["cnt"]
+
+        unread_alerts = conn.execute(
+            "SELECT COUNT(*) AS cnt FROM alerts WHERE user_id = ? AND is_read = 0",
+            (user_id,),
+        ).fetchone()["cnt"]
+
+        categories_sorted = [
+            {"category": k, "amount": round(v, 2)}
+            for k, v in sorted(category_totals.items(), key=lambda kv: kv[1], reverse=True)
+        ]
+
+        return {
+            "month": ym,
+            "personal": {
+                "spends": round(float(personal_agg["spends"]), 2),
+                "investments": round(float(personal_agg["investments"]), 2),
+                "income": round(float(personal_agg["income"]), 2),
+                "shared_to_home": round(float(personal_agg["shared_to_home"]), 2),
+            },
+            "home": {
+                "total_expenses": round(total_home_expenses, 2),
+                "joint_spend": round(joint_spend, 2),
+                "personal_covered": round(total_personal_covered, 2),
+                "joint_investments": round(joint_investments, 2),
+                "contributions": contributions,
+                "settlement": settlement_lines,
+                "by_category": categories_sorted,
+            },
+            "bills": {
+                "pending_count": int(bills_agg["pending_count"]),
+                "total_remaining": round(float(bills_agg["total_remaining"]), 2),
+                "my_active_reminders": int(my_alerts_due),
+                "unread_alerts": int(unread_alerts),
+            },
+            "accounts": per_account,
+        }

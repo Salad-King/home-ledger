@@ -1,0 +1,11 @@
+data/*
+!data/.gitkeep
+__pycache__/
+*.pyc
+*.pyo
+.env
+.secrets
+.secret_key
+*.log
+.venv/
+docker-compose.override.yml

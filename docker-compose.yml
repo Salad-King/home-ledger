@@ -1,0 +1,27 @@
+services:
+  home-ledger:
+    image: home-ledger:latest
+    build:
+      context: .
+    container_name: home-ledger
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      - OPENROUTER_API_KEY=${OPENROUTER_API_KEY:-}
+      - SECRET_KEY=${SECRET_KEY:-}
+      - TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN:-}
+      - IMAP_PASS_ALICE=${IMAP_PASS_ALICE:-}
+      - IMAP_PASS_BOB=${IMAP_PASS_BOB:-}
+      - IMAP_PASS_JOINT=${IMAP_PASS_JOINT:-}
+    volumes:
+      - ./data:/data
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/api/health', timeout=5)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s

@@ -1,0 +1,278 @@
+from __future__ import annotations
+
+import re
+from datetime import date, datetime, timedelta
+from typing import Any
+
+from .config import Settings
+from .db import Database, local_today, utc_now
+from .notifier import deliver_user_alert
+
+PAYMENT_TOLERANCE = 1.0
+
+
+def format_money(amount: float, currency: str = "INR") -> str:
+    symbols = {"INR": "₹", "USD": "$", "EUR": "€", "GBP": "£"}
+    sym = symbols.get(currency.upper(), f"{currency} ")
+    return f"{sym}{amount:,.2f}"
+
+
+def _norm(text: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "", (text or "").lower())
+
+
+def match_transaction_to_bills(
+    db: Database,
+    txn_id: int,
+    settings: Settings,
+) -> list[dict[str, Any]]:
+    """Check if a newly recorded debit/bill_payment pays down any pending/partial bill.
+
+    CRITICAL: A bill is only marked PAID when cumulative payments >= total_amount_due.
+    Paying only the minimum due marks it 'partial' and keeps daily reminders active!
+    """
+    with db.read() as conn:
+        txn = conn.execute(
+            """
+            SELECT t.*, a.identifier AS acct_identifier, a.owner_type AS acct_owner_type,
+                   a.name AS acct_name, a.institution AS acct_institution
+            FROM transactions t
+            JOIN accounts a ON a.id = t.account_id
+            WHERE t.id = ?
+            """,
+            (txn_id,),
+        ).fetchone()
+        if not txn or txn["direction"] != "debit":
+            return []
+        if txn["category_type"] not in ("bill_payment", "expense", "self_transfer"):
+            return []
+
+        candidates = conn.execute(
+            """
+            SELECT * FROM bills
+            WHERE status IN ('pending', 'partial')
+            ORDER BY due_date ASC
+            """
+        ).fetchall()
+
+    txn_text = f"{txn['merchant']} {txn['description']}".lower()
+    txn_norm = _norm(txn_text)
+    txn_date = date.fromisoformat(txn["txn_date"])
+    matched: list[dict[str, Any]] = []
+
+    for bill in candidates:
+        # Respect ownership: don't match Alice's private bill against Bob's private txn
+        if not bill["is_shared"] and bill["assigned_to_user_id"] and txn["owner_user_id"]:
+            if bill["assigned_to_user_id"] != txn["owner_user_id"]:
+                continue
+
+        # Must be reasonably close to bill creation/cycle (within 45 days before due date)
+        try:
+            due_dt = date.fromisoformat(bill["due_date"])
+            if txn_date < due_dt - timedelta(days=45) or txn_date > due_dt + timedelta(days=30):
+                continue
+        except ValueError:
+            pass
+
+        score = 0
+        bill_id_tok = _norm(bill["account_identifier"])
+        biller_tokens = [tok for tok in re.split(r"[^a-z0-9]+", bill["biller_name"].lower()) if len(tok) >= 3]
+        # Remove generic words so we don't falsely match every email containing "card" or "bill"
+        generic = {"credit", "card", "bill", "bank", "loan", "emi", "payment", "utility", "subscription", "other", "reminder"}
+        specific_tokens = [t for t in biller_tokens if t not in generic]
+
+        if bill_id_tok and len(bill_id_tok) >= 3 and bill_id_tok in txn_norm:
+            score += 3
+        if specific_tokens and any(tok in txn_norm for tok in specific_tokens):
+            score += 2
+        if txn["category_type"] == "bill_payment":
+            score += 1
+        # Exact total-amount match on the same account/biller boosts confidence
+        if abs(float(txn["amount"]) - float(bill["total_amount_due"])) <= PAYMENT_TOLERANCE:
+            score += 1
+        elif bill["minimum_amount_due"] and abs(float(txn["amount"]) - float(bill["minimum_amount_due"])) <= PAYMENT_TOLERANCE:
+            score += 1
+
+        # Require strong match (at least bill_id hit OR specific biller + bill_payment cue)
+        if score < 3:
+            continue
+
+        # Apply payment to bill
+        with db.write() as conn:
+            existing = conn.execute(
+                "SELECT id FROM bill_payments WHERE bill_id = ? AND transaction_id = ?",
+                (bill["id"], txn_id),
+            ).fetchone()
+            if existing:
+                continue
+
+            now = utc_now()
+            conn.execute(
+                "INSERT INTO bill_payments(bill_id, transaction_id, amount, paid_date, note, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (bill["id"], txn_id, float(txn["amount"]), txn["txn_date"], f"Auto-matched: {txn['merchant']}", now),
+            )
+            new_paid = conn.execute(
+                "SELECT COALESCE(SUM(amount), 0) AS total FROM bill_payments WHERE bill_id = ?",
+                (bill["id"],),
+            ).fetchone()["total"]
+
+            total_due = float(bill["total_amount_due"])
+            if new_paid >= total_due - PAYMENT_TOLERANCE:
+                new_status = "paid"
+                paid_at = now
+            else:
+                new_status = "partial"
+                paid_at = None
+
+            conn.execute(
+                "UPDATE bills SET paid_amount = ?, status = ?, paid_at = ?, updated_at = ? WHERE id = ?",
+                (round(float(new_paid), 2), new_status, paid_at, now, bill["id"]),
+            )
+            target_user = None
+            if bill["assigned_to_user_id"]:
+                u = conn.execute("SELECT * FROM users WHERE id = ?", (bill["assigned_to_user_id"],)).fetchone()
+                target_user = dict(u) if u else None
+
+        if target_user:
+            remaining = max(0.0, total_due - float(new_paid))
+            if new_status == "paid":
+                title = f"Paid in full: {bill['biller_name']}"
+                msg = (
+                    f"Matched payment of {format_money(float(txn['amount']), bill['currency'])} "
+                    f"({txn['merchant']}). Total due of {format_money(total_due, bill['currency'])} is cleared — daily alerts stopped."
+                )
+                alert_type = "bill_paid"
+            else:
+                title = f"Partial payment: {bill['biller_name']}"
+                msg = (
+                    f"Recorded {format_money(float(txn['amount']), bill['currency'])} towards "
+                    f"{bill['biller_name']}, but {format_money(remaining, bill['currency'])} of the "
+                    f"total due ({format_money(total_due, bill['currency'])}) is still unpaid. "
+                    f"Daily reminders will continue until paid in full."
+                )
+                alert_type = "bill_daily"
+
+            delivery = deliver_user_alert(target_user, title, msg, settings, priority="default")
+            with db.write() as conn:
+                conn.execute(
+                    "INSERT INTO alerts(user_id, bill_id, alert_date, alert_type, title, message, delivery_status, created_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (target_user["id"], bill["id"], local_today(), alert_type, title, msg, delivery, utc_now()),
+                )
+
+        matched.append({"bill_id": bill["id"], "biller_name": bill["biller_name"], "status": new_status, "paid_amount": round(float(new_paid), 2)})
+        # Stop after matching the first strong bill to avoid applying one payment twice
+        break
+
+    return matched
+
+
+def run_daily_bill_reminders(
+    db: Database,
+    settings: Settings,
+    force: bool = False,
+    today_str: str | None = None,
+) -> list[dict[str, Any]]:
+    """Send daily reminder alerts for unpaid/partial bills strictly to the assigned payer.
+
+    Skips:
+    - bills already paid in full
+    - bills silenced permanently or snoozed past today
+    - bills already alerted today (unless force=True)
+    """
+    now_dt = datetime.now()
+    if not force and now_dt.hour < settings.daily_alert_hour:
+        return []
+
+    today = today_str or now_dt.date().isoformat()
+    today_date = date.fromisoformat(today)
+
+    with db.read() as conn:
+        rows = conn.execute(
+            """
+            SELECT b.*, u.username, u.display_name, u.ntfy_topic, u.telegram_chat_id, u.webhook_url
+            FROM bills b
+            LEFT JOIN users u ON u.id = b.assigned_to_user_id
+            WHERE b.status IN ('pending', 'partial')
+            ORDER BY b.due_date ASC
+            """
+        ).fetchall()
+
+    sent: list[dict[str, Any]] = []
+    for row in rows:
+        bill = dict(row)
+        silenced_until = (bill.get("silenced_until") or "").strip()
+        if silenced_until == "forever":
+            continue
+        if silenced_until:
+            try:
+                if date.fromisoformat(silenced_until) >= today_date:
+                    continue
+            except ValueError:
+                pass
+
+        if not force and bill.get("last_alerted_date") == today:
+            continue
+
+        if not bill.get("assigned_to_user_id"):
+            continue
+
+        due_date = date.fromisoformat(bill["due_date"])
+        days_left = (due_date - today_date).days
+        remaining = max(0.0, float(bill["total_amount_due"]) - float(bill["paid_amount"]))
+        total_due = float(bill["total_amount_due"])
+        cur = bill["currency"]
+
+        if days_left < 0:
+            urgency = f"OVERDUE by {abs(days_left)} day(s)"
+            priority = "urgent"
+        elif days_left == 0:
+            urgency = "DUE TODAY"
+            priority = "urgent"
+        elif days_left == 1:
+            urgency = "Due tomorrow"
+            priority = "high"
+        else:
+            urgency = f"Due in {days_left} days ({bill['due_date']})"
+            priority = "default"
+
+        title = f"Bill Due: {bill['biller_name']} — {format_money(remaining, cur)}"
+        parts = [f"{urgency}."]
+        if float(bill["paid_amount"]) > 0:
+            parts.append(
+                f"Remaining total balance: {format_money(remaining, cur)} "
+                f"(paid {format_money(float(bill['paid_amount']), cur)} of {format_money(total_due, cur)})."
+            )
+        else:
+            parts.append(f"Total amount due: {format_money(total_due, cur)}.")
+        if bill.get("minimum_amount_due") is not None:
+            parts.append(f"(Ignoring minimum due {format_money(float(bill['minimum_amount_due']), cur)} — reminder stays active until total is paid.)")
+
+        message = " ".join(parts)
+        delivery = deliver_user_alert(bill, title, message, settings, priority=priority)
+
+        with db.write() as conn:
+            conn.execute(
+                "INSERT INTO alerts(user_id, bill_id, alert_date, alert_type, title, message, delivery_status, created_at) "
+                "VALUES (?, ?, ?, 'bill_daily', ?, ?, ?, ?)",
+                (bill["assigned_to_user_id"], bill["id"], today, title, message, delivery, utc_now()),
+            )
+            conn.execute(
+                "UPDATE bills SET last_alerted_date = ?, updated_at = ? WHERE id = ?",
+                (today, utc_now(), bill["id"]),
+            )
+
+        sent.append(
+            {
+                "bill_id": bill["id"],
+                "biller_name": bill["biller_name"],
+                "assigned_to": bill.get("display_name") or bill.get("username"),
+                "remaining_due": round(remaining, 2),
+                "currency": cur,
+                "urgency": urgency,
+                "delivery_status": delivery,
+            }
+        )
+
+    return sent

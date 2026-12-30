@@ -1,0 +1,11 @@
+.git
+data
+tests
+.env
+.secrets
+.secret_key
+__pycache__
+*.pyc
+*.pyo
+*.log
+.venv

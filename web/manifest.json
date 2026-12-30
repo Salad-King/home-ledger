@@ -1,0 +1,17 @@
+{
+  "name": "HearthLedger",
+  "short_name": "HearthLedger",
+  "description": "Self-hosted email-first family expense, investment, and bill reminder tracker",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#f5f4f0",
+  "theme_color": "#0f6e5b",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
