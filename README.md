@@ -25,7 +25,7 @@ cp .env.example .env
 python3 -m hearthledger seed        # optional: loads demo household (user1 / user2, pass: demo1234)
 python3 -m hearthledger serve
 ```
-Open `http://localhost:8080`.
+Open `http://localhost:3005`.
 
 ## Quickstart (Docker + `just` + `pass` secrets)
 Secrets live in `pass` (GPG-encrypted password store) and are mapped in [secrets.env](secrets.env) (injected into RAM — never written to disk in `.env`). Right now `secrets.env` maps `OPENROUTER_API_KEY=api/openrouter`.
@@ -54,7 +54,7 @@ Data persists in `./data/hearthledger.db`.
 
 ## Accessing on Android & iOS (Recommended: Tailscale)
 1. Install [Tailscale](https://tailscale.com) on the PC hosting HearthLedger and on both phones (free for personal use).
-2. Open `http://<pc-tailscale-ip>:8080` (or enable `tailscale serve` for HTTPS).
+2. Open `http://<pc-tailscale-ip>:3005` (or enable `tailscale serve` for HTTPS).
 3. On **Android (Chrome):** menu → **Add to Home screen / Install app**.
 4. On **iOS (Safari):** Share → **Add to Home Screen**.
 

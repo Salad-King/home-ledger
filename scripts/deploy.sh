@@ -42,10 +42,10 @@ echo "==> Redeploying container..."
 docker compose up -d --force-recreate --remove-orphans "${COMPOSE_ARGS[@]}"
 
 echo "==> Waiting for health check..."
-PORT="${PORT:-8080}"
+HOST_PORT="${HOST_PORT:-3005}"
 for i in $(seq 1 15); do
-  if python3 -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:${PORT}/api/health', timeout=2)" >/dev/null 2>&1; then
-    echo "==> Healthy at http://127.0.0.1:${PORT}"
+  if python3 -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:${HOST_PORT}/api/health', timeout=2)" >/dev/null 2>&1; then
+    echo "==> Healthy at http://127.0.0.1:${HOST_PORT}"
     docker compose ps
     exit 0
   fi
