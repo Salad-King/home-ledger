@@ -969,10 +969,10 @@ class TestEndToEndAPIAndPrivacy(unittest.TestCase):
         # Private story hidden from User 2
         _, stories_u2 = self._req("GET", "/api/stories", token=u2_tok)
         self.assertNotIn(sid, {s["id"] for s in stories_u2["stories"]})
-        # Stories are just a record — linked transactions still count in monthly totals!
+        # Explicitly marked exclude_from_totals=True -> excluded from monthly personal spends & income totals!
         _, dash_post_story = self._req("GET", "/api/dashboard", token=u1_tok)
-        self.assertAlmostEqual(dash_post_story["personal"]["spends"], dash_pre_story["personal"]["spends"] + 145000.0, places=2)
-        self.assertAlmostEqual(dash_post_story["personal"]["income"], dash_pre_story["personal"]["income"] + 150000.0, places=2)
+        self.assertAlmostEqual(dash_post_story["personal"]["spends"], dash_pre_story["personal"]["spends"], places=2)
+        self.assertAlmostEqual(dash_post_story["personal"]["income"], dash_pre_story["personal"]["income"], places=2)
 
         # Mark an expense as Refunded -> record stays visible, amount removed from spends!
         _, ref_txn = self._req(
@@ -1202,8 +1202,7 @@ class TestEndToEndAPIAndPrivacy(unittest.TestCase):
         _, sp_after = self._req("GET", "/api/splits?month=all", token=u1_tok)
         self.assertFalse(any(s["transaction_id"] == target_txn["id"] for s in sp_after["splits"]))
 
-        # --- Stories MUST NEVER exclude investments, expenses, splits, or map pins ---
-        _, d_before = self._req("GET", "/api/dashboard?month=2026-12", token=u1_tok)
+        # --- Stories default to exclude_from_totals=0 (record only), opt-in to exclude ---
         with self.db.write() as conn:
             u1_uid = conn.execute("SELECT id FROM users WHERE username = 'user1'").fetchone()["id"]
             inv_txn = conn.execute(
@@ -1222,25 +1221,24 @@ class TestEndToEndAPIAndPrivacy(unittest.TestCase):
                 ).lastrowid
             else:
                 inv_id = inv_txn["id"]
-            # Create a legacy story with exclude_from_totals=1 directly in DB and attach both inv & target expense
-            sid = conn.execute(
-                "INSERT INTO stories(title, owner_user_id, is_shared, status, exclude_from_totals, created_at, updated_at) "
-                "VALUES ('Record Only Story', ?, 0, 'open', 1, '2026-12-15T00:00:00Z', '2026-12-15T00:00:00Z')",
-                (u1_uid,),
-            ).lastrowid
-            conn.execute(
-                "INSERT INTO story_transactions(story_id, transaction_id, created_at) VALUES (?, ?, '2026-12-15T00:00:00Z')",
-                (sid, inv_id),
-            )
-            conn.execute(
-                "INSERT INTO story_transactions(story_id, transaction_id, created_at) VALUES (?, ?, '2026-12-15T00:00:00Z')",
-                (sid, target_txn["id"]),
-            )
-        _, d_after = self._req("GET", "/api/dashboard?month=2026-12", token=u1_tok)
-        self.assertGreaterEqual(d_after["personal"]["investments"], 5000.0)
-        self.assertAlmostEqual(d_after["home"]["total_expenses"], d_before["home"]["total_expenses"], places=2)
-        _, m_story = self._req("GET", "/api/timeline/map?month=2026-12&scope=all", token=u1_tok)
-        self.assertTrue(any(p["label"] == "Forum Mall" for p in m_story["pins"]))
+        # Create via API with default (exclude_from_totals omitted -> False)
+        _, rec_story = self._req("POST", "/api/stories", {"title": "Record Only Story"}, token=u1_tok)
+        rec_sid = rec_story["id"]
+        self._req("POST", f"/api/stories/{rec_sid}/transactions", {"transaction_id": inv_id}, token=u1_tok)
+        self._req("POST", f"/api/stories/{rec_sid}/transactions", {"transaction_id": target_txn["id"]}, token=u1_tok)
+
+        # Default: included in investments and map
+        _, d_incl = self._req("GET", "/api/dashboard?month=2026-12", token=u1_tok)
+        self.assertGreaterEqual(d_incl["personal"]["investments"], 5000.0)
+        _, m_incl = self._req("GET", "/api/timeline/map?month=2026-12&scope=all", token=u1_tok)
+        self.assertTrue(any(p["label"] == "Forum Mall" for p in m_incl["pins"]))
+
+        # Toggle exclude_from_totals=True -> excluded from dashboard investments & map
+        self._req("PUT", f"/api/stories/{rec_sid}", {"exclude_from_totals": True}, token=u1_tok)
+        _, d_excl = self._req("GET", "/api/dashboard?month=2026-12", token=u1_tok)
+        self.assertLess(d_excl["personal"]["investments"], d_incl["personal"]["investments"])
+        _, m_excl = self._req("GET", "/api/timeline/map?month=2026-12&scope=all", token=u1_tok)
+        self.assertFalse(any(p["label"] == "Forum Mall" for p in m_excl["pins"]))
 
 
 class TestSplitsMath(unittest.TestCase):

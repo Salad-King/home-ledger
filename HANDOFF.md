@@ -57,7 +57,7 @@
   - `server.py` — stdlib HTTP router & static PWA server.
   - `__main__.py` — CLI (`serve`, `seed`, `sync-now`, `check-bills`, `reset-index`).
 - Frontend (`web/`): `index.html`, `app.js`, `styles.css`, `sw.js`, `manifest.json`, `icon.svg`.
-  - Current cache-buster: **`?v=27`** / **`hearthledger-v27`** (**Overview** is default landing tab without embedded map; **Map** is the last tab with Full Screen toggle; Stories never exclude totals; Splits modal uses `<Name> owes` with red/green balance colors; Transactions show date dividers + local 12-hour times with `TZ=Asia/Kolkata`).
+  - Current cache-buster: **`?v=28`** / **`hearthledger-v28`** (**Overview** is default landing tab without embedded map; **Map** is the last tab with Full Screen toggle; Stories default to record-only with opt-in **Exclude from Totals** toggle; Splits modal uses `<Name> owes` with red/green balance colors; Transactions show date dividers + local 12-hour times with `TZ=Asia/Kolkata`).
 
 ## 4. Uncommitted Changes Pending Deploy / Commit
 All implemented locally on top of `e1118f3`:

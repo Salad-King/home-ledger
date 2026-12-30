@@ -654,6 +654,12 @@ def get_place_spend_summary(db: Database, user_id: int, month: str | None = None
                    t.location_lat, t.location_lng, t.location_label, t.location_semantic_type
             FROM transactions t
             WHERE {' AND '.join(where)}
+              AND t.id NOT IN (
+                  SELECT st.transaction_id
+                  FROM story_transactions st
+                  JOIN stories s ON s.id = st.story_id
+                  WHERE s.exclude_from_totals = 1
+              )
             ORDER BY t.txn_date DESC
             """,
             params,
@@ -700,10 +706,12 @@ def get_map_transactions(
         "t.location_visit_user_id = ?",
         "t.location_lat IS NOT NULL",
         "t.location_lng IS NOT NULL",
+        "t.id NOT IN (SELECT st.transaction_id FROM story_transactions st JOIN stories s ON s.id = st.story_id WHERE s.exclude_from_totals = 1)",
     ]
     unmatched_where = [
         "(t.owner_user_id = ? OR a.owner_type = 'joint')",
         "(t.location_visit_user_id IS NULL OR t.location_visit_user_id != ?)",
+        "t.id NOT IN (SELECT st.transaction_id FROM story_transactions st JOIN stories s ON s.id = st.story_id WHERE s.exclude_from_totals = 1)",
     ]
     params: list[Any] = [user_id]
     un_params: list[Any] = [user_id, user_id]

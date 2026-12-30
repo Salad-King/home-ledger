@@ -1148,7 +1148,7 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                             str(body.get("notes") or "").strip()[:500],
                             user["id"],
                             1 if body.get("is_shared", False) else 0,
-                            0,  # Stories are purely a record and never exclude transactions from monthly totals
+                            1 if body.get("exclude_from_totals", False) else 0,
                             now,
                             now,
                         ),

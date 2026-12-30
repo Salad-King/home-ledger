@@ -1159,6 +1159,7 @@ async function renderStories() {
               ${esc(s.title)}
               <span class="pill ${s.status === "settled" ? "pill-shared" : "pill-warn"}">${s.status === "settled" ? "Settled" : "Open"}</span>
               <span class="pill ${s.is_shared ? "pill-shared" : "pill-private"}">${s.is_shared ? "Shared" : "Private"}</span>
+              ${s.exclude_from_totals ? `<span class="pill pill-warn">Excluded from totals</span>` : ""}
             </h3>
             ${s.notes ? `<div class="muted small" style="margin-top:4px">${esc(s.notes)}</div>` : ""}
           </div>
@@ -1166,7 +1167,8 @@ async function renderStories() {
             <button class="btn btn-primary btn-sm" data-story-add-txn="${s.id}">+ Add Transaction</button>
             ${
               s.can_edit
-                ? `<button class="btn btn-ghost btn-sm" data-story-status="${s.id}" data-next="${s.status === "open" ? "settled" : "open"}">${s.status === "open" ? "Mark Settled" : "Reopen"}</button>
+                ? `<button class="btn btn-ghost btn-sm" data-story-excl="${s.id}" data-next-excl="${s.exclude_from_totals ? "0" : "1"}">${s.exclude_from_totals ? "Include in Totals" : "Exclude from Totals"}</button>
+                   <button class="btn btn-ghost btn-sm" data-story-status="${s.id}" data-next="${s.status === "open" ? "settled" : "open"}">${s.status === "open" ? "Mark Settled" : "Reopen"}</button>
                    <button class="btn btn-danger btn-sm" data-story-del="${s.id}">Delete</button>`
                 : ""
             }
@@ -1193,6 +1195,17 @@ async function renderStories() {
   $$("[data-story-add-txn]", box).forEach((btn) => {
     btn.onclick = () => openAddTxnToStoryModal(Number(btn.dataset.storyAddTxn));
   });
+  $$("[data-story-excl]", box).forEach((btn) => {
+    btn.onclick = async () => {
+      const excl = btn.dataset.nextExcl === "1";
+      await api(`/api/stories/${btn.dataset.storyExcl}`, {
+        method: "PUT",
+        body: { exclude_from_totals: excl },
+      });
+      toast(excl ? "Excluded story transactions from monthly totals & map" : "Included story transactions in monthly totals & map");
+      await renderStories();
+    };
+  });
   $$("[data-story-status]", box).forEach((btn) => {
     btn.onclick = async () => {
       await api(`/api/stories/${btn.dataset.storyStatus}`, {
@@ -1214,10 +1227,13 @@ async function renderStories() {
 function openNewStoryModal(onCreated) {
   openModal(
     "New Transaction Story",
-    `<p class="muted small">Stories are just a record grouping linked transactions — monthly totals, investments, and splits always count normally.</p>
-     <form id="story-form" class="form-stack">
+    `<form id="story-form" class="form-stack">
        <label>Story Title <input name="title" required placeholder="Buy TV for parents" /></label>
        <label>Notes (optional) <textarea name="notes" rows="2" placeholder="TV ~1.5L, reimbursed by brother &amp; dad"></textarea></label>
+       <label style="flex-direction:row;align-items:center;gap:8px">
+         <input name="exclude_from_totals" type="checkbox" style="width:auto" />
+         Exclude linked transactions from monthly totals &amp; map (pass-through)
+       </label>
        <label style="flex-direction:row;align-items:center;gap:8px">
          <input name="is_shared" type="checkbox" style="width:auto" />
          Visible to both household members
@@ -1236,7 +1252,7 @@ function openNewStoryModal(onCreated) {
       body: {
         title: fd.get("title"),
         notes: fd.get("notes"),
-        exclude_from_totals: false,
+        exclude_from_totals: fd.get("exclude_from_totals") === "on",
         is_shared: fd.get("is_shared") === "on",
       },
     });

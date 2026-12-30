@@ -29,8 +29,23 @@ def get_dashboard_summary(db: Database, user_id: int, month: str | None = None) 
             for r in conn.execute("SELECT id, username, display_name FROM users ORDER BY id ASC").fetchall()
         }
 
+        # Exclude transactions only for stories the user explicitly marked exclude_from_totals = 1
+        excluded_ids = {
+            int(r["transaction_id"])
+            for r in conn.execute(
+                """
+                SELECT DISTINCT st.transaction_id
+                FROM story_transactions st
+                JOIN stories s ON s.id = st.story_id
+                WHERE s.exclude_from_totals = 1
+                """
+            ).fetchall()
+        }
+        excl_clause = ""
+        if excluded_ids:
+            excl_clause = " AND id NOT IN (" + ",".join(str(i) for i in excluded_ids) + ")"
+
         # Only fetch accounts visible to this user (joint + own personal)
-        # Stories are purely descriptive records and NEVER exclude transactions from totals/investments/splits.
         visible_accounts = conn.execute(
             """
             SELECT * FROM accounts
@@ -54,7 +69,7 @@ def get_dashboard_summary(db: Database, user_id: int, month: str | None = None) 
                         THEN COALESCE(home_share_amount, amount * (home_share_pct / 100.0)) ELSE 0 END), 0) AS shared_home_spend,
                     COUNT(*) AS txn_count
                 FROM transactions
-                WHERE account_id = ? AND txn_date LIKE ?
+                WHERE account_id = ? AND txn_date LIKE ?{excl_clause}
                 """,
                 (acct["id"], month_like),
             ).fetchone()
@@ -142,9 +157,13 @@ def get_dashboard_summary(db: Database, user_id: int, month: str | None = None) 
                 }
             )
 
+        t_excl = ""
+        if excluded_ids:
+            t_excl = " AND t.id NOT IN (" + ",".join(str(i) for i in excluded_ids) + ")"
+
         # Personal totals (strictly current user's personal accounts)
         personal_agg = conn.execute(
-            """
+            f"""
             SELECT
                 COALESCE(SUM(CASE WHEN t.category_type = 'expense' AND t.direction = 'debit' THEN t.amount ELSE 0 END), 0) AS spends,
                 COALESCE(SUM(CASE WHEN t.category_type = 'investment' AND t.direction = 'debit' THEN t.amount ELSE 0 END), 0) AS investments,
@@ -153,14 +172,14 @@ def get_dashboard_summary(db: Database, user_id: int, month: str | None = None) 
                     THEN COALESCE(t.home_share_amount, t.amount * (t.home_share_pct / 100.0)) ELSE 0 END), 0) AS shared_to_home
             FROM transactions t
             JOIN accounts a ON a.id = t.account_id
-            WHERE a.owner_type = 'personal' AND a.owner_user_id = ? AND t.txn_date LIKE ?
+            WHERE a.owner_type = 'personal' AND a.owner_user_id = ? AND t.txn_date LIKE ?{t_excl}
             """,
             (user_id, month_like),
         ).fetchone()
 
         # Home / Shared totals (ALL joint account spends + ANY personal txn marked is_shared = 1)
         shared_txns = conn.execute(
-            """
+            f"""
             SELECT t.amount, t.category_type, t.category, t.direction, t.owner_user_id,
                    t.split_mode, t.home_share_pct, t.home_share_amount, a.owner_type AS acct_owner_type
             FROM transactions t
@@ -168,7 +187,7 @@ def get_dashboard_summary(db: Database, user_id: int, month: str | None = None) 
             WHERE t.txn_date LIKE ?
               AND t.direction = 'debit'
               AND t.category_type IN ('expense', 'bill_payment')
-              AND (a.owner_type = 'joint' OR t.is_shared = 1)
+              AND (a.owner_type = 'joint' OR t.is_shared = 1){t_excl}
             """,
             (month_like,),
         ).fetchall()
