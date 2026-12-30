@@ -315,6 +315,89 @@ async function renderOverview() {
   // Overview stays uncluttered — full interactive map lives on the dedicated Map tab.
 }
 
+async function openDashboardBreakdownModal(metric) {
+  try {
+    const data = await api(`/api/dashboard/breakdown?metric=${encodeURIComponent(metric)}&month=${encodeURIComponent(state.month)}`);
+    const items = data.items || [];
+    const fmtT = (raw) => {
+      if (!raw || !/^\d{1,2}:\d{2}/.test(String(raw).trim())) return "";
+      const [hhStr, mmStr] = String(raw).trim().split(":");
+      const hh = Number(hhStr);
+      if (isNaN(hh)) return "";
+      return `${hh % 12 === 0 ? 12 : hh % 12}:${mmStr.slice(0, 2)} ${hh >= 12 ? "PM" : "AM"}`;
+    };
+    let listHtml = "";
+    if (!items.length) {
+      listHtml = `<p class="muted small center" style="padding:16px 0">No items contributing to this total for ${esc(state.month)}.</p>`;
+    } else if (metric === "bills") {
+      listHtml = items
+        .map(
+          (b) => `
+          <div class="kv-row" style="align-items:flex-start;gap:10px">
+            <div style="min-width:0;flex:1">
+              <strong>${esc(b.biller_name)}</strong>
+              <div class="muted small">Due ${esc(b.due_date)} · ${esc(b.assigned_name)}${b.account_name ? ` · ${esc(b.account_name)}` : ""} · ${esc(b.status)}</div>
+            </div>
+            <div style="text-align:right;white-space:nowrap">
+              <strong>${money(b.remaining_due, b.currency)}</strong>
+              ${b.paid_amount > 0 ? `<div class="muted small">of ${money(b.total_amount_due, b.currency)}</div>` : ""}
+            </div>
+          </div>`
+        )
+        .join("");
+    } else {
+      listHtml = items
+        .map((t) => {
+          const timeLbl = fmtT(t.txn_time);
+          const partialNote =
+            Math.abs(Number(t.original_amount) - Number(t.counted_amount)) > 0.01
+              ? `<div class="muted small">of ${money(t.original_amount, t.currency)}</div>`
+              : "";
+          return `
+          <div class="kv-row" style="align-items:flex-start;gap:10px">
+            <div style="min-width:0;flex:1">
+              <strong>${esc(t.merchant)}</strong> <span class="pill ${t.scope === "Joint" || t.scope.startsWith("Personal (") || t.scope === "Shared to Home" ? "pill-shared" : "pill-private"}">${esc(t.scope)}</span>
+              <div class="muted small">${esc(t.txn_date)}${timeLbl ? ` · ${esc(timeLbl)}` : ""} · ${esc(t.account_name)}${t.account_identifier ? ` ••${esc(t.account_identifier)}` : ""} · ${esc(t.category)}</div>
+              ${t.notes ? `<div class="txn-note">📝 ${esc(t.notes)}</div>` : ""}
+            </div>
+            <div style="text-align:right;white-space:nowrap">
+              <strong>${money(t.counted_amount, t.currency)}</strong>
+              ${partialNote}
+            </div>
+          </div>`;
+        })
+        .join("");
+    }
+
+    const actionBtn =
+      metric === "bills"
+        ? `<button type="button" class="btn btn-primary btn-sm" id="bd-jump-btn">Open Bills Tab</button>`
+        : `<button type="button" class="btn btn-ghost btn-sm" id="bd-jump-btn">Open Transactions</button>`;
+
+    openModal(
+      `${data.title} — ${state.month}`,
+      `<div style="display:flex;justify-content:space-between;align-items:center;padding-bottom:8px;margin-bottom:8px;border-bottom:1px solid var(--border)">
+         <span class="muted small">${items.length} item${items.length === 1 ? "" : "s"}</span>
+         <strong style="font-size:1.1rem;color:var(--accent)">${money(data.total)}</strong>
+       </div>
+       <div style="max-height:55vh;overflow-y:auto;padding-right:4px">${listHtml}</div>
+       <div class="row-actions" style="margin-top:12px">
+         ${actionBtn}
+         <button type="button" class="btn btn-primary btn-sm" onclick="closeModal()">Close</button>
+       </div>`
+    );
+    const jb = $("#bd-jump-btn");
+    if (jb) {
+      jb.onclick = () => {
+        closeModal();
+        loadTab(metric === "bills" ? "bills" : "transactions");
+      };
+    }
+  } catch (err) {
+    toast(err.message);
+  }
+}
+
 async function renderOverviewMap() {
   const mapEl = $("#overview-expense-map");
   const emptyEl = $("#overview-map-empty");
@@ -2314,6 +2397,9 @@ function wireEvents() {
     state.user = null;
     await checkAuth();
   };
+  $$("[data-breakdown]").forEach((btn) => {
+    btn.onclick = () => openDashboardBreakdownModal(btn.dataset.breakdown);
+  });
   $("#btn-sync-top").onclick = async () => {
     const res = await api("/api/sync", { method: "POST", body: {} });
     toast(`Synced ${(res.results || []).length} mailbox(es)`);

@@ -1240,6 +1240,23 @@ class TestEndToEndAPIAndPrivacy(unittest.TestCase):
         _, m_excl = self._req("GET", "/api/timeline/map?month=2026-12&scope=all", token=u1_tok)
         self.assertFalse(any(p["label"] == "Forum Mall" for p in m_excl["pins"]))
 
+        # Dashboard breakdown totals match dashboard summary cards exactly
+        _, d_now = self._req("GET", "/api/dashboard?month=2026-12", token=u1_tok)
+        for metric, expected in [
+            ("home", d_now["home"]["total_expenses"]),
+            ("personal_spends", d_now["personal"]["spends"]),
+            ("investments", d_now["personal"]["investments"] + d_now["home"]["joint_investments"]),
+            ("bills", d_now["bills"]["total_remaining"]),
+        ]:
+            st_bd, bd = self._req("GET", f"/api/dashboard/breakdown?metric={metric}&month=2026-12", token=u1_tok)
+            self.assertEqual(st_bd, 200)
+            self.assertAlmostEqual(bd["total"], expected, places=2)
+        # Strict privacy: User 2 personal_spends breakdown never exposes User 1's private items
+        _, u2_bd = self._req("GET", "/api/dashboard/breakdown?metric=personal_spends&month=2026-12", token=u2_tok)
+        u1_bd = self._req("GET", "/api/dashboard/breakdown?metric=personal_spends&month=2026-12", token=u1_tok)[1]
+        u1_priv_ids = {x["id"] for x in u1_bd["items"] if x["scope"] == "Personal"}
+        self.assertTrue(u1_priv_ids.isdisjoint({x["id"] for x in u2_bd["items"]}))
+
 
 class TestSplitsMath(unittest.TestCase):
     def test_all_four_split_types_and_rounding(self):

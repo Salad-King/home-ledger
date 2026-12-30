@@ -370,3 +370,244 @@ def get_dashboard_summary(db: Database, user_id: int, month: str | None = None) 
             },
             "accounts": per_account,
         }
+
+
+def get_dashboard_breakdown(
+    db: Database,
+    user_id: int,
+    metric: str,
+    month: str | None = None,
+) -> dict[str, Any]:
+    """Return the exact individual transactions/bills that sum to a Dashboard stat card."""
+    ym = month or current_month()
+    month_like = f"{ym}%"
+    key = (metric or "").strip().lower()
+    if key not in ("home", "personal_spends", "investments", "bills"):
+        raise ValueError(f"Unsupported metric: {metric}")
+
+    from .timeline import get_local_tz, parse_iso_timestamp
+
+    local_tz = get_local_tz()
+
+    def _fmt_time(txn_time: str | None, received_at: str | None) -> str:
+        raw = (txn_time or "").strip()
+        if raw:
+            return raw
+        if received_at:
+            rp = parse_iso_timestamp(received_at)
+            if rp:
+                return datetime.fromtimestamp(rp[1], tz=local_tz).strftime("%H:%M")
+        return ""
+
+    with db.read() as conn:
+        excluded_ids = {
+            int(r["transaction_id"])
+            for r in conn.execute(
+                """
+                SELECT DISTINCT st.transaction_id
+                FROM story_transactions st
+                JOIN stories s ON s.id = st.story_id
+                WHERE s.exclude_from_totals = 1
+                """
+            ).fetchall()
+        }
+        t_excl = ""
+        if excluded_ids:
+            t_excl = " AND t.id NOT IN (" + ",".join(str(i) for i in excluded_ids) + ")"
+
+        if key == "bills":
+            rows = conn.execute(
+                """
+                SELECT b.id, b.biller_name, b.due_date, b.total_amount_due, b.paid_amount,
+                       b.currency, b.status, b.is_shared, b.assigned_to_user_id,
+                       u.display_name AS assigned_name, a.name AS account_name
+                FROM bills b
+                LEFT JOIN users u ON u.id = b.assigned_to_user_id
+                LEFT JOIN accounts a ON a.id = b.account_id
+                WHERE b.status IN ('pending', 'partial')
+                  AND (b.is_shared = 1 OR b.assigned_to_user_id = ?)
+                ORDER BY b.due_date ASC, b.id DESC
+                """,
+                (user_id,),
+            ).fetchall()
+            items = []
+            total = 0.0
+            for r in rows:
+                rem = round(max(0.0, float(r["total_amount_due"]) - float(r["paid_amount"])), 2)
+                total = round(total + rem, 2)
+                items.append(
+                    {
+                        "id": int(r["id"]),
+                        "biller_name": r["biller_name"],
+                        "due_date": r["due_date"],
+                        "total_amount_due": float(r["total_amount_due"]),
+                        "paid_amount": float(r["paid_amount"]),
+                        "remaining_due": rem,
+                        "currency": r["currency"] or "INR",
+                        "status": r["status"],
+                        "assigned_name": r["assigned_name"] or "Unassigned",
+                        "account_name": r["account_name"] or "",
+                    }
+                )
+            return {"metric": key, "month": ym, "title": "Unpaid Bills (Total Due)", "total": total, "items": items}
+
+        if key == "home":
+            rows = conn.execute(
+                f"""
+                SELECT t.id, t.txn_date, t.txn_time, t.amount, t.currency, t.category_type,
+                       t.category, t.merchant, t.description, t.notes, t.split_mode,
+                       t.home_share_pct, t.home_share_amount, t.owner_user_id,
+                       a.name AS account_name, a.identifier AS account_identifier,
+                       a.owner_type AS acct_owner_type, u.display_name AS owner_name,
+                       e.received_at AS email_received_at
+                FROM transactions t
+                JOIN accounts a ON a.id = t.account_id
+                LEFT JOIN users u ON u.id = t.owner_user_id
+                LEFT JOIN email_logs e ON e.id = t.raw_email_id
+                WHERE t.txn_date LIKE ?
+                  AND t.direction = 'debit'
+                  AND t.category_type IN ('expense', 'bill_payment')
+                  AND (a.owner_type = 'joint' OR t.is_shared = 1){t_excl}
+                ORDER BY t.txn_date DESC, t.id DESC
+                """,
+                (month_like,),
+            ).fetchall()
+            items = []
+            total = 0.0
+            for r in rows:
+                # Mirror get_dashboard_summary() exact inclusion rule
+                if r["category_type"] == "bill_payment" and r["acct_owner_type"] != "personal":
+                    continue
+                if r["category_type"] == "bill_payment" and r["owner_user_id"] is None:
+                    continue
+                counted = (
+                    float(r["home_share_amount"])
+                    if r["home_share_amount"] is not None
+                    else float(r["amount"]) * (float(r["home_share_pct"]) / 100.0)
+                )
+                counted = round(counted, 2)
+                total = round(total + counted, 2)
+                items.append(
+                    {
+                        "id": int(r["id"]),
+                        "txn_date": r["txn_date"],
+                        "txn_time": _fmt_time(r["txn_time"], r["email_received_at"]),
+                        "merchant": r["merchant"],
+                        "category": r["category"] or "General",
+                        "category_type": r["category_type"],
+                        "account_name": r["account_name"],
+                        "account_identifier": r["account_identifier"] or "",
+                        "scope": "Joint" if r["acct_owner_type"] == "joint" else f"Personal ({r['owner_name'] or 'Shared'})",
+                        "notes": r["notes"] or "",
+                        "original_amount": round(float(r["amount"]), 2),
+                        "counted_amount": counted,
+                        "currency": r["currency"] or "INR",
+                    }
+                )
+            return {"metric": key, "month": ym, "title": "Home Expenses (Shared)", "total": total, "items": items}
+
+        if key == "personal_spends":
+            rows = conn.execute(
+                f"""
+                SELECT t.id, t.txn_date, t.txn_time, t.amount, t.currency, t.category_type,
+                       t.category, t.merchant, t.description, t.notes, t.is_shared,
+                       t.home_share_pct, t.home_share_amount,
+                       a.name AS account_name, a.identifier AS account_identifier,
+                       e.received_at AS email_received_at
+                FROM transactions t
+                JOIN accounts a ON a.id = t.account_id
+                LEFT JOIN email_logs e ON e.id = t.raw_email_id
+                WHERE a.owner_type = 'personal'
+                  AND a.owner_user_id = ?
+                  AND t.txn_date LIKE ?
+                  AND t.category_type = 'expense'
+                  AND t.direction = 'debit'{t_excl}
+                ORDER BY t.txn_date DESC, t.id DESC
+                """,
+                (user_id, month_like),
+            ).fetchall()
+            items = []
+            total = 0.0
+            for r in rows:
+                amt = round(float(r["amount"]), 2)
+                total = round(total + amt, 2)
+                items.append(
+                    {
+                        "id": int(r["id"]),
+                        "txn_date": r["txn_date"],
+                        "txn_time": _fmt_time(r["txn_time"], r["email_received_at"]),
+                        "merchant": r["merchant"],
+                        "category": r["category"] or "General",
+                        "category_type": r["category_type"],
+                        "account_name": r["account_name"],
+                        "account_identifier": r["account_identifier"] or "",
+                        "scope": "Shared to Home" if r["is_shared"] else "Personal",
+                        "notes": r["notes"] or "",
+                        "original_amount": amt,
+                        "counted_amount": amt,
+                        "currency": r["currency"] or "INR",
+                    }
+                )
+            return {"metric": key, "month": ym, "title": "My Personal Spends", "total": total, "items": items}
+
+        # key == "investments"
+        rows_personal = conn.execute(
+            f"""
+            SELECT t.id, t.txn_date, t.txn_time, t.amount, t.currency, t.category_type,
+                   t.category, t.merchant, t.notes, a.name AS account_name,
+                   a.identifier AS account_identifier, a.owner_type AS acct_owner_type,
+                   e.received_at AS email_received_at
+            FROM transactions t
+            JOIN accounts a ON a.id = t.account_id
+            LEFT JOIN email_logs e ON e.id = t.raw_email_id
+            WHERE a.owner_type = 'personal'
+              AND a.owner_user_id = ?
+              AND t.txn_date LIKE ?
+              AND t.category_type = 'investment'
+              AND t.direction = 'debit'{t_excl}
+            ORDER BY t.txn_date DESC, t.id DESC
+            """,
+            (user_id, month_like),
+        ).fetchall()
+        rows_joint = conn.execute(
+            """
+            SELECT t.id, t.txn_date, t.txn_time, t.amount, t.currency, t.category_type,
+                   t.category, t.merchant, t.notes, a.name AS account_name,
+                   a.identifier AS account_identifier, a.owner_type AS acct_owner_type,
+                   e.received_at AS email_received_at
+            FROM transactions t
+            JOIN accounts a ON a.id = t.account_id
+            LEFT JOIN email_logs e ON e.id = t.raw_email_id
+            WHERE a.owner_type = 'joint'
+              AND t.txn_date LIKE ?
+              AND t.category_type = 'investment'
+              AND t.direction = 'debit'
+            ORDER BY t.txn_date DESC, t.id DESC
+            """,
+            (month_like,),
+        ).fetchall()
+        combined = list(rows_personal) + list(rows_joint)
+        combined.sort(key=lambda r: (r["txn_date"], int(r["id"])), reverse=True)
+        items = []
+        total = 0.0
+        for r in combined:
+            amt = round(float(r["amount"]), 2)
+            total = round(total + amt, 2)
+            items.append(
+                {
+                    "id": int(r["id"]),
+                    "txn_date": r["txn_date"],
+                    "txn_time": _fmt_time(r["txn_time"], r["email_received_at"]),
+                    "merchant": r["merchant"],
+                    "category": r["category"] or "Investments",
+                    "category_type": r["category_type"],
+                    "account_name": r["account_name"],
+                    "account_identifier": r["account_identifier"] or "",
+                    "scope": "Joint" if r["acct_owner_type"] == "joint" else "Personal",
+                    "notes": r["notes"] or "",
+                    "original_amount": amt,
+                    "counted_amount": amt,
+                    "currency": r["currency"] or "INR",
+                }
+            )
+        return {"metric": key, "month": ym, "title": "Investments This Month", "total": total, "items": items}

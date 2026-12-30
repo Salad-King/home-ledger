@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
-from .analytics import get_dashboard_summary
+from .analytics import get_dashboard_breakdown, get_dashboard_summary
 from .auth import create_session_token, hash_password, verify_password, verify_session_token
 from .billing import format_money, match_all_pending_bills, match_transaction_to_bills, run_daily_bill_reminders
 from .config import Settings
@@ -243,6 +243,14 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
 
             if path == "/api/dashboard":
                 self._send_json(200, get_dashboard_summary(ctx.db, user["id"], qs.get("month")))
+                return
+
+            if path == "/api/dashboard/breakdown":
+                try:
+                    data = get_dashboard_breakdown(ctx.db, user["id"], qs.get("metric", ""), qs.get("month"))
+                    self._send_json(200, data)
+                except ValueError as exc:
+                    self._send_error(400, str(exc))
                 return
 
             if path == "/api/accounts":

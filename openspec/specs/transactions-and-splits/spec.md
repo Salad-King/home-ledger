@@ -49,3 +49,11 @@ The Transactions view SHALL group entries under date dividers showing the day la
 - **GIVEN** a transaction has empty `txn_time` and `email_logs.received_at = "2026-12-30T22:02:49+08:00"` with `TZ=Asia/Kolkata`
 - **WHEN** the user requests `GET /api/transactions`
 - **THEN** the response reports `txn_time: "19:32"` and the UI displays `7:32 PM` under the `2026-12-30` date divider
+
+### Requirement: Dashboard Stat Card Drilldowns
+The system SHALL expose `GET /api/dashboard/breakdown?metric=home|personal_spends|investments|bills&month=YYYY-MM` returning the exact transactions or unpaid bills summing to each Overview stat card, respecting story exclusions and strict personal privacy (omitting partner private records and all location fields).
+
+#### Scenario: Drilldown total matches Overview card
+- **GIVEN** an authenticated user clicks **Home Expenses (Shared)**, **My Personal Spends**, **Investments This Month**, or **Unpaid Bills (Total Due)**
+- **WHEN** the UI requests `GET /api/dashboard/breakdown`
+- **THEN** the modal lists every contributing item with its counted amount and a `total` matching the corresponding `GET /api/dashboard` metric
