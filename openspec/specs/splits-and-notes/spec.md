@@ -6,12 +6,21 @@ Provide a dedicated **Splits** view for splitting any transaction using 50/50%, 
 ## Requirements
 
 ### Requirement: Dedicated Splits View and Balance Summary
-The system SHALL expose `GET /api/splits` returning visible splits, per-user balances, per-split impact metadata (`impact_text`, `impact_amount`, `impact_from_user_id`, `impact_to_user_id`), and settle-up lines. The **Splits** tab SHALL highlight owing amounts in red, owed-to-you amounts in green, and zero-owed splits with an amber warning.
+The system SHALL expose `GET /api/splits` returning visible splits, per-user balances, per-split impact metadata (`impact_text`, `impact_amount`, `impact_from_user_id`, `impact_to_user_id`), and settle-up lines. The **Splits** tab SHALL render one compact summary card and a simple tap-to-expand list of split rows, highlighting owing amounts in red and owed-to-you amounts in green.
 
 #### Scenario: Viewing active splits and net balance
 - **GIVEN** User 1 paid a `₹3,000` transaction split between User 1 and User 2
 - **WHEN** User 2 opens **Splits** (`GET /api/splits`)
 - **THEN** User 2 sees the split breakdown, their negative net balance highlighted in red, and a red settle-up line showing how much User 2 owes User 1
+
+### Requirement: Automatic Carry-Over of Unsettled Splits
+When `GET /api/splits?month=YYYY-MM` is requested, the system SHALL include all splits from that month plus any unsettled split (`is_settled = 0`) from earlier months, flagged with `carried_over: true`. Marking a split settled via `POST /api/transactions/{id}/split/settle` SHALL exclude it from the active running balance and stop carry-over into subsequent months.
+
+#### Scenario: Unsettled December split carries into January
+- **GIVEN** an unsettled split exists on `2026-12-20`
+- **WHEN** the user views `GET /api/splits?month=2027-01`
+- **THEN** the split appears with `carried_over: true` and contributes to January's settle-up balance
+- **AND** after `POST /api/transactions/{id}/split/settle` with `is_settled: true`, it no longer carries over into `2027-01`
 
 ### Requirement: Four Split Calculation Modes
 The system SHALL expose `POST /api/transactions/{id}/split` supporting `equal_50_50`, `custom_pct` (sum ≈ `100%`), `exact_amount` (sum ≈ total), and `shares`, adjusting rounding remainders so `owed_amount` sums strictly to `total_amount`. Deleting a split SHALL preserve the transaction. The modal SHALL label rows `<Name> owes`, offer `50 / 50` and `100% for <User>` presets, and show a live net-impact preview.

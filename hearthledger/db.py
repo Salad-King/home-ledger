@@ -287,6 +287,8 @@ CREATE TABLE IF NOT EXISTS splits (
     total_amount REAL NOT NULL,
     currency TEXT NOT NULL DEFAULT 'INR',
     note TEXT DEFAULT '',
+    is_settled INTEGER NOT NULL DEFAULT 0,
+    settled_at TEXT,
     created_by_user_id INTEGER NOT NULL,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
@@ -308,6 +310,42 @@ CREATE TABLE IF NOT EXISTS split_participants (
 
 CREATE INDEX IF NOT EXISTS idx_splits_txn ON splits(transaction_id);
 CREATE INDEX IF NOT EXISTS idx_split_parts_user ON split_participants(user_id);
+
+CREATE TABLE IF NOT EXISTS email_templates (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    template_hash TEXT NOT NULL UNIQUE,
+    sender_domain TEXT NOT NULL DEFAULT '',
+    skeleton TEXT NOT NULL,
+    sample_subject TEXT DEFAULT '',
+    regex_rule_id INTEGER,
+    hits INTEGER NOT NULL DEFAULT 0,
+    pass_count INTEGER NOT NULL DEFAULT 0,
+    fail_count INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'learning',           -- learning | finalized
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY (regex_rule_id) REFERENCES regex_rules(id) ON DELETE SET NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_email_templates_domain ON email_templates(sender_domain);
+
+CREATE TABLE IF NOT EXISTS llm_examples (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    sender_email TEXT NOT NULL,                        -- normalized exact From address
+    sender_domain TEXT NOT NULL DEFAULT '',
+    name TEXT NOT NULL DEFAULT '',
+    subject_pattern TEXT NOT NULL DEFAULT '',          -- optional substring to disambiguate templates
+    processing_context TEXT NOT NULL DEFAULT '',       -- e.g. Previous balance / Credit limit
+    sample_email TEXT NOT NULL,
+    expected_json TEXT NOT NULL,                       -- validated JSON matching app schema
+    enabled INTEGER NOT NULL DEFAULT 1,
+    source TEXT NOT NULL DEFAULT 'seed',               -- seed | manual | admin_review
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE(sender_email, subject_pattern)
+);
+
+CREATE INDEX IF NOT EXISTS idx_llm_examples_sender ON llm_examples(sender_email);
 """
 
 
@@ -378,7 +416,30 @@ class Database:
             self._ensure_column(conn, "transactions", "location_visit_id", "INTEGER")
             self._ensure_column(conn, "transactions", "location_visit_user_id", "INTEGER")
             self._ensure_column(conn, "transactions", "notes", "TEXT DEFAULT ''")
+            self._ensure_column(conn, "transactions", "available_balance", "REAL")
+            self._ensure_column(conn, "transactions", "txn_ts", "TEXT DEFAULT ''")
+            self._ensure_column(conn, "transactions", "balance_delta", "REAL")
+            self._ensure_column(conn, "splits", "is_settled", "INTEGER NOT NULL DEFAULT 0")
+            self._ensure_column(conn, "splits", "settled_at", "TEXT")
+            self._ensure_column(conn, "accounts", "current_balance", "REAL")
+            self._ensure_column(conn, "accounts", "credit_limit", "REAL")
+            self._ensure_column(conn, "accounts", "balance_updated_at", "TEXT")
+            self._ensure_column(conn, "email_logs", "raw_body", "TEXT DEFAULT ''")
+            self._ensure_column(conn, "email_logs", "needs_review", "INTEGER NOT NULL DEFAULT 0")
+            self._ensure_column(conn, "email_logs", "review_reason", "TEXT DEFAULT ''")
+            self._ensure_column(conn, "email_logs", "example_matched_id", "INTEGER")
+            self._ensure_column(conn, "email_logs", "linked_txn_id", "INTEGER")
+            self._ensure_column(conn, "email_logs", "linked_bill_id", "INTEGER")
+            conn.execute(
+                "UPDATE transactions SET merchant = 'Merchant NA' WHERE LOWER(TRIM(merchant)) IN ('unknown', 'unkown')"
+            )
             conn.commit()
+        try:
+            from .examples import seed_default_examples
+
+            seed_default_examples(self)
+        except Exception:
+            pass
 
     @staticmethod
     def _ensure_column(conn: sqlite3.Connection, table: str, column: str, col_def: str) -> None:

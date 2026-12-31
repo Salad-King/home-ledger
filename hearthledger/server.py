@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import mimetypes
 import re
 import secrets
@@ -17,9 +18,12 @@ from .billing import format_money, match_all_pending_bills, match_transaction_to
 from .config import Settings
 from .db import Database, utc_now
 from .demo import seed_demo_data
+from .examples import delete_example, list_examples, upsert_example
 from .imap_sync import (
+    apply_admin_review_to_email_log,
     preview_mailbox_emails,
     process_email_message,
+    reprocess_email_log,
     sync_all_mailboxes,
     sync_mailbox,
 )
@@ -30,6 +34,7 @@ from .splits import (
     delete_transaction_split,
     get_splits_for_transactions,
     get_splits_overview,
+    set_split_settled,
     upsert_transaction_split,
 )
 from .timeline import (
@@ -47,6 +52,8 @@ from .timeline import (
     upsert_saved_place,
 )
 from .transfers import apply_counterparty_transfer_check, reconcile_internal_transfers
+
+logger = logging.getLogger(__name__)
 
 SESSION_COOKIE = "hl_session"
 
@@ -140,6 +147,12 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                 return None
             return user
 
+        def _require_admin(self, user: dict[str, Any]) -> bool:
+            if (user.get("role") or "member") != "admin":
+                self._send_error(403, "Admin access required")
+                return False
+            return True
+
         def _serve_static(self, req_path: str) -> None:
             web_dir = ctx.settings.web_dir.resolve()
             rel = req_path.lstrip("/") or "index.html"
@@ -165,6 +178,18 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
             self.end_headers()
             self.wfile.write(data)
 
+        def do_OPTIONS(self) -> None:
+            parsed = urlparse(self.path)
+            if parsed.path == "/api/health":
+                self.send_response(204)
+                self.send_header("Access-Control-Allow-Origin", "*")
+                self.send_header("Access-Control-Allow-Methods", "GET, OPTIONS")
+                self.send_header("Access-Control-Allow-Headers", "Content-Type")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            self._send_error(404, "Not found")
+
         # --- Route dispatch ---
         def do_GET(self) -> None:
             parsed = urlparse(self.path)
@@ -176,7 +201,11 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                 return
 
             if path == "/api/health":
-                self._send_json(200, {"ok": True, "service": "hearthledger"})
+                self._send_json(
+                    200,
+                    {"ok": True, "service": "hearthledger"},
+                    extra_headers={"Access-Control-Allow-Origin": "*"},
+                )
                 return
 
             if path == "/api/auth/status":
@@ -201,6 +230,8 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                 return
 
             if path == "/api/settings/llm":
+                if not self._require_admin(user):
+                    return
                 saved = ctx.db.get_setting("openrouter_model", "").strip()
                 fallback_on = ctx.db.get_setting("llm_fallback_enabled", "1").strip() not in ("0", "false", "no")
                 self._send_json(
@@ -216,6 +247,8 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                 return
 
             if path == "/api/settings/llm/models":
+                if not self._require_admin(user):
+                    return
                 try:
                     models = fetch_openrouter_models(ctx.settings, limit=150)
                     self._send_json(200, {"models": models})
@@ -229,11 +262,12 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                         "SELECT id, username, display_name, email, role, ntfy_topic, telegram_chat_id, "
                         "webhook_url, default_split_mode FROM users ORDER BY id ASC"
                     ).fetchall()
-                # Hide partner's webhook/telegram identifiers except own
+                # Hide partner's webhook/telegram identifiers from non-admin members
+                is_admin = (user.get("role") or "member") == "admin"
                 out = []
                 for r in rows:
                     d = dict(r)
-                    if d["id"] != user["id"]:
+                    if not is_admin and d["id"] != user["id"]:
                         d["ntfy_topic"] = ""
                         d["telegram_chat_id"] = ""
                         d["webhook_url"] = ""
@@ -317,7 +351,7 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                     LEFT JOIN users u ON u.id = t.owner_user_id
                     LEFT JOIN email_logs e ON e.id = t.raw_email_id
                     WHERE {' AND '.join(where)}
-                    ORDER BY t.txn_date DESC, COALESCE(NULLIF(t.txn_time, ''), '') DESC, t.id DESC
+                    ORDER BY t.txn_date DESC, COALESCE(NULLIF(t.txn_ts, ''), '') DESC, COALESCE(NULLIF(t.txn_time, ''), '') DESC, t.id DESC
                     LIMIT ?
                 """
                 params.append(limit)
@@ -492,28 +526,34 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                 return
 
             if path == "/api/mailboxes":
+                if not self._require_admin(user):
+                    return
                 with ctx.db.read() as conn:
                     rows = conn.execute(
                         """
-                        SELECT id, label, owner_type, owner_user_id, imap_host, imap_port, imap_user,
-                               password_env, folder, subject_filter, body_filter, filter_match,
-                               use_ssl, default_account_id, last_uid, last_synced_at,
-                               last_error, enabled, created_at,
-                               CASE WHEN password_value != '' THEN 1 ELSE 0 END AS has_db_password
-                        FROM mailboxes
-                        WHERE owner_type = 'joint' OR owner_user_id = ?
-                        ORDER BY id ASC
-                        """,
-                        (user["id"],),
+                        SELECT m.id, m.label, m.owner_type, m.owner_user_id, u.display_name AS owner_name,
+                               m.imap_host, m.imap_port, m.imap_user,
+                               m.password_env, m.folder, m.subject_filter, m.body_filter, m.filter_match,
+                               m.use_ssl, m.default_account_id, m.last_uid, m.last_synced_at,
+                               m.last_error, m.enabled, m.created_at,
+                               CASE WHEN m.password_value != '' THEN 1 ELSE 0 END AS has_db_password
+                        FROM mailboxes m
+                        LEFT JOIN users u ON u.id = m.owner_user_id
+                        ORDER BY m.id ASC
+                        """
                     ).fetchall()
                 self._send_json(200, {"mailboxes": [dict(r) for r in rows]})
                 return
 
             if path == "/api/judge/status":
+                if not self._require_admin(user):
+                    return
                 self._send_json(200, get_judge_status(ctx.db))
                 return
 
             if path == "/api/regex-rules":
+                if not self._require_admin(user):
+                    return
                 with ctx.db.read() as conn:
                     rows = conn.execute(
                         "SELECT * FROM regex_rules ORDER BY enabled DESC, hits DESC, id DESC"
@@ -521,21 +561,34 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                 self._send_json(200, {"rules": [dict(r) for r in rows]})
                 return
 
+            if path == "/api/llm-examples":
+                if not self._require_admin(user):
+                    return
+                self._send_json(200, {"examples": list_examples(ctx.db)})
+                return
+
             if path == "/api/email-logs":
+                if not self._require_admin(user):
+                    return
+                only_review = qs.get("needs_review") == "1"
+                where_sql = "WHERE e.needs_review = 1" if only_review else ""
                 with ctx.db.read() as conn:
                     rows = conn.execute(
-                        """
-                        SELECT e.id, e.mailbox_id, e.sender, e.subject, e.body_preview, e.received_at,
+                        f"""
+                        SELECT e.id, e.mailbox_id, m.label AS mailbox_label, e.sender, e.subject, e.body_preview, e.received_at,
                                e.status, e.parse_method, e.matched_rule_id, e.parsed_json,
                                e.llm_model, e.llm_tokens, e.judge_verdict, e.judge_reason,
-                               e.judge_model, e.judge_tokens, e.judge_date, e.detail, e.created_at
+                               e.judge_model, e.judge_tokens, e.judge_date,
+                               COALESCE(e.needs_review, 0) AS needs_review,
+                               COALESCE(e.review_reason, '') AS review_reason,
+                               e.example_matched_id, e.linked_txn_id, e.linked_bill_id,
+                               e.detail, e.created_at
                         FROM email_logs e
                         LEFT JOIN mailboxes m ON m.id = e.mailbox_id
-                        WHERE e.mailbox_id IS NULL OR m.owner_type = 'joint' OR m.owner_user_id = ?
+                        {where_sql}
                         ORDER BY e.id DESC
-                        LIMIT 60
-                        """,
-                        (user["id"],),
+                        LIMIT 80
+                        """
                     ).fetchall()
                     stats = conn.execute(
                         """
@@ -543,6 +596,7 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                             COUNT(*) AS total,
                             COALESCE(SUM(CASE WHEN parse_method = 'llm' THEN 1 ELSE 0 END), 0) AS llm_calls,
                             COALESCE(SUM(CASE WHEN parse_method = 'learned_regex' THEN 1 ELSE 0 END), 0) AS learned_hits,
+                            COALESCE(SUM(CASE WHEN COALESCE(needs_review, 0) = 1 THEN 1 ELSE 0 END), 0) AS needs_review_count,
                             COALESCE(SUM(llm_tokens), 0) AS llm_tokens,
                             COALESCE(SUM(judge_tokens), 0) AS judge_tokens
                         FROM email_logs
@@ -656,6 +710,8 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                 return
 
             if path == "/api/users":
+                if not self._require_admin(user):
+                    return
                 username = str(body.get("username") or "").strip().lower()
                 password = str(body.get("password") or "")
                 display_name = str(body.get("display_name") or username.title()).strip()
@@ -676,6 +732,8 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                 return
 
             if path == "/api/settings/llm":
+                if not self._require_admin(user):
+                    return
                 if "openrouter_model" in body:
                     model = str(body.get("openrouter_model") or "").strip()
                     if not model:
@@ -702,6 +760,10 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                 return
 
             if path == "/api/profile/notifications":
+                if not self._require_admin(user):
+                    return
+                target_uid_raw = body.get("user_id")
+                target_uid = int(target_uid_raw) if str(target_uid_raw or "").isdigit() else int(user["id"])
                 ntfy = str(body.get("ntfy_topic") or "").strip()
                 tg = str(body.get("telegram_chat_id") or "").strip()
                 wh = str(body.get("webhook_url") or "").strip()
@@ -709,11 +771,14 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                 if split_mode not in ("joint_covered", "split_50_50", "custom"):
                     split_mode = "joint_covered"
                 with ctx.db.write() as conn:
-                    conn.execute(
+                    cur = conn.execute(
                         "UPDATE users SET ntfy_topic = ?, telegram_chat_id = ?, webhook_url = ?, default_split_mode = ? WHERE id = ?",
-                        (ntfy, tg, wh, split_mode, user["id"]),
+                        (ntfy, tg, wh, split_mode, target_uid),
                     )
-                self._send_json(200, {"ok": True})
+                    if cur.rowcount == 0:
+                        self._send_error(404, "User not found")
+                        return
+                self._send_json(200, {"ok": True, "user_id": target_uid})
                 return
 
             if path == "/api/accounts":
@@ -729,10 +794,27 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                 if owner_type == "personal":
                     req_uid = body.get("owner_user_id")
                     owner_user_id = int(req_uid) if str(req_uid or "").isdigit() else user["id"]
+                raw_bal = body.get("current_balance")
+                cur_bal = None
+                if raw_bal not in (None, ""):
+                    try:
+                        cur_bal = round(float(raw_bal), 2)
+                    except (TypeError, ValueError):
+                        self._send_error(400, "Invalid current_balance")
+                        return
+                raw_lim = body.get("credit_limit")
+                cred_lim = None
+                if raw_lim not in (None, ""):
+                    try:
+                        cred_lim = round(float(raw_lim), 2)
+                    except (TypeError, ValueError):
+                        self._send_error(400, "Invalid credit_limit")
+                        return
+                now = utc_now()
                 with ctx.db.write() as conn:
                     aid = conn.execute(
-                        "INSERT INTO accounts(name, institution, account_type, owner_type, owner_user_id, identifier, currency, is_active, created_at) "
-                        "VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)",
+                        "INSERT INTO accounts(name, institution, account_type, owner_type, owner_user_id, identifier, currency, current_balance, credit_limit, balance_updated_at, is_active, created_at) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)",
                         (
                             name,
                             str(body.get("institution") or "").strip(),
@@ -741,7 +823,10 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                             owner_user_id,
                             str(body.get("identifier") or "").strip(),
                             str(body.get("currency") or ctx.settings.default_currency).upper(),
-                            utc_now(),
+                            cur_bal,
+                            cred_lim,
+                            now if cur_bal is not None else None,
+                            now,
                         ),
                     ).lastrowid
                 self._send_json(201, {"ok": True, "id": aid})
@@ -793,6 +878,13 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                         "WHERE account_id = ? AND status IN ('pending', 'partial')",
                         (now, now, aid),
                     )
+                    # Add payment back to credit card available limit if tracked
+                    if acct["account_type"] == "credit_card" and acct["current_balance"] is not None:
+                        new_bal = round(float(acct["current_balance"]) + amount, 2)
+                        conn.execute(
+                            "UPDATE accounts SET current_balance = ?, balance_updated_at = ? WHERE id = ?",
+                            (new_bal, now, aid),
+                        )
                 self._send_json(201, {"ok": True, "account_id": aid, "transaction_id": tid, "paid_date": paid_date, "amount": amount})
                 return
 
@@ -832,8 +924,8 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                     tid = conn.execute(
                         "INSERT INTO transactions(account_id, owner_user_id, txn_date, amount, currency, direction, "
                         "category_type, category, merchant, description, reference_id, dedup_hash, is_shared, "
-                        "shared_by_user_id, shared_at, split_mode, home_share_pct, source, parse_method, created_at, updated_at) "
-                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'manual', 'manual', ?, ?)",
+                        "shared_by_user_id, shared_at, split_mode, home_share_pct, source, parse_method, balance_delta, created_at, updated_at) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'manual', 'manual', ?, ?, ?)",
                         (
                             account_id,
                             acct["owner_user_id"],
@@ -852,10 +944,25 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                             now if is_shared else None,
                             split_mode,
                             home_share_pct,
+                            None,
                             now,
                             now,
                         ),
                     ).lastrowid
+                    if acct["current_balance"] is not None:
+                        from .imap_sync import _compute_balance_delta
+
+                        delta = _compute_balance_delta(acct["account_type"], direction, cat_type, amount)
+                        if abs(delta) > 0.001:
+                            new_bal = round(float(acct["current_balance"]) + delta, 2)
+                            conn.execute(
+                                "UPDATE accounts SET current_balance = ?, balance_updated_at = ? WHERE id = ?",
+                                (new_bal, now, account_id),
+                            )
+                            conn.execute(
+                                "UPDATE transactions SET balance_delta = ? WHERE id = ?",
+                                (delta, tid),
+                            )
                 matched = match_transaction_to_bills(ctx.db, int(tid), ctx.settings)
                 transfer_hit = apply_counterparty_transfer_check(ctx.db, int(tid))
                 transfer_pairs = reconcile_internal_transfers(ctx.db)
@@ -926,6 +1033,16 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                     place_id=str(body.get("place_id") or ""),
                 )
                 self._send_json(201, {"ok": True, "place": res})
+                return
+
+            m_split_settle = re.fullmatch(r"/api/transactions/(\d+)/split/settle", path)
+            if m_split_settle:
+                tid = int(m_split_settle.group(1))
+                try:
+                    res = set_split_settled(ctx.db, tid, user["id"], bool(body.get("is_settled", True)))
+                    self._send_json(200, {"ok": True, **res})
+                except LookupError as exc:
+                    self._send_error(404, str(exc))
                 return
 
             m_split_post = re.fullmatch(r"/api/transactions/(\d+)/split", path)
@@ -1348,6 +1465,8 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                 return
 
             if path == "/api/mailboxes":
+                if not self._require_admin(user):
+                    return
                 label = str(body.get("label") or "").strip()
                 imap_host = str(body.get("imap_host") or "imap.gmail.com").strip()
                 imap_user = str(body.get("imap_user") or "").strip()
@@ -1358,7 +1477,8 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                     self._send_error(400, "label and imap_user are required")
                     return
                 owner_type = "joint" if body.get("owner_type") == "joint" else "personal"
-                owner_uid = None if owner_type == "joint" else user["id"]
+                req_owner = body.get("owner_user_id")
+                owner_uid = None if owner_type == "joint" else (int(req_owner) if str(req_owner or "").isdigit() else user["id"])
                 with ctx.db.write() as conn:
                     mid = conn.execute(
                         "INSERT INTO mailboxes(label, owner_type, owner_user_id, imap_host, imap_port, imap_user, "
@@ -1387,13 +1507,15 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                 return
 
             if path == "/api/mailboxes/preview":
+                if not self._require_admin(user):
+                    return
                 mailbox_id = int(body.get("mailbox_id") or 0)
                 if mailbox_id <= 0:
                     self._send_error(400, "mailbox_id is required")
                     return
                 with ctx.db.read() as conn:
                     mb = conn.execute("SELECT * FROM mailboxes WHERE id = ?", (mailbox_id,)).fetchone()
-                if not mb or (mb["owner_type"] == "personal" and mb["owner_user_id"] != user["id"]):
+                if not mb:
                     self._send_error(404, "Mailbox not found")
                     return
                 subj_f = str(body.get("subject_filter") if body.get("subject_filter") is not None else mb["subject_filter"] or "").strip()
@@ -1415,6 +1537,8 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                 return
 
             if path == "/api/judge/settings":
+                if not self._require_admin(user):
+                    return
                 if body.get("enabled") is not None:
                     ctx.db.set_setting("judge_enabled", "1" if body.get("enabled") else "0")
                 if body.get("daily_sample_limit") is not None:
@@ -1435,6 +1559,8 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
 
             m_rule_toggle = re.fullmatch(r"/api/regex-rules/(\d+)/toggle", path)
             if m_rule_toggle:
+                if not self._require_admin(user):
+                    return
                 rid = int(m_rule_toggle.group(1))
                 with ctx.db.read() as conn:
                     r = conn.execute("SELECT id, enabled FROM regex_rules WHERE id = ?", (rid,)).fetchone()
@@ -1448,16 +1574,90 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                 return
 
             if path == "/api/sync":
+                if not self._require_admin(user):
+                    return
                 mailbox_id = body.get("mailbox_id")
+                scope = f"mailbox:{int(mailbox_id)}" if mailbox_id else "all"
+                logger.info("imap_pull_trigger user=%s scope=%s", user["username"], scope)
                 if mailbox_id:
                     res = sync_mailbox(ctx.db, ctx.settings, int(mailbox_id))
-                    self._send_json(200, {"ok": True, "results": [res]})
+                    results = [res]
                 else:
-                    res = sync_all_mailboxes(ctx.db, ctx.settings)
-                    self._send_json(200, {"ok": True, "results": res})
+                    results = sync_all_mailboxes(ctx.db, ctx.settings)
+                logger.info(
+                    "imap_pull_done user=%s scope=%s mailboxes=%d fetched=%d parsed_txn=%d parsed_bill=%d "
+                    "skipped=%d duplicate=%d failed=%d errors=%d busy=%d",
+                    user["username"],
+                    scope,
+                    len(results),
+                    sum(int(r.get("fetched") or 0) for r in results),
+                    sum(int(r.get("parsed_txn") or 0) for r in results),
+                    sum(int(r.get("parsed_bill") or 0) for r in results),
+                    sum(int(r.get("skipped") or 0) for r in results),
+                    sum(int(r.get("duplicate") or 0) for r in results),
+                    sum(int(r.get("failed") or 0) for r in results),
+                    sum(1 for r in results if not r.get("ok", True)),
+                    sum(1 for r in results if r.get("skipped_busy")),
+                )
+                self._send_json(200, {"ok": True, "results": results})
+                return
+
+            if path == "/api/llm-examples":
+                if not self._require_admin(user):
+                    return
+                try:
+                    ex = upsert_example(
+                        ctx.db,
+                        sender_email=str(body.get("sender_email") or ""),
+                        sample_email=str(body.get("sample_email") or ""),
+                        expected_json=body.get("expected_json"),
+                        name=str(body.get("name") or ""),
+                        subject_pattern=str(body.get("subject_pattern") or ""),
+                        processing_context=str(body.get("processing_context") or ""),
+                        enabled=bool(body.get("enabled", True)),
+                        source="manual",
+                    )
+                    self._send_json(201, {"ok": True, "example": ex})
+                except ValueError as exc:
+                    self._send_error(400, str(exc))
+                return
+
+            m_log_reprocess = re.fullmatch(r"/api/email-logs/(\d+)/reprocess", path)
+            if m_log_reprocess:
+                if not self._require_admin(user):
+                    return
+                lid = int(m_log_reprocess.group(1))
+                res = reprocess_email_log(ctx.db, ctx.settings, lid, fallback_owner_user_id=user["id"])
+                self._send_json(200 if res.get("ok") else 400, res)
+                return
+
+            m_log_review = re.fullmatch(r"/api/email-logs/(\d+)/review", path)
+            if m_log_review:
+                if not self._require_admin(user):
+                    return
+                lid = int(m_log_review.group(1))
+                try:
+                    res = apply_admin_review_to_email_log(
+                        ctx.db,
+                        ctx.settings,
+                        lid,
+                        expected_json=body.get("expected_json"),
+                        apply_to_ledger=bool(body.get("apply_to_ledger", True)),
+                        save_as_example=bool(body.get("save_as_example", False)),
+                        example_name=str(body.get("example_name") or ""),
+                        subject_pattern=str(body.get("subject_pattern") or ""),
+                        processing_context=str(body.get("processing_context") or ""),
+                    )
+                    self._send_json(200, res)
+                except LookupError as exc:
+                    self._send_error(404, str(exc))
+                except ValueError as exc:
+                    self._send_error(400, str(exc))
                 return
 
             if path == "/api/ingest/email":
+                if not self._require_admin(user):
+                    return
                 subject = str(body.get("subject") or "").strip()
                 email_body = str(body.get("body") or "").strip()
                 if not subject and not email_body:
@@ -1523,12 +1723,37 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                     owner_user_id = int(req_uid) if str(req_uid or "").isdigit() else (existing["owner_user_id"] or user["id"])
                 currency = str(body.get("currency", existing["currency"]) or ctx.settings.default_currency).upper()
                 apply_existing = bool(body.get("apply_to_existing", True))
+                cur_bal = existing["current_balance"]
+                bal_updated_at = existing["balance_updated_at"]
+                if "current_balance" in body:
+                    raw_bal = body.get("current_balance")
+                    if raw_bal in (None, ""):
+                        cur_bal = None
+                        bal_updated_at = None
+                    else:
+                        try:
+                            cur_bal = round(float(raw_bal), 2)
+                            bal_updated_at = utc_now()
+                        except (TypeError, ValueError):
+                            self._send_error(400, "Invalid current_balance")
+                            return
+                cred_lim = existing["credit_limit"]
+                if "credit_limit" in body:
+                    raw_lim = body.get("credit_limit")
+                    if raw_lim in (None, ""):
+                        cred_lim = None
+                    else:
+                        try:
+                            cred_lim = round(float(raw_lim), 2)
+                        except (TypeError, ValueError):
+                            self._send_error(400, "Invalid credit_limit")
+                            return
                 now = utc_now()
                 with ctx.db.write() as conn:
                     conn.execute(
                         "UPDATE accounts SET name = ?, institution = ?, account_type = ?, owner_type = ?, "
-                        "owner_user_id = ?, identifier = ?, currency = ? WHERE id = ?",
-                        (name, institution, acct_type, owner_type, owner_user_id, identifier, currency, aid),
+                        "owner_user_id = ?, identifier = ?, currency = ?, current_balance = ?, credit_limit = ?, balance_updated_at = ? WHERE id = ?",
+                        (name, institution, acct_type, owner_type, owner_user_id, identifier, currency, cur_bal, cred_lim, bal_updated_at, aid),
                     )
                     if apply_existing and (
                         owner_type != existing["owner_type"] or owner_user_id != existing["owner_user_id"]
@@ -1577,12 +1802,36 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                 self._send_json(200, {"ok": True, "id": sid})
                 return
 
+            m_ex_put = re.fullmatch(r"/api/llm-examples/(\d+)", path)
+            if m_ex_put:
+                if not self._require_admin(user):
+                    return
+                eid = int(m_ex_put.group(1))
+                try:
+                    ex = upsert_example(
+                        ctx.db,
+                        sender_email=str(body.get("sender_email") or ""),
+                        sample_email=str(body.get("sample_email") or ""),
+                        expected_json=body.get("expected_json"),
+                        name=str(body.get("name") or ""),
+                        subject_pattern=str(body.get("subject_pattern") or ""),
+                        processing_context=str(body.get("processing_context") or ""),
+                        enabled=bool(body.get("enabled", True)),
+                        example_id=eid,
+                    )
+                    self._send_json(200, {"ok": True, "example": ex})
+                except ValueError as exc:
+                    self._send_error(400, str(exc))
+                return
+
             m_mb_put = re.fullmatch(r"/api/mailboxes/(\d+)", path)
             if m_mb_put:
+                if not self._require_admin(user):
+                    return
                 mid = int(m_mb_put.group(1))
                 with ctx.db.read() as conn:
                     existing = conn.execute("SELECT * FROM mailboxes WHERE id = ?", (mid,)).fetchone()
-                if not existing or (existing["owner_type"] == "personal" and existing["owner_user_id"] != user["id"]):
+                if not existing:
                     self._send_error(404, "Mailbox not found")
                     return
                 subj_f = str(body.get("subject_filter", existing["subject_filter"] or "")).strip()
@@ -1646,10 +1895,12 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
 
             m_mb = re.fullmatch(r"/api/mailboxes/(\d+)", path)
             if m_mb:
+                if not self._require_admin(user):
+                    return
                 mid = int(m_mb.group(1))
                 with ctx.db.read() as conn:
                     row = conn.execute("SELECT * FROM mailboxes WHERE id = ?", (mid,)).fetchone()
-                if not row or (row["owner_type"] == "personal" and row["owner_user_id"] != user["id"]):
+                if not row:
                     self._send_error(404, "Mailbox not found")
                     return
                 with ctx.db.write() as conn:
@@ -1699,8 +1950,21 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                 self._send_json(200, {"ok": True})
                 return
 
+            m_ex_del = re.fullmatch(r"/api/llm-examples/(\d+)", path)
+            if m_ex_del:
+                if not self._require_admin(user):
+                    return
+                ok = delete_example(ctx.db, int(m_ex_del.group(1)))
+                if not ok:
+                    self._send_error(404, "Example not found")
+                    return
+                self._send_json(200, {"ok": True})
+                return
+
             m_rule_del = re.fullmatch(r"/api/regex-rules/(\d+)", path)
             if m_rule_del:
+                if not self._require_admin(user):
+                    return
                 with ctx.db.write() as conn:
                     conn.execute("DELETE FROM regex_rules WHERE id = ?", (int(m_rule_del.group(1)),))
                 self._send_json(200, {"ok": True})
@@ -1711,7 +1975,19 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
     return Handler
 
 
+class QuietThreadingHTTPServer(ThreadingHTTPServer):
+    """Suppress noisy tracebacks when mobile browsers close idle keep-alive sockets."""
+
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        import sys
+
+        exc = sys.exc_info()[1]
+        if isinstance(exc, (ConnectionResetError, BrokenPipeError, TimeoutError)):
+            return
+        super().handle_error(request, client_address)
+
+
 def create_server(db: Database, settings: Settings) -> ThreadingHTTPServer:
     ctx = AppContext(db, settings)
     handler = make_handler(ctx)
-    return ThreadingHTTPServer((settings.host, settings.port), handler)
+    return QuietThreadingHTTPServer((settings.host, settings.port), handler)

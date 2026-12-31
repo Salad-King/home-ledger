@@ -9,6 +9,7 @@ from typing import Any
 from .db import Database, utc_now
 from .parser import ParseResult, apply_single_learned_rule
 
+DEFAULT_FULL_JUDGE_DAYS = 30
 DEFAULT_DAILY_SAMPLE_LIMIT = 10
 DEFAULT_RANDOM_SEED = "home-ledger-judge-v1"
 
@@ -35,9 +36,13 @@ def get_judge_status(db: Database, today_str: str | None = None) -> dict[str, An
         daily_limit = max(0, int(db.get_setting("judge_daily_sample_limit", str(DEFAULT_DAILY_SAMPLE_LIMIT)) or DEFAULT_DAILY_SAMPLE_LIMIT))
     except ValueError:
         daily_limit = DEFAULT_DAILY_SAMPLE_LIMIT
+    try:
+        full_days = max(0, int(db.get_setting("judge_full_days", str(DEFAULT_FULL_JUDGE_DAYS)) or DEFAULT_FULL_JUDGE_DAYS))
+    except ValueError:
+        full_days = DEFAULT_FULL_JUDGE_DAYS
     seed = db.get_setting("judge_random_seed", DEFAULT_RANDOM_SEED).strip() or DEFAULT_RANDOM_SEED
 
-    in_week_1 = day_index < 7
+    in_month_1 = day_index < full_days
     with db.read() as conn:
         judged_today = conn.execute(
             "SELECT COUNT(*) AS cnt FROM email_logs WHERE judge_date = ? AND judge_verdict IN ('pass', 'fail')",
@@ -53,6 +58,9 @@ def get_judge_status(db: Database, today_str: str | None = None) -> dict[str, An
             """
         ).fetchone()
         rule_count = conn.execute("SELECT COUNT(*) AS cnt FROM regex_rules WHERE enabled = 1").fetchone()["cnt"]
+        tpl_row = conn.execute(
+            "SELECT COUNT(*) AS total, COALESCE(SUM(CASE WHEN status = 'finalized' THEN 1 ELSE 0 END), 0) AS finalized FROM email_templates"
+        ).fetchone()
 
     pass_cnt = int(totals["pass_count"])
     fail_cnt = int(totals["fail_count"])
@@ -63,8 +71,9 @@ def get_judge_status(db: Database, today_str: str | None = None) -> dict[str, An
         "enabled": enabled,
         "started_at": started_str,
         "day_number": day_index + 1,
-        "phase": "week1_all" if in_week_1 else "daily_sample",
-        "days_remaining_week1": max(0, 7 - day_index),
+        "full_judge_days": full_days,
+        "phase": "month1_all" if in_month_1 else "daily_sample",
+        "days_remaining_full": max(0, full_days - day_index),
         "daily_sample_limit": daily_limit,
         "random_seed": seed,
         "judged_today": int(judged_today),
@@ -73,6 +82,8 @@ def get_judge_status(db: Database, today_str: str | None = None) -> dict[str, An
         "accuracy_pct": accuracy,
         "judge_tokens": int(totals["judge_tokens"]),
         "active_rules_count": int(rule_count),
+        "template_count": int(tpl_row["total"] or 0),
+        "finalized_templates_count": int(tpl_row["finalized"] or 0),
     }
 
 
@@ -84,16 +95,16 @@ def should_run_judge(
     """Decide whether to invoke LLM-as-a-Judge for a regex-parsed email.
 
     Policy:
-    - Week 1 (days 0..6 from judge_started_at): judge 100% of requests.
-    - After Week 1 (day 7+): stop full judging; randomly sample up to
+    - Month 1 (days 0..29 from judge_started_at, configurable via judge_full_days): judge 100% of requests.
+    - After Month 1 (day 30+): stop full judging; randomly sample up to
       `judge_daily_sample_limit` (default 10) requests per day using a
       deterministic daily seed derived from `judge_random_seed`.
     """
     st = get_judge_status(db, today_str)
     if not st["enabled"]:
         return False, "judge_disabled"
-    if st["phase"] == "week1_all":
-        return True, f"week1_day_{st['day_number']}"
+    if st["phase"] == "month1_all":
+        return True, f"month1_day_{st['day_number']}"
     if st["daily_sample_limit"] <= 0:
         return False, "sampling_limit_zero"
     if st["judged_today"] >= st["daily_sample_limit"]:

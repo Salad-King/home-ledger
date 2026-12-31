@@ -100,13 +100,18 @@ class Settings:
             daily_alert_hour=_env_int("DAILY_ALERT_HOUR", 9),
             reminder_check_interval_seconds=_env_int("REMINDER_CHECK_INTERVAL_SECONDS", 1800),
             enable_scheduler=_env_bool("ENABLE_SCHEDULER", True),
-            openrouter_api_key=os.environ.get("OPENROUTER_API_KEY", "").strip(),
-            openrouter_model=os.environ.get(
-                "OPENROUTER_MODEL", "google/gemini-2.5-flash-lite"
+            openrouter_base_url=(
+                base_url := os.environ.get(
+                    "OPENROUTER_BASE_URL", "http://llama-cpp:8080/v1"
+                ).rstrip("/")
+            ),
+            openrouter_api_key=os.environ.get(
+                "OPENROUTER_API_KEY",
+                "" if "openrouter.ai" in base_url.lower() else "local",
             ).strip(),
-            openrouter_base_url=os.environ.get(
-                "OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1"
-            ).rstrip("/"),
+            openrouter_model=os.environ.get(
+                "OPENROUTER_MODEL", "local-qwen"
+            ).strip(),
             openrouter_app_name=os.environ.get("OPENROUTER_APP_NAME", "HearthLedger").strip(),
             ntfy_server_url=os.environ.get("NTFY_SERVER_URL", "https://ntfy.sh").rstrip("/"),
             telegram_bot_token=os.environ.get("TELEGRAM_BOT_TOKEN", "").strip(),

@@ -13,7 +13,8 @@ services:
     environment:
       - PORT=8080
       - TZ=${TZ:-Asia/Kolkata}
-      - OPENROUTER_API_KEY=${OPENROUTER_API_KEY:-}
+      - OPENROUTER_BASE_URL=${OPENROUTER_BASE_URL:-http://llama-cpp:8080/v1}
+      - OPENROUTER_MODEL=${OPENROUTER_MODEL:-local-qwen}
       - SECRET_KEY=${SECRET_KEY:-}
       - TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN:-}
       - IMAP_PASS_USER1=${IMAP_PASS_USER1:-}
@@ -28,3 +29,44 @@ services:
       timeout: 5s
       retries: 3
       start_period: 10s
+
+  # Local LLM using llama.cpp (OpenAI-compatible /v1/chat/completions)
+  # Runs alongside home-ledger; sleeps after LLAMA_IDLE_SLEEP_SEC (default 300s) to keep idle power low.
+  # Requires /models/${LLAMA_MODEL_FILE:-Qwen2.5-7B-Instruct-Q4_K_M.gguf} inside ./models/.
+  llama-cpp:
+    image: ghcr.io/ggml-org/llama.cpp:server-cuda
+    container_name: home-ledger-llm
+    restart: unless-stopped
+    # Exposed on LAN/ZeroTier by default (override LLAMA_BIND_HOST in .env to restrict, e.g. 127.0.0.1 or 198.51.100.10)
+    ports:
+      - "${LLAMA_BIND_HOST:-0.0.0.0}:${LLAMA_HOST_PORT:-3006}:8080"
+    volumes:
+      - ./models:/models:ro
+    command:
+      - "-m"
+      - "/models/${LLAMA_MODEL_FILE:-Qwen2.5-7B-Instruct-Q4_K_M.gguf}"
+      - "--host"
+      - "0.0.0.0"
+      - "--port"
+      - "8080"
+      - "-c"
+      - "4096"
+      - "-ngl"
+      - "99"
+      - "--sleep-idle-seconds"
+      - "${LLAMA_IDLE_SLEEP_SEC:-300}"
+      - "--alias"
+      - "local-qwen"
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s

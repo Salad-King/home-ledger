@@ -1,5 +1,6 @@
 data/*
 !data/.gitkeep
+models/
 __pycache__/
 *.pyc
 *.pyo
@@ -11,3 +12,17 @@ secrets.env
 *.log
 .venv/
 docker-compose.override.yml
+# Android / Gradle build outputs
+android/.gradle/
+android/.kotlin/
+android/build/
+android/app/build/
+android/local.properties
+*.apk
+*.aab
+*.keystore
+*.jks
+# Python build outputs
+dist/
+*.egg-info/
+.pytest_cache/

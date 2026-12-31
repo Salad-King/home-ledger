@@ -5,7 +5,7 @@
 - **Docker:** host `${HOST_PORT:-3005}` → container `8080`.
 - **Timezone:** `TZ=${TZ:-Asia/Kolkata}` with `/etc/localtime` mounted read-only (plus `get_local_tz()` fallback for slim containers without `tzdata`).
 - **Secrets:** copy `secrets.env.example` to `secrets.env` (gitignored) mapping `ENV_VAR=pass_path`, injected into RAM by `justfile` / `scripts/deploy.sh` via `pass`. Never commit raw secrets or local env files.
-- **Privacy stance:** Supports 100% local regex-only parsing (`judge_enabled='0'`, `llm_fallback_enabled='0'` in `app_settings`). OpenRouter fallback and LLM-as-a-Judge are optional and gated off unless enabled.
+- **LLM setup:** Local `llama.cpp` in `docker-compose.yml` (`restart: unless-stopped`, `--sleep-idle-seconds 300`, RTX 3060 Ti CUDA). Both `llm_fallback_enabled` and `judge_enabled` default to enabled (`'1'`). No OpenRouter API key required (`OPENROUTER_BASE_URL=http://llama-cpp:8080/v1`, `OPENROUTER_MODEL=local-qwen`).
 
 ## 2. Repository & OpenSpec Map
 - Formal behavioral specifications (OpenSpec `spec-driven`):
@@ -38,7 +38,7 @@
   - `server.py` — stdlib HTTP router & static PWA server.
   - `__main__.py` — CLI (`serve`, `seed`, `sync-now`, `check-bills`, `reset-index`, `import-timeline`).
 - Frontend (`web/`): `index.html`, `app.js`, `styles.css`, `sw.js`, `manifest.json`, `icon.svg`.
-  - Current cache-buster: **`?v=31`** / **`hearthledger-v31`**.
+  - Current cache-buster: **`?v=32`** / **`hearthledger-v32`**.
 
 ## 3. Common Commands
 ```bash

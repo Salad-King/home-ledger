@@ -462,25 +462,75 @@ class TestOpenRouterFallbackAndBilling(unittest.TestCase):
             db.set_setting("judge_daily_sample_limit", "10")
             db.set_setting("judge_random_seed", "my-seed")
 
-            # Day 3 (inside Week 1): judges every request
+            # Day 3 (inside Month 1 / 30 days): judges every request
             ok, reason = should_run_judge(db, "msg-1", today_str=date.today().isoformat())
             self.assertTrue(ok)
-            self.assertIn("week1", reason)
+            self.assertIn("month1", reason)
 
-            # Day 10 (after Week 1): sampling mode, stops after 10 judged today
-            after_week = (start + timedelta(days=9)).isoformat()
-            st = get_judge_status(db, today_str=after_week)
+            # Day 15 (still inside Month 1): still judges every request
+            mid_month = (start + timedelta(days=14)).isoformat()
+            st_mid = get_judge_status(db, today_str=mid_month)
+            self.assertEqual(st_mid["phase"], "month1_all")
+
+            # Day 35 (after Month 1): sampling mode, stops after 10 judged today
+            after_month = (start + timedelta(days=34)).isoformat()
+            st = get_judge_status(db, today_str=after_month)
             self.assertEqual(st["phase"], "daily_sample")
             with db.write() as conn:
                 for i in range(10):
                     conn.execute(
                         "INSERT INTO email_logs(message_id, subject, status, parse_method, judge_verdict, judge_date, created_at) "
                         "VALUES (?, 's', 'parsed_txn', 'regex', 'pass', ?, ?)",
-                        (f"j-{i}", after_week, f"{after_week}T10:00:00Z"),
+                        (f"j-{i}", after_month, f"{after_month}T10:00:00Z"),
                     )
-            ok_cap, reason_cap = should_run_judge(db, "msg-11", today_str=after_week)
+            ok_cap, reason_cap = should_run_judge(db, "msg-11", today_str=after_month)
             self.assertFalse(ok_cap)
             self.assertEqual(reason_cap, "daily_cap_reached")
+            db.close()
+
+    def test_email_template_fingerprint_similarity_and_finalization(self):
+        from hearthledger.templates import find_best_template, upsert_template_rule
+
+        with tempfile.TemporaryDirectory() as td:
+            db = Database(Path(td) / "tpl.db")
+            with db.write() as conn:
+                rid = conn.execute(
+                    "INSERT INTO regex_rules(name, kind, match_pattern, patterns_json, created_at, updated_at) "
+                    "VALUES ('Axis UPI', 'transaction', 'debited', '{}', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')"
+                ).lastrowid
+            t1 = upsert_template_rule(
+                db, "alerts@axisbank.com", "INR 500.00 debited", "INR 500.00 debited from XX1234 on 01-12-2026 ref 123456789012", rid, verdict="pass"
+            )
+            self.assertEqual(t1["status"], "learning")
+            # Different amount/date/ref -> exact SAME normalized template skeleton (similarity = 1.0)!
+            best, sim = find_best_template(
+                db, "alerts@axisbank.com", "INR 7000.00 debited", "INR 7000.00 debited from XX6540 on 30-12-2026 ref 999888777666"
+            )
+            self.assertIsNotNone(best)
+            self.assertEqual(best["regex_rule_id"], rid)
+            self.assertEqual(sim, 1.0)
+            # Slight footer tweak -> similarity fallback still picks the right template (>= 0.80)!
+            best2, sim2 = find_best_template(
+                db, "alerts@axisbank.com", "INR 900.00 debited", "INR 900.00 debited from XX9876 on 31-12-2026 ref 111222333444 thank you"
+            )
+            self.assertIsNotNone(best2)
+            self.assertGreaterEqual(sim2, 0.80)
+            # Promote to finalized after 3 consecutive passes
+            upsert_template_rule(db, "alerts@axisbank.com", "INR 500.00 debited", "INR 500.00 debited from XX1234 on 01-12-2026 ref 123456789012", rid, verdict="pass")
+            t3 = upsert_template_rule(db, "alerts@axisbank.com", "INR 500.00 debited", "INR 500.00 debited from XX1234 on 01-12-2026 ref 123456789012", rid, verdict="pass")
+            self.assertEqual(t3["status"], "finalized")
+            # Backfill from email_logs safely without modifying transactions
+            from hearthledger.templates import seed_templates_from_logs
+
+            with db.write() as conn:
+                conn.execute(
+                    "INSERT INTO email_logs(message_id, sender, subject, body_preview, status, parse_method, matched_rule_id, judge_verdict, created_at) "
+                    "VALUES ('m-seed-1', 'alerts@hdfcbank.net', 'HDFC Alert', 'Rs. 250.00 spent on XX4321 at Cafe on 2026-12-10', 'parsed_txn', 'learned_regex', ?, 'pass', '2026-12-10T10:00:00Z')",
+                    (rid,),
+                )
+            seeded = seed_templates_from_logs(db)
+            self.assertEqual(seeded["scanned_logs"], 1)
+            self.assertGreaterEqual(seeded["total_templates"], 2)
             db.close()
 
     def test_batch_preview_pulls_5_matching_by_body_filter(self):
@@ -1079,10 +1129,46 @@ class TestEndToEndAPIAndPrivacy(unittest.TestCase):
         _, auth_st = self._req("GET", "/api/auth/status", token=u1_tok)
         self.assertEqual(auth_st["openrouter_model"], "z-ai/glm-5.3-flash")
 
+        # RBAC: non-admin member (user2) is blocked from Sync & Settings API routes (403)
+        for method, route in [
+            ("GET", "/api/mailboxes"),
+            ("GET", "/api/email-logs"),
+            ("GET", "/api/regex-rules"),
+            ("GET", "/api/settings/llm"),
+            ("GET", "/api/judge/status"),
+            ("POST", "/api/sync"),
+            ("POST", "/api/settings/llm"),
+            ("POST", "/api/profile/notifications"),
+        ]:
+            st_deny, _ = self._req(method, route, {} if method == "POST" else None, token=u2_tok)
+            self.assertEqual(st_deny, 403, f"Expected 403 for member on {method} {route}")
+
+        # Admin can manage another user's alert settings & view all users' mailboxes
+        u2_id_check = next(u["id"] for u in self._req("GET", "/api/users", token=u1_tok)[1]["users"] if u["username"] == "user2")
+        st_n, _ = self._req(
+            "POST",
+            "/api/profile/notifications",
+            {"user_id": u2_id_check, "telegram_chat_id": "999888777", "default_split_mode": "split_50_50"},
+            token=u1_tok,
+        )
+        self.assertEqual(st_n, 200)
+        u2_as_admin = next(u for u in self._req("GET", "/api/users", token=u1_tok)[1]["users"] if u["username"] == "user2")
+        self.assertEqual(u2_as_admin["telegram_chat_id"], "999888777")
+        # Admin creates & views a personal mailbox belonging to user2
+        st_m2, m2_res = self._req(
+            "POST",
+            "/api/mailboxes",
+            {"label": "User2 MB", "imap_user": "u2@example.com", "folder": "bank", "owner_type": "personal", "owner_user_id": u2_id_check},
+            token=u1_tok,
+        )
+        self.assertEqual(st_m2, 201)
+        all_mbs = self._req("GET", "/api/mailboxes", token=u1_tok)[1]["mailboxes"]
+        self.assertTrue(any(m["id"] == m2_res["id"] for m in all_mbs))
+
         # PWA assets served cleanly
         with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/") as resp:
             self.assertEqual(resp.status, 200)
-            self.assertIn(b"HearthLedger", resp.read())
+            self.assertIn(b"HomeLedger", resp.read())
 
         # --- Google Maps Timeline correlation + strict cross-user privacy ---
         _, u1_txns_pre = self._req("GET", "/api/transactions?scope=personal", token=u1_tok)
@@ -1195,6 +1281,20 @@ class TestEndToEndAPIAndPrivacy(unittest.TestCase):
         self.assertEqual(st_ov, 200)
         self.assertTrue(any(s["transaction_id"] == target_txn["id"] for s in sp_ov["splits"]))
         self.assertTrue(len(sp_ov["settle_lines"]) >= 1)
+
+        # Unsettled split from 2026-12 carries over automatically into 2027-01
+        _, sp_next = self._req("GET", "/api/splits?month=2027-01", token=u2_tok)
+        carried = next((s for s in sp_next["splits"] if s["transaction_id"] == target_txn["id"]), None)
+        self.assertIsNotNone(carried)
+        self.assertTrue(carried["carried_over"])
+        self.assertTrue(len(sp_next["settle_lines"]) >= 1)
+
+        # Marking settled stops carry-over into future months and zeroes running balance
+        st_settle, _ = self._req("POST", f"/api/transactions/{target_txn['id']}/split/settle", {"is_settled": True}, token=u1_tok)
+        self.assertEqual(st_settle, 200)
+        _, sp_next_settled = self._req("GET", "/api/splits?month=2027-01", token=u2_tok)
+        self.assertFalse(any(s["transaction_id"] == target_txn["id"] for s in sp_next_settled["splits"]))
+        self.assertEqual(sp_next_settled["settle_lines"], [])
 
         # Remove split keeps transaction intact
         st_del, _ = self._req("DELETE", f"/api/transactions/{target_txn['id']}/split", token=u1_tok)
@@ -1394,6 +1494,588 @@ class TestTimelineAndTimeParser(unittest.TestCase):
         self.assertEqual((len(va), va[0]["source"], va[0]["place_label"]), (1, "android_timeline", "Work"))
         self.assertEqual((len(vi), vi[0]["source"], vi[0]["place_label"]), (1, "ios_timeline", "Home"))
         self.assertEqual((len(vt), vt[0]["source"], vt[0]["place_label"]), (1, "takeout_semantic", "Third Wave Coffee"))
+
+    def test_sync_mailbox_emits_logs(self):
+        from unittest.mock import MagicMock, patch
+        from hearthledger.imap_sync import sync_all_mailboxes, sync_mailbox
+
+        with tempfile.TemporaryDirectory() as td:
+            settings = _make_settings(Path(td))
+            db = Database(settings.db_path)
+            with self.assertLogs("hearthledger.imap_sync", level="INFO") as cm_empty:
+                self.assertEqual(sync_all_mailboxes(db, settings), [])
+            self.assertTrue(any("imap_sync_all count=0" in m for m in cm_empty.output))
+
+            with db.write() as conn:
+                mb_id = conn.execute(
+                    "INSERT INTO mailboxes(label, owner_type, imap_host, imap_port, imap_user, password_value, "
+                    "folder, subject_filter, filter_match, last_uid, enabled, created_at) "
+                    "VALUES ('Test Inbox', 'joint', 'imap.example.com', 993, 'u@example.com', 'pw', "
+                    "'INBOX', 'Alert', 'any', 10, 1, '2026-12-01T00:00:00Z')"
+                ).lastrowid
+
+            fake_imap = MagicMock()
+            fake_imap.login.return_value = ("OK", [b"ok"])
+            fake_imap.select.return_value = ("OK", [b"10"])
+            # IMAP UID 11:* returns highest UID 10 when caught up
+            fake_imap.uid.return_value = ("OK", [b"10"])
+            with patch("hearthledger.imap_sync.imaplib.IMAP4_SSL", return_value=fake_imap):
+                with self.assertLogs("hearthledger.imap_sync", level="INFO") as cm_zero:
+                    res = sync_mailbox(db, settings, int(mb_id))
+            self.assertTrue(res["ok"])
+            self.assertTrue(any("imap_sync_start" in m for m in cm_zero.output))
+            self.assertTrue(any("new_uids=0" in m for m in cm_zero.output))
+
+            # UID 11 arrives but does not match subject filter -> logged as skipped/filter_mismatch
+            raw_msg = (
+                b"From: news@example.com\r\n"
+                b"Subject: Weekly Newsletter\r\n"
+                b"Date: Wed, 30 Dec 2026 10:00:00 +0530\r\n"
+                b"Message-ID: <nl-1@example.com>\r\n\r\nHello world"
+            )
+            fake_imap.uid.side_effect = [
+                ("OK", [b"11"]),
+                ("OK", [(b"11 (RFC822)", raw_msg)]),
+            ]
+            with patch("hearthledger.imap_sync.imaplib.IMAP4_SSL", return_value=fake_imap):
+                with self.assertLogs("hearthledger.imap_sync", level="INFO") as cm_filt:
+                    res2 = sync_mailbox(db, settings, int(mb_id))
+            self.assertEqual(res2["fetched"], 1)
+            self.assertEqual(res2["skipped"], 1)
+            self.assertTrue(any("reason=filter_mismatch" in m for m in cm_filt.output))
+            self.assertTrue(any("imap_sync_done" in m and "skipped=1" in m for m in cm_filt.output))
+            db.close()
+
+
+class FewShotAndBalanceTests(unittest.TestCase):
+    def _make_settings(self, tmpdir: str) -> Settings:
+        return Settings(
+            host="127.0.0.1",
+            port=0,
+            db_path=Path(tmpdir) / "test.db",
+            secret_key="test-secret-key-xyz",
+            default_currency="INR",
+            session_ttl_days=7,
+            cookie_secure=False,
+            poll_interval_seconds=300,
+            daily_alert_hour=9,
+            reminder_check_interval_seconds=1800,
+            enable_scheduler=False,
+            openrouter_api_key="local",
+            openrouter_model="local-qwen",
+            openrouter_base_url="http://127.0.0.1:9/v1",
+            openrouter_app_name="HearthLedger",
+            ntfy_server_url="https://ntfy.sh",
+            telegram_bot_token="",
+            seed_demo_if_empty=False,
+            default_home_split_mode="joint_covered",
+            web_dir=Path(__file__).resolve().parent.parent / "web",
+            email_start_date="2026-10-01",
+        )
+
+    def test_seeded_examples_normalized_and_sender_matched(self):
+        from hearthledger.examples import (
+            extract_sender_email,
+            find_matching_examples,
+            list_examples,
+            validate_and_normalize_example_json,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = self._make_settings(tmp)
+            db = Database(settings.db_path)
+            examples = list_examples(db)
+            senders = {ex["sender_email"] for ex in examples}
+            self.assertEqual(
+                senders,
+                {
+                    "dbsbank@dbs.com",
+                    "alerts@axis.bank.in",
+                    "onlinesbicard@sbicard.com",
+                    "paynet@billdesk.in",
+                },
+            )
+            for ex in examples:
+                parsed = validate_and_normalize_example_json(ex["expected_json"])
+                self.assertEqual(parsed["kind"], "transaction")
+                self.assertIn(parsed["transaction"]["direction"], ("debit", "credit"))
+                self.assertIn(
+                    parsed["transaction"]["category_type"],
+                    ("expense", "income", "investment", "self_transfer", "bill_payment"),
+                )
+
+            self.assertEqual(extract_sender_email("DBS Bank <DBSBANK@DBS.COM>"), "dbsbank@dbs.com")
+            matched = find_matching_examples(
+                db, "DBS Bank <dbsbank@dbs.com>", "digibank alert – Funds transfer successful"
+            )
+            self.assertEqual(len(matched), 1)
+            self.assertEqual(matched[0]["sender_email"], "dbsbank@dbs.com")
+
+            # Verify common label mixup auto-normalization
+            fixed = validate_and_normalize_example_json(
+                {
+                    "kind": "transaction",
+                    "transaction": {
+                        "txn_date": "2026-10-28",
+                        "txn_time": "2026-10-28 15:52:00",
+                        "amount": "3,394.41",
+                        "direction": "bill_payment",
+                        "category_type": "bill_payment",
+                        "account_identifier": "XXXX3333",
+                    },
+                }
+            )
+            self.assertEqual(fixed["transaction"]["amount"], 3394.41)
+            self.assertEqual(fixed["transaction"]["direction"], "debit")
+            self.assertEqual(fixed["transaction"]["account_identifier"], "3333")
+            self.assertEqual(fixed["transaction"]["txn_time"], "15:52")
+            db.close()
+
+    def test_balance_extraction_and_direction_correction_updates_account(self):
+        from hearthledger.imap_sync import _correlate_balance_and_update_account
+        from hearthledger.parser import ParsedTransaction, extract_available_balance
+
+        body = (
+            "Your funds transfer request for INR 418.00 from Account Number XXXXXXXX1111 "
+            "has been completed on 31-Dec-2026 and the funds have been credited to the beneficiary account. "
+            "The available balance in your account is INR 7258.00."
+        )
+        self.assertEqual(extract_available_balance(body), 7258.0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = self._make_settings(tmp)
+            db = Database(settings.db_path)
+            with db.write() as conn:
+                aid = conn.execute(
+                    "INSERT INTO accounts(name, institution, account_type, owner_type, identifier, currency, current_balance, balance_updated_at, created_at) "
+                    "VALUES ('DBS', 'DBS Bank', 'bank', 'joint', '1111', 'INR', 7676.0, '2026-12-30T10:00:00', '2026-12-01T00:00:00Z')"
+                ).lastrowid
+                acct = dict(conn.execute("SELECT * FROM accounts WHERE id = ?", (aid,)).fetchone())
+
+            # Simulate wrong LLM direction='credit' on a 418 debit where balance dropped 7676 -> 7258
+            txn = ParsedTransaction(
+                txn_date="2026-12-31",
+                amount=418.0,
+                direction="credit",
+                category_type="income",
+                category="Income",
+                merchant="Unknown",
+                account_identifier="1111",
+                available_balance=7258.0,
+            )
+            from hearthledger.timeline import parse_iso_timestamp
+            ts_iso, ts_ep = parse_iso_timestamp("2026-12-31T12:20:00+05:30")
+            info = _correlate_balance_and_update_account(db, acct, txn, ts_iso, ts_ep)
+            self.assertTrue(info["direction_corrected"])
+            self.assertTrue(info["balance_updated"])
+            self.assertEqual(info["match_type"], "exact_debit_match")
+            self.assertIn("7676.00 - 418.00 = 7258.00", info["reason"])
+            self.assertEqual(txn.direction, "debit")
+            self.assertEqual(txn.category_type, "expense")
+
+            # Verify format_account_context injects the exact arithmetic hint for the LLM
+            from hearthledger.examples import format_account_context
+            acct["current_balance"] = 7676.0
+            ctx = format_account_context(acct, email_amount=418.0, email_available_balance=7258.0)
+            self.assertIn("7676.00 - 418.00 = 7258.00", ctx)
+            self.assertIn("EXACT DEBIT MATCH", ctx)
+
+            with db.read() as conn:
+                updated = conn.execute("SELECT current_balance FROM accounts WHERE id = ?", (aid,)).fetchone()
+            self.assertEqual(updated["current_balance"], 7258.0)
+            db.close()
+
+    def test_out_of_order_same_day_reprocess_uses_email_header_timestamps(self):
+        """Reproducing #1170 (14:50+08:00, 418, bal=7258) processed BEFORE #1169 (14:26+08:00, 138, bal=7676)."""
+        from hearthledger.imap_sync import _correlate_balance_and_update_account, _resolve_txn_timestamp
+        from hearthledger.parser import ParsedTransaction
+
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = self._make_settings(tmp)
+            db = Database(settings.db_path)
+            with db.write() as conn:
+                aid = conn.execute(
+                    "INSERT INTO accounts(name, institution, account_type, owner_type, identifier, currency, created_at) "
+                    "VALUES ('User1 DBS', 'DBS Bank', 'bank', 'joint', '1111', 'INR', '2026-12-01T00:00:00Z')"
+                ).lastrowid
+                acct = dict(conn.execute("SELECT * FROM accounts WHERE id = ?", (aid,)).fetchone())
+
+            # 1) Process LATER txn (#1170) FIRST — no body time, so email Date header is used
+            ts2, ep2, hhmm2, src2 = _resolve_txn_timestamp(
+                "2026-12-31", "Your funds transfer for INR 418.00. Available balance INR 7258.00.",
+                "2026-12-31T14:50:44+08:00",
+            )
+            self.assertEqual(src2, "email_header")
+            txn2 = ParsedTransaction(
+                txn_date="2026-12-31", txn_time=hhmm2, amount=418.0,
+                direction="debit", category_type="expense", category="General",
+                merchant="Unknown", account_identifier="1111", available_balance=7258.0,
+            )
+            info2 = _correlate_balance_and_update_account(db, acct, txn2, ts2, ep2)
+            self.assertTrue(info2["balance_updated"])
+            self.assertEqual(txn2.direction, "debit")
+            with db.write() as conn:
+                t2_id = conn.execute(
+                    "INSERT INTO transactions(account_id, txn_date, txn_time, txn_ts, amount, currency, direction, "
+                    "category_type, category, merchant, dedup_hash, available_balance, source, parse_method, created_at, updated_at) "
+                    "VALUES (?, '2026-12-31', ?, ?, 418.0, 'INR', 'debit', 'expense', 'General', 'Unknown', 'h2', 7258.0, 'email', 'llm', '2026-12-31T00:00:00Z', '2026-12-31T00:00:00Z')",
+                    (aid, hhmm2, ts2),
+                ).lastrowid
+
+            # 2) Process EARLIER txn (#1169) SECOND — MUST NOT compare against #1170's future balance 7258!
+            ts1, ep1, hhmm1, src1 = _resolve_txn_timestamp(
+                "2026-12-31", "Your funds transfer for INR 138.00. Available balance INR 7676.00.",
+                "2026-12-31T14:26:33+08:00",
+            )
+            self.assertEqual(src1, "email_header")
+            self.assertLess(ep1, ep2)
+            txn1 = ParsedTransaction(
+                txn_date="2026-12-31", txn_time=hhmm1, amount=138.0,
+                direction="debit", category_type="expense", category="General",
+                merchant="Unknown", account_identifier="1111", available_balance=7676.0,
+            )
+            info1 = _correlate_balance_and_update_account(db, acct, txn1, ts1, ep1)
+            self.assertFalse(info1["direction_corrected"])
+            self.assertFalse(info1["balance_updated"])  # older email must NOT overwrite newer balance!
+            self.assertEqual(txn1.direction, "debit")
+            self.assertEqual(txn1.category_type, "expense")
+            with db.read() as conn:
+                acct_after = conn.execute("SELECT current_balance FROM accounts WHERE id = ?", (aid,)).fetchone()
+                self.assertEqual(acct_after["current_balance"], 7258.0)
+
+            # Save #1169's snapshot, then re-verify #1170 finds #1169 (7676) as preceding and proves exact debit match!
+            with db.write() as conn:
+                conn.execute(
+                    "INSERT INTO transactions(account_id, txn_date, txn_time, txn_ts, amount, currency, direction, "
+                    "category_type, category, merchant, dedup_hash, available_balance, source, parse_method, created_at, updated_at) "
+                    "VALUES (?, '2026-12-31', ?, ?, 138.0, 'INR', 'debit', 'expense', 'General', 'Unknown', 'h1', 7676.0, 'email', 'llm', '2026-12-31T00:00:00Z', '2026-12-31T00:00:00Z')",
+                    (aid, hhmm1, ts1),
+                )
+            txn2_retry = ParsedTransaction(
+                txn_date="2026-12-31", txn_time=hhmm2, amount=418.0,
+                direction="credit", category_type="income", category="Income",
+                merchant="Unknown", account_identifier="1111", available_balance=7258.0,
+            )
+            info2_retry = _correlate_balance_and_update_account(db, acct, txn2_retry, ts2, ep2, exclude_txn_id=int(t2_id))
+            self.assertEqual(info2_retry["match_type"], "exact_debit_match")
+            self.assertTrue(info2_retry["direction_corrected"])
+            self.assertEqual(txn2_retry.direction, "debit")
+            db.close()
+
+    def test_credit_and_card_payment_add_to_balance_and_limit_idempotently(self):
+        from hearthledger.imap_sync import _correlate_balance_and_update_account
+        from hearthledger.parser import ParsedTransaction
+        from hearthledger.timeline import parse_iso_timestamp
+
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = self._make_settings(tmp)
+            db = Database(settings.db_path)
+            with db.write() as conn:
+                bank_id = conn.execute(
+                    "INSERT INTO accounts(name, institution, account_type, owner_type, identifier, currency, current_balance, balance_updated_at, created_at) "
+                    "VALUES ('Checking', 'Axis', 'bank', 'joint', '2222', 'INR', 5000.0, '2026-12-30T10:00:00+00:00', '2026-12-01T00:00:00Z')"
+                ).lastrowid
+                cc_id = conn.execute(
+                    "INSERT INTO accounts(name, institution, account_type, owner_type, identifier, currency, current_balance, credit_limit, balance_updated_at, created_at) "
+                    "VALUES ('SBI Card', 'SBI', 'credit_card', 'joint', '3333', 'INR', 20000.0, 50000.0, '2026-12-30T10:00:00+00:00', '2026-12-01T00:00:00Z')"
+                ).lastrowid
+                bank = dict(conn.execute("SELECT * FROM accounts WHERE id = ?", (bank_id,)).fetchone())
+                cc = dict(conn.execute("SELECT * FROM accounts WHERE id = ?", (cc_id,)).fetchone())
+
+            ts_iso, ts_ep = parse_iso_timestamp("2026-12-31T10:00:00+00:00")
+
+            # 1) Bank credit without available_balance adds to balance: 5000 + 2500 = 7500
+            credit_txn = ParsedTransaction(
+                txn_date="2026-12-31", amount=2500.0, direction="credit", category_type="income", merchant="Refund"
+            )
+            info_b = _correlate_balance_and_update_account(db, bank, credit_txn, ts_iso, ts_ep)
+            self.assertTrue(info_b["balance_updated"])
+            self.assertEqual(info_b["applied_delta"], 2500.0)
+            self.assertEqual(bank["current_balance"], 7500.0)
+
+            # Reprocessing the same credit with old_balance_delta=2500 is idempotent (no double-add!)
+            info_b2 = _correlate_balance_and_update_account(
+                db, bank, credit_txn, ts_iso, ts_ep, old_balance_delta=2500.0
+            )
+            self.assertFalse(info_b2["balance_updated"])
+            self.assertEqual(bank["current_balance"], 7500.0)
+
+            # 2) Credit card bill payment (debit/bill_payment) ADDS back to available limit: 20000 + 15000 = 35000
+            cc_pay = ParsedTransaction(
+                txn_date="2026-12-31", amount=15000.0, direction="debit", category_type="bill_payment", merchant="SBI Card"
+            )
+            info_c = _correlate_balance_and_update_account(db, cc, cc_pay, ts_iso, ts_ep)
+            self.assertTrue(info_c["balance_updated"])
+            self.assertEqual(info_c["applied_delta"], 15000.0)
+            self.assertEqual(cc["current_balance"], 35000.0)
+
+            # 3) Credit card refund (credit) ADDS back to available limit: 35000 + 1000 = 36000
+            cc_ref = ParsedTransaction(
+                txn_date="2026-12-31", amount=1000.0, direction="credit", category_type="expense", merchant="Amazon Refund"
+            )
+            info_r = _correlate_balance_and_update_account(db, cc, cc_ref, ts_iso, ts_ep)
+            self.assertEqual(info_r["applied_delta"], 1000.0)
+            self.assertEqual(cc["current_balance"], 36000.0)
+
+            # 4) Credit card spend (debit/expense) SUBTRACTS from available limit: 36000 - 3000 = 33000
+            cc_spend = ParsedTransaction(
+                txn_date="2026-12-31", amount=3000.0, direction="debit", category_type="expense", merchant="Swiggy"
+            )
+            info_s = _correlate_balance_and_update_account(db, cc, cc_spend, ts_iso, ts_ep)
+            self.assertEqual(info_s["applied_delta"], -3000.0)
+            self.assertEqual(cc["current_balance"], 33000.0)
+            db.close()
+
+    def test_llm_payload_includes_few_shot_and_balance_context(self):
+        from hearthledger.examples import find_matching_examples
+        from hearthledger.llm import parse_email_with_openrouter
+
+        captured = {}
+
+        class FakeResp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self):
+                return json.dumps(
+                    {
+                        "model": "local-qwen",
+                        "usage": {"total_tokens": 120},
+                        "choices": [
+                            {
+                                "message": {
+                                    "content": json.dumps(
+                                        {
+                                            "kind": "transaction",
+                                            "transaction": {
+                                                "txn_date": "2026-12-31",
+                                                "txn_time": "12:20",
+                                                "amount": 138.0,
+                                                "currency": "INR",
+                                                "direction": "debit",
+                                                "category_type": "expense",
+                                                "category": "General",
+                                                "merchant": "Unknown",
+                                                "description": "digibank alert",
+                                                "account_identifier": "1111",
+                                                "institution": "DBS Bank",
+                                                "available_balance": 7120.0,
+                                            },
+                                        }
+                                    )
+                                }
+                            }
+                        ],
+                    }
+                ).encode("utf-8")
+
+        def fake_urlopen(req, timeout=60):
+            captured["payload"] = json.loads(req.data.decode("utf-8"))
+            return FakeResp()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = self._make_settings(tmp)
+            db = Database(settings.db_path)
+            ex = find_matching_examples(db, "DBS Bank <dbsbank@dbs.com>", "digibank alert – Funds transfer successful")
+            with patch("hearthledger.llm.urllib.request.urlopen", side_effect=fake_urlopen):
+                res = parse_email_with_openrouter(
+                    "DBS Bank <dbsbank@dbs.com>",
+                    "digibank alert – Funds transfer successful",
+                    "Your funds transfer request for INR 138.00 from Account Number XXXXXXXX1111. Available balance INR 7120.00.",
+                    settings,
+                    few_shot_examples=ex,
+                    account_context="Previous balance: INR 7258.00",
+                )
+            self.assertEqual(res.kind, "transaction")
+            self.assertEqual(res.transaction.direction, "debit")
+            self.assertEqual(res.transaction.available_balance, 7120.0)
+            msgs = captured["payload"]["messages"]
+            # system + (user, assistant) few-shot + final user
+            self.assertEqual(len(msgs), 4)
+            self.assertEqual(msgs[1]["role"], "user")
+            self.assertEqual(msgs[2]["role"], "assistant")
+            self.assertIn("Previous balance: INR 7258.00", msgs[3]["content"])
+            db.close()
+
+    def test_unmatched_sender_review_and_reprocess_api(self):
+        from hearthledger.imap_sync import reprocess_email_log
+        from hearthledger.parser import ParseResult, ParsedTransaction
+
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = self._make_settings(tmp)
+            db = Database(settings.db_path)
+            server = create_server(db, settings)
+            port = server.server_address[1]
+            t = threading.Thread(target=server.serve_forever, daemon=True)
+            t.start()
+            base = f"http://127.0.0.1:{port}"
+            try:
+                # Setup admin
+                req = urllib.request.Request(
+                    f"{base}/api/auth/setup",
+                    data=json.dumps({"username": "admin", "password": "password123", "display_name": "Admin"}).encode(),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req) as resp:
+                    token = json.loads(resp.read().decode())["token"]
+                hdrs = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+
+                # Create bank account with balance
+                req = urllib.request.Request(
+                    f"{base}/api/accounts",
+                    data=json.dumps(
+                        {
+                            "name": "DBS Checking",
+                            "institution": "DBS Bank",
+                            "account_type": "bank",
+                            "owner_type": "personal",
+                            "identifier": "1111",
+                            "current_balance": 7676.0,
+                        }
+                    ).encode(),
+                    headers=hdrs,
+                    method="POST",
+                )
+                with urllib.request.urlopen(req) as resp:
+                    aid = json.loads(resp.read().decode())["id"]
+
+                # Simulate an unmatched sender email processed by LLM -> flagged needs_review=1
+                fake_llm = ParseResult(
+                    kind="transaction",
+                    transaction=ParsedTransaction(
+                        txn_date="2026-12-31",
+                        txn_time="11:00",
+                        amount=500.0,
+                        currency="INR",
+                        direction="credit",
+                        category_type="income",
+                        category="Income",
+                        merchant="NewBank",
+                        description="Alert",
+                        account_identifier="1111",
+                        institution="NewBank",
+                    ),
+                    parse_method="llm",
+                    llm_model="local-qwen",
+                    llm_tokens=50,
+                )
+                with patch("hearthledger.imap_sync.parse_email_with_openrouter", return_value=fake_llm), patch(
+                    "hearthledger.imap_sync.synthesize_regex_rule_with_openrouter", return_value=(None, "local-qwen", 0)
+                ):
+                    req = urllib.request.Request(
+                        f"{base}/api/ingest/email",
+                        data=json.dumps(
+                            {
+                                "sender": "alerts@newbank.example",
+                                "subject": "NewBank Transfer Notice",
+                                "body": "Special transfer notice INR 500.00 ref NB999111 for A/c 1111.",
+                                "received_at": "2026-12-31",
+                            }
+                        ).encode(),
+                        headers=hdrs,
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(req) as resp:
+                        ing = json.loads(resp.read().decode())
+                    log_id = ing["email_log_id"]
+
+                # Verify flagged needs_review
+                req = urllib.request.Request(f"{base}/api/email-logs?needs_review=1", headers=hdrs)
+                with urllib.request.urlopen(req) as resp:
+                    logs_data = json.loads(resp.read().decode())
+                self.assertEqual(logs_data["stats"]["needs_review_count"], 1)
+                self.assertEqual(logs_data["logs"][0]["id"], log_id)
+
+                # Admin reviews, corrects to debit/expense, and saves as sender example
+                corrected = {
+                    "kind": "transaction",
+                    "transaction": {
+                        "txn_date": "2026-12-31",
+                        "txn_time": "11:00",
+                        "amount": 500.0,
+                        "currency": "INR",
+                        "direction": "debit",
+                        "category_type": "expense",
+                        "category": "General",
+                        "merchant": "Vendor X",
+                        "description": "NewBank Transfer Notice",
+                        "reference_id": "NB999111",
+                        "account_identifier": "1111",
+                        "institution": "NewBank",
+                        "available_balance": 7176.0,
+                    },
+                }
+                req = urllib.request.Request(
+                    f"{base}/api/email-logs/{log_id}/review",
+                    data=json.dumps(
+                        {
+                            "expected_json": corrected,
+                            "apply_to_ledger": True,
+                            "save_as_example": True,
+                            "example_name": "NewBank Example",
+                        }
+                    ).encode(),
+                    headers=hdrs,
+                    method="POST",
+                )
+                with urllib.request.urlopen(req) as resp:
+                    rev = json.loads(resp.read().decode())
+                self.assertTrue(rev["ok"])
+                self.assertIsNotNone(rev["saved_example"])
+
+                # Confirm account balance updated and example persisted
+                with db.read() as conn:
+                    acct_row = conn.execute("SELECT current_balance FROM accounts WHERE id = ?", (aid,)).fetchone()
+                    self.assertEqual(acct_row["current_balance"], 7176.0)
+                    txn_row = conn.execute(
+                        "SELECT direction, merchant FROM transactions WHERE raw_email_id = ?", (log_id,)
+                    ).fetchone()
+                    self.assertEqual(txn_row["direction"], "debit")
+                    self.assertEqual(txn_row["merchant"], "Vendor X")
+
+                # Reprocess via LLM endpoint updates transaction cleanly and matches saved example
+                fixed_re = ParseResult(
+                    kind="transaction",
+                    transaction=ParsedTransaction(
+                        txn_date="2026-12-31",
+                        txn_time="11:05",
+                        amount=500.0,
+                        currency="INR",
+                        direction="debit",
+                        category_type="expense",
+                        category="Shopping",
+                        merchant="Vendor X Fixed",
+                        description="Reprocessed",
+                        reference_id="NB999111",
+                        account_identifier="1111",
+                        institution="NewBank",
+                        available_balance=7176.0,
+                    ),
+                    parse_method="llm",
+                    llm_model="local-qwen",
+                    llm_tokens=70,
+                )
+                with patch("hearthledger.imap_sync.parse_email_with_openrouter", return_value=fixed_re):
+                    req = urllib.request.Request(
+                        f"{base}/api/email-logs/{log_id}/reprocess",
+                        data=b"{}",
+                        headers=hdrs,
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(req) as resp:
+                        rep = json.loads(resp.read().decode())
+                self.assertTrue(rep["ok"])
+                self.assertEqual(rep["action"], "updated")
+                self.assertEqual(rep["example_matched_id"], rev["saved_example"]["id"])
+                self.assertFalse(rep["needs_review"])
+            finally:
+                server.shutdown()
+                server.server_close()
+                db.close()
 
 
 if __name__ == "__main__":

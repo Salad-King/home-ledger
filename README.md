@@ -59,11 +59,36 @@ docker compose up -d --build
 ```
 Data persists in `./data/hearthledger.db`.
 
-## Accessing on Android & iOS (Recommended: Tailscale)
-1. Install [Tailscale](https://tailscale.com) on the PC hosting HearthLedger and on both phones (free for personal use).
-2. Open `http://<pc-tailscale-ip>:3005` (or enable `tailscale serve` for HTTPS).
-3. On **Android (Chrome):** menu → **Add to Home screen / Install app**.
-4. On **iOS (Safari):** Share → **Add to Home Screen**.
+## Accessing on Android & iOS (ZeroTier + Home LAN)
+Your two hosts:
+- **Home LAN:** `http://192.0.2.10:3005`
+- **ZeroTier VPN:** `http://198.51.100.10:3005`
+
+### Android (Auto-Routing App — recommended)
+A minimal open-source Kotlin/AndroidX WebView launcher lives in [android/](android/). On launch it probes both URLs in parallel (`/api/health`) and opens whichever responds first (preferring Home LAN). Build via Docker and install over `adb`:
+```bash
+cd android
+docker run --rm -v "$PWD":/project -w /project mingc/android-build-box:latest bash -lc '
+  set -e
+  if ! command -v gradle >/dev/null 2>&1; then
+    curl -fsSL https://services.gradle.org/distributions/gradle-8.11.1-bin.zip -o /tmp/gradle.zip
+    unzip -q /tmp/gradle.zip -d /opt
+    export PATH="/opt/gradle-8.11.1/bin:$PATH"
+  fi
+  gradle --no-daemon assembleDebug
+'
+adb install -r app/build/outputs/apk/debug/app-debug.apk
+```
+Alternatively, open `http://192.0.2.10:3005/router.html` (or `http://198.51.100.10:3005/router.html`) — the app also performs automatic health-check failover on load if the active host is unreachable.
+
+### iOS (No Mac / Xcode required)
+Because iOS blocks HTTPS pages from probing local `http://` IPs (mixed content) and doesn't allow installing Android APKs, use either:
+1. **iOS Shortcuts (one-tap Home Screen icon that auto-routes):**
+   - Open **Shortcuts** → **+** → add **Get Contents of URL** → `http://192.0.2.10:3005/api/health`
+   - Add **If** (`Contents of URL` *contains* `ok`) → **Open URLs** `http://192.0.2.10:3005`
+   - **Otherwise** → **Open URLs** `http://198.51.100.10:3005`
+   - Tap the shortcut title → **Add to Home Screen** (name it `HomeLedger`).
+2. **Simplest single-URL trick:** Leave **ZeroTier One** connected on iOS — `http://198.51.100.10:3005` then works on both home Wi-Fi and mobile data, so a single Safari Home Screen shortcut works everywhere.
 
 ## Email Filter Setup (Privacy-First)
 Instead of letting the app read your whole inbox:

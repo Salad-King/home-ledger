@@ -11,9 +11,11 @@ from .parser import (
     ParseResult,
     ParsedBill,
     ParsedTransaction,
+    extract_available_balance,
     guess_category,
     parse_amount,
     parse_date,
+    parse_time,
     strip_html,
 )
 
@@ -32,8 +34,15 @@ CRITICAL RULE FOR "bill":
 - NEVER put the minimum amount due in "total_amount_due". Put minimum due separately in "minimum_amount_due" (or null).
 - If the email only mentions a minimum due and no total due, return {"kind": "skip", "reason": "missing_total_due"}.
 
-CRITICAL RULE FOR TRANSFERS:
+CRITICAL RULE FOR TRANSFERS & DIRECTION:
 - If money is moving between the user's own accounts, to/from a joint account, or between family/household members, ALWAYS set "category_type": "self_transfer" and "category": "Transfer" (NEVER "expense" or "income").
+- If an email says "funds transfer request ... from Account ... credited to the beneficiary account", money LEFT your account -> "direction": "debit", "category_type": "expense" (NOT "credit" and NOT "self_transfer" unless explicitly to your own account).
+- If Processing context provides a Previous balance AND the email contains an available balance:
+  * available_balance < previous_balance => MUST be "direction": "debit".
+  * available_balance > previous_balance => MUST be "direction": "credit".
+- Always extract "available_balance" as a number if present in the email, otherwise null.
+- If the merchant/beneficiary name is not stated in the email, use "Merchant NA" (NEVER "Unknown").
+- For credit card bill payments: "direction": "debit", "category_type": "bill_payment", "category": "Bill Payment".
 
 JSON schema:
 {
@@ -41,6 +50,7 @@ JSON schema:
   "reason": "short reason if skip",
   "transaction": {
     "txn_date": "YYYY-MM-DD",
+    "txn_time": "HH:MM or empty string",
     "amount": 1234.56,
     "currency": "INR",
     "direction": "debit" | "credit",
@@ -50,7 +60,8 @@ JSON schema:
     "description": "short summary",
     "reference_id": "UTR/ref id or empty string",
     "account_identifier": "last 4 digits or empty string",
-    "institution": "bank/broker name or empty string"
+    "institution": "bank/broker name or empty string",
+    "available_balance": 7258.00
   },
   "bill": {
     "biller_name": "e.g. HDFC Credit Card 4321",
@@ -123,6 +134,17 @@ def fetch_openrouter_models(settings: Settings, limit: int = 120) -> list[dict[s
     return rows[:limit]
 
 
+def _parse_avail_balance_field(raw: Any, body_text: str) -> float | None:
+    if raw not in (None, ""):
+        try:
+            val = round(float(str(raw).replace(",", "").strip()), 2)
+            if val >= 0:
+                return val
+        except ValueError:
+            pass
+    return extract_available_balance(body_text)
+
+
 def parse_email_with_openrouter(
     sender: str,
     subject: str,
@@ -130,14 +152,18 @@ def parse_email_with_openrouter(
     settings: Settings,
     fallback_date: str | None = None,
     model_override: str = "",
+    few_shot_examples: list[dict[str, Any]] | None = None,
+    account_context: str = "",
 ) -> ParseResult:
-    """Call OpenRouter (cheap model) as worst-case fallback when regex cannot parse."""
+    """Call OpenRouter/local LLM as fallback (with optional sender few-shot examples & balance context)."""
     if not settings.openrouter_api_key:
         return ParseResult(kind="unknown", reason="openrouter_not_configured")
 
     model_to_use = (model_override or settings.openrouter_model).strip()
     clean_body = strip_html(body)[:5000]
+    ctx_block = f"Processing context:\n{account_context.strip()}\n\n" if (account_context or "").strip() else ""
     user_prompt = (
+        f"{ctx_block}"
         f"Sender: {sender}\n"
         f"Subject: {subject}\n"
         f"Email date fallback: {fallback_date or ''}\n"
@@ -145,15 +171,19 @@ def parse_email_with_openrouter(
         f"Body:\n{clean_body}"
     )
 
+    messages: list[dict[str, str]] = [{"role": "system", "content": SYSTEM_PROMPT}]
+    if few_shot_examples:
+        from .examples import build_few_shot_messages
+
+        messages.extend(build_few_shot_messages(few_shot_examples))
+    messages.append({"role": "user", "content": user_prompt})
+
     payload = {
         "model": model_to_use,
         "temperature": 0,
         "max_tokens": 900,
         "response_format": {"type": "json_object"},
-        "messages": [
-            {"role": "system", "content": SYSTEM_PROMPT},
-            {"role": "user", "content": user_prompt},
-        ],
+        "messages": messages,
     }
 
     url = f"{settings.openrouter_base_url}/chat/completions"
@@ -169,7 +199,7 @@ def parse_email_with_openrouter(
     )
 
     try:
-        with urllib.request.urlopen(req, timeout=25) as resp:
+        with urllib.request.urlopen(req, timeout=60) as resp:
             raw = resp.read().decode("utf-8")
     except urllib.error.HTTPError as exc:
         err_body = exc.read().decode("utf-8", errors="replace")[:300]
@@ -255,12 +285,24 @@ def parse_email_with_openrouter(
             cat_type = str(t.get("category_type") or "expense").lower()
             if cat_type not in ("expense", "income", "investment", "self_transfer", "bill_payment"):
                 cat_type = "expense" if direction == "debit" else "income"
-            merchant = str(t.get("merchant") or subject[:48] or "Transaction").strip()[:80]
+            merchant = str(t.get("merchant") or subject[:48] or "Merchant NA").strip()[:80]
+            if merchant.lower() in ("unknown", "unkown", "n/a", "na"):
+                merchant = "Merchant NA"
             category = str(t.get("category") or "").strip() or guess_category(merchant, cat_type)
+            raw_time = str(t.get("txn_time") or "").strip()
+            txn_time = ""
+            if raw_time:
+                import re as _re
+
+                tm = _re.search(r"(\d{1,2}:\d{2})", raw_time)
+                txn_time = tm.group(1).zfill(5) if tm else ""
+            if not txn_time:
+                txn_time = parse_time(f"{subject}\n{clean_body}")
             return ParseResult(
                 kind="transaction",
                 transaction=ParsedTransaction(
                     txn_date=txn_date,
+                    txn_time=txn_time,
                     amount=amount,
                     currency=str(t.get("currency") or settings.default_currency).upper()[:6],
                     direction=direction,
@@ -271,6 +313,7 @@ def parse_email_with_openrouter(
                     reference_id=str(t.get("reference_id") or "").strip()[:48],
                     account_identifier=str(t.get("account_identifier") or "").strip()[:24],
                     institution=str(t.get("institution") or "").strip()[:60],
+                    available_balance=_parse_avail_balance_field(t.get("available_balance"), clean_body),
                     parse_method="llm",
                     confidence=0.8,
                 ),
@@ -300,6 +343,8 @@ Rules:
 
 CRITICAL RULE FOR TRANSFERS:
 - If money is moving between the user's own accounts, to/from a joint account, or between family/household members, ALWAYS set "category_type": "self_transfer" and "category": "Transfer" (NEVER "expense" or "income").
+- If an email says "funds transfer request ... from Account ... credited to the beneficiary account", money LEFT your account -> "direction": "debit", "category_type": "expense" (NOT "credit", NOT "self_transfer" unless explicitly between own accounts).
+- Follow any reference few-shot example(s) and Processing context (Previous balance vs available balance) provided.
 
 JSON schema:
 {
@@ -345,6 +390,8 @@ Check:
 
 CRITICAL RULE FOR TRANSFERS:
 - If money is moving between the user's own accounts, to/from a joint account, or between family/household members, ALWAYS set "category_type": "self_transfer" and "category": "Transfer" (NEVER "expense" or "income").
+- If an email says "funds transfer request ... from Account ... credited to the beneficiary account", money LEFT your account -> "direction": "debit", "category_type": "expense" (NOT "credit", NOT "self_transfer" unless explicitly between own accounts).
+- Follow any reference few-shot example(s) and Processing context (Previous balance vs available balance) provided.
 
 JSON schema:
 {
@@ -366,20 +413,22 @@ def _openrouter_chat_json(
     user_prompt: str,
     model_override: str = "",
     max_tokens: int = 900,
+    extra_messages: list[dict[str, str]] | None = None,
 ) -> tuple[dict[str, Any] | None, str, int, str]:
     """Low-level OpenRouter JSON chat call. Returns (parsed_dict, model_used, tokens, error_reason)."""
     if not settings.openrouter_api_key:
         return None, "", 0, "openrouter_not_configured"
     model_to_use = (model_override or settings.openrouter_model).strip()
+    messages: list[dict[str, str]] = [{"role": "system", "content": system_prompt}]
+    if extra_messages:
+        messages.extend(extra_messages)
+    messages.append({"role": "user", "content": user_prompt})
     payload = {
         "model": model_to_use,
         "temperature": 0,
         "max_tokens": max_tokens,
         "response_format": {"type": "json_object"},
-        "messages": [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_prompt},
-        ],
+        "messages": messages,
     }
     url = f"{settings.openrouter_base_url}/chat/completions"
     req = urllib.request.Request(
@@ -393,7 +442,7 @@ def _openrouter_chat_json(
         },
     )
     try:
-        with urllib.request.urlopen(req, timeout=25) as resp:
+        with urllib.request.urlopen(req, timeout=60) as resp:
             raw = resp.read().decode("utf-8")
     except urllib.error.HTTPError as exc:
         err_body = exc.read().decode("utf-8", errors="replace")[:300]
@@ -425,7 +474,9 @@ def _parse_result_from_llm_dict(
     fallback_date: str | None,
     model_used: str,
     tokens: int,
+    body_text: str = "",
 ) -> ParseResult:
+    clean_body = strip_html(body_text) if body_text else ""
     kind = str(data.get("kind", "skip")).strip().lower()
     if kind == "skip":
         return ParseResult(
@@ -480,12 +531,24 @@ def _parse_result_from_llm_dict(
             cat_type = str(t.get("category_type") or "expense").lower()
             if cat_type not in ("expense", "income", "investment", "self_transfer", "bill_payment"):
                 cat_type = "expense" if direction == "debit" else "income"
-            merchant = str(t.get("merchant") or subject[:48] or "Transaction").strip()[:80]
+            merchant = str(t.get("merchant") or subject[:48] or "Merchant NA").strip()[:80]
+            if merchant.lower() in ("unknown", "unkown", "n/a", "na"):
+                merchant = "Merchant NA"
             category = str(t.get("category") or "").strip() or guess_category(merchant, cat_type)
+            raw_time = str(t.get("txn_time") or "").strip()
+            txn_time = ""
+            if raw_time:
+                import re as _re
+
+                tm = _re.search(r"(\d{1,2}:\d{2})", raw_time)
+                txn_time = tm.group(1).zfill(5) if tm else ""
+            if not txn_time:
+                txn_time = parse_time(f"{subject}\n{clean_body}")
             return ParseResult(
                 kind="transaction",
                 transaction=ParsedTransaction(
                     txn_date=txn_date,
+                    txn_time=txn_time,
                     amount=amount,
                     currency=str(t.get("currency") or settings.default_currency).upper()[:6],
                     direction=direction,
@@ -496,6 +559,7 @@ def _parse_result_from_llm_dict(
                     reference_id=str(t.get("reference_id") or "").strip()[:48],
                     account_identifier=str(t.get("account_identifier") or "").strip()[:24],
                     institution=str(t.get("institution") or "").strip()[:60],
+                    available_balance=_parse_avail_balance_field(t.get("available_balance"), clean_body),
                     parse_method="llm",
                     confidence=0.8,
                 ),
@@ -551,6 +615,8 @@ def judge_parse_with_openrouter(
     settings: Settings,
     fallback_date: str | None = None,
     model_override: str = "",
+    few_shot_examples: list[dict[str, Any]] | None = None,
+    account_context: str = "",
 ) -> dict[str, Any]:
     """Use OpenRouter LLM-as-a-Judge to verify a regex-parsed email."""
     extracted: dict[str, Any] = {"kind": regex_result.kind, "parse_method": regex_result.parse_method}
@@ -559,7 +625,19 @@ def judge_parse_with_openrouter(
     elif regex_result.bill:
         extracted["bill"] = regex_result.bill.__dict__
     clean_body = strip_html(body)[:3500]
+    ctx_block = f"Processing context:\n{account_context.strip()}\n\n" if (account_context or "").strip() else ""
+    ref_block = ""
+    if few_shot_examples:
+        ex_lines = []
+        for ex in few_shot_examples:
+            ex_lines.append(
+                f"Sender: {ex.get('sender_email')}\n"
+                f"Sample:\n{(ex.get('sample_email') or '')[:800]}\n"
+                f"Expected JSON: {ex.get('expected_json')}"
+            )
+        ref_block = "Reference few-shot example(s) from this exact sender:\n" + "\n---\n".join(ex_lines) + "\n\n"
     user_prompt = (
+        f"{ctx_block}{ref_block}"
         f"Sender: {sender}\n"
         f"Subject: {subject}\n"
         f"Email date fallback: {fallback_date or ''}\n"
@@ -584,7 +662,7 @@ def judge_parse_with_openrouter(
     corrected_res = None
     if verdict == "fail" and isinstance(data.get("corrected"), dict):
         cand = _parse_result_from_llm_dict(
-            data["corrected"], subject, settings, fallback_date, model_used, tokens
+            data["corrected"], subject, settings, fallback_date, model_used, tokens, body_text=clean_body
         )
         if cand.kind in ("transaction", "bill", "skip"):
             corrected_res = cand

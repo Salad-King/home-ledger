@@ -44,3 +44,11 @@ The system SHALL compute `last_payment_date`, `days_since_payment`, and `payment
 - **WHEN** the user requests `GET /api/dashboard`
 - **THEN** the account reports `last_payment_date: null`, `days_since_payment: 22`, and `payment_health: "red"`
 - **AND** the dashboard overview surfaces the card in the top `#cc-health-banner` warning
+
+### Requirement: Per-Account Balance and Credit Limit Correlation
+The system SHALL store optional `current_balance`, `credit_limit`, and `balance_updated_at` on each account, editable via `POST /api/accounts` and `PUT /api/accounts/{id}`. When an email includes an `available_balance`, the system SHALL compare it against the account's previous balance (for chronologically newer/equal non-credit-card transactions) to correct `direction` (`debit` if decreased, `credit` if increased) and update `current_balance`.
+
+#### Scenario: Balance drop corrects misclassified credit to debit
+- **GIVEN** a bank account has `current_balance: 7676.00`
+- **WHEN** a newer transaction email for `418.00` reports `available_balance: 7258.00` even if initially parsed as `credit`
+- **THEN** the system flips `direction` to `debit` (and `income` to `expense`) and updates `accounts.current_balance` to `7258.00`

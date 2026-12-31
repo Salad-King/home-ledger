@@ -6,13 +6,13 @@
   <meta name="theme-color" content="#0f6e5b" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="default" />
-  <meta name="apple-mobile-web-app-title" content="HearthLedger" />
-  <title>HearthLedger — Family Expense &amp; Bill Tracker</title>
+  <meta name="apple-mobile-web-app-title" content="HomeLedger" />
+  <title>HomeLedger — Family Expense &amp; Bill Tracker</title>
   <link rel="manifest" href="/manifest.json" />
   <link rel="icon" href="/icon.svg" type="image/svg+xml" />
   <link rel="apple-touch-icon" href="/icon.svg" />
   <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" crossorigin="" />
-  <link rel="stylesheet" href="/styles.css?v=31" />
+  <link rel="stylesheet" href="/styles.css?v=39" />
 </head>
 <body>
   <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
@@ -23,7 +23,7 @@
       <div class="brand-row">
         <img src="/icon.svg" alt="" class="brand-logo" />
         <div>
-          <h1>HearthLedger</h1>
+          <h1>HomeLedger</h1>
           <p class="muted">Email-first family expenses, investments &amp; bill alerts</p>
         </div>
       </div>
@@ -75,7 +75,7 @@
     <header class="topbar">
       <div class="brand-row compact">
         <img src="/icon.svg" alt="" class="brand-logo-sm" />
-        <span class="brand-name">HearthLedger</span>
+        <span class="brand-name">HomeLedger</span>
       </div>
       <div class="topbar-actions">
         <input type="month" id="month-picker" class="month-input" title="Month" />
@@ -237,10 +237,7 @@
       <!-- Splits -->
       <section id="tab-splits" class="tab-panel">
         <div class="toolbar">
-          <div>
-            <h3 style="margin:0">Splits</h3>
-            <span class="muted small">Track shared expenses split 50/50%, custom %, exact amounts, or by shares.</span>
-          </div>
+          <h3 style="margin:0">Splits</h3>
           <div class="toolbar-right">
             <select id="splits-period" class="month-input" title="Time range">
               <option value="month">Selected Month</option>
@@ -250,24 +247,21 @@
           </div>
         </div>
 
-        <div class="stats-grid" style="grid-template-columns:repeat(3,minmax(0,1fr));margin-bottom:14px">
-          <div class="stat-card accent">
-            <div class="stat-label">My Split Balance</div>
-            <div id="splits-stat-net" class="stat-value">₹0.00</div>
-            <div id="splits-stat-net-sub" class="stat-sub">All settled</div>
-          </div>
-          <div class="stat-card">
-            <div class="stat-label">Total Split Volume</div>
-            <div id="splits-stat-vol" class="stat-value">₹0.00</div>
-            <div id="splits-stat-vol-sub" class="stat-sub">0 split transactions</div>
-          </div>
-          <div class="stat-card">
-            <div class="stat-label">Settle Up</div>
-            <div id="splits-settle-box" class="small" style="margin-top:6px;font-weight:650">All even.</div>
+        <div id="splits-summary-card" class="card splits-summary-card">
+          <div class="splits-summary-top">
+            <div>
+              <div class="stat-label">Balance</div>
+              <div id="splits-stat-net" class="splits-summary-net">₹0.00</div>
+              <div id="splits-stat-net-sub" class="muted small">All settled</div>
+            </div>
+            <div style="text-align:right">
+              <div id="splits-settle-box" class="small" style="font-weight:650">All even.</div>
+              <div id="splits-stat-vol-sub" class="muted small" style="margin-top:4px">0 splits</div>
+            </div>
           </div>
         </div>
 
-        <div id="splits-list" class="stack-sm"></div>
+        <div id="splits-list" class="splits-compact-list"></div>
       </section>
 
       <!-- Stories -->
@@ -327,7 +321,7 @@
           <div class="card">
             <div class="card-head">
               <h3>Email Mailboxes (IMAP)</h3>
-              <button id="btn-sync-now" class="btn btn-primary btn-sm">Sync Now</button>
+              <button id="btn-sync-now" class="btn btn-primary btn-sm">Pull IMAP Now</button>
             </div>
             <p class="muted small">Tip: create a Gmail/Outlook filter to label only bank &amp; investment alert emails (e.g. <code>bank-alerts</code>) and connect with an App Password. Your personal emails stay untouched.</p>
             <div id="mailbox-list" class="stack-sm"></div>
@@ -336,9 +330,9 @@
               <form id="mailbox-form" class="form-stack">
                 <div class="grid-2">
                   <label>Label <input name="label" required placeholder="User 1 Gmail Alerts" /></label>
-                  <label>Scope
-                    <select name="owner_type">
-                      <option value="personal">Personal (private by default)</option>
+                  <label>Scope / Owner
+                    <select name="owner_choice" id="mailbox-owner-choice">
+                      <option value="personal">Personal (me)</option>
                       <option value="joint">Joint (shared inbox — routes by last 4)</option>
                     </select>
                   </label>
@@ -373,10 +367,13 @@
 
           <div class="card">
             <div class="card-head">
-              <h3>My Alert Delivery Channels</h3>
+              <h3>User Alert Delivery Channels (Admin)</h3>
             </div>
-            <p class="muted small">Daily bill reminders fire strictly for the person assigned to pay the bill.</p>
+            <p class="muted small">Admin manages push channels for every household member. Members do not have alert-setup access.</p>
             <form id="notif-form" class="form-stack">
+              <label>Member
+                <select name="user_id" id="notif-user-select"></select>
+              </label>
               <label>ntfy.sh Topic <input name="ntfy_topic" placeholder="hearth-user1-9x3k" /></label>
               <label>Telegram Chat ID <input name="telegram_chat_id" placeholder="123456789" /></label>
               <label>Webhook URL <input name="webhook_url" placeholder="https://..." /></label>
@@ -512,11 +509,11 @@
                 <label style="flex-direction:row;align-items:center;gap:8px;padding-top:20px">
                   <input name="enabled" type="checkbox" style="width:auto" /> Judge Enabled
                 </label>
-                <label>Daily Sample Cap (after Week 1) <input name="daily_sample_limit" type="number" min="0" max="500" value="10" /></label>
+                <label>Daily Sample Cap (after Month 1) <input name="daily_sample_limit" type="number" min="0" max="500" value="10" /></label>
                 <label>Random Seed <input name="random_seed" placeholder="home-ledger-judge-v1" /></label>
               </div>
               <div class="row-actions">
-                <button type="button" id="btn-reset-judge-week1" class="btn btn-ghost btn-sm">Restart Week 1 (100%)</button>
+                <button type="button" id="btn-reset-judge-week1" class="btn btn-ghost btn-sm">Restart Month 1 (100%)</button>
                 <button type="submit" class="btn btn-primary btn-sm">Save Judge Settings</button>
               </div>
             </form>
@@ -540,20 +537,40 @@
 
         <details class="card card-collapse">
           <summary class="collapse-head">
+            <h3>LLM Few-Shot Examples (by From Address)</h3>
+            <span id="examples-count-badge" class="pill pill-shared">0</span>
+          </summary>
+          <div class="collapse-body">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:10px">
+              <p class="muted small" style="margin:0">Matched by exact <code>From</code> email address and injected into the LLM prompt along with the account's current balance/credit limit.</p>
+              <button type="button" id="btn-open-add-example" class="btn btn-primary btn-sm">+ Add Example</button>
+            </div>
+            <div id="llm-examples-list" class="stack-sm"></div>
+          </div>
+        </details>
+
+        <details class="card card-collapse">
+          <summary class="collapse-head">
             <h3>Recent Email Ingestion Log</h3>
             <span id="log-stats" class="muted small"></span>
           </summary>
           <div class="collapse-body">
-            <p class="muted small" style="margin-top:0">Click <strong>View email</strong> on any row to inspect the parsed contents, extracted JSON, and Judge verdict.</p>
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:10px">
+              <p class="muted small" style="margin:0">Click <strong>Reprocess (LLM)</strong> to re-run any email with few-shot examples &amp; balance context, or <strong>Review</strong> to fix fields &amp; save as a sender example.</p>
+              <div class="pill-group">
+                <button type="button" id="btn-logs-all" class="filter-pill active">All</button>
+                <button type="button" id="btn-logs-review" class="filter-pill">Needs Review <span id="logs-review-badge" class="badge hidden">0</span></button>
+              </div>
+            </div>
             <div class="table-wrap">
               <table class="data-table">
                 <thead>
                   <tr>
                     <th>Subject &amp; Contents</th>
                     <th>Status</th>
-                    <th>Parser</th>
+                    <th>Parser / Example</th>
                     <th>Judge</th>
-                    <th>Tokens</th>
+                    <th>Actions</th>
                   </tr>
                 </thead>
                 <tbody id="email-logs-body"></tbody>
@@ -600,6 +617,6 @@
   </div>
 
   <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin=""></script>
-  <script src="/app.js?v=31"></script>
+  <script src="/app.js?v=39"></script>
 </body>
 </html>

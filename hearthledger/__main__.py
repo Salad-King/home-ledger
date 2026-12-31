@@ -24,7 +24,7 @@ def main(argv: list[str] | None = None) -> int:
         "command",
         nargs="?",
         default="serve",
-        choices=["serve", "seed", "sync-now", "check-bills", "reset-index", "import-timeline"],
+        choices=["serve", "seed", "sync-now", "check-bills", "reset-index", "import-timeline", "seed-templates"],
         help="Action to run (default: serve)",
     )
     parser.add_argument("--force", action="store_true", help="Force daily bill reminders or demo seeding")
@@ -86,6 +86,13 @@ def main(argv: list[str] | None = None) -> int:
         data = json.loads(Path(args.timeline_file).read_text(encoding="utf-8"))
         res = import_timeline_data(db, int(u["id"]), data, correlate=True, start_date_cutoff=settings.email_start_date)
         print(json.dumps(res, indent=2))
+        return 0
+
+    if args.command == "seed-templates":
+        from .templates import seed_templates_from_logs
+
+        res = seed_templates_from_logs(db)
+        print(json.dumps({"ok": True, **res}, indent=2))
         return 0
 
     if settings.seed_demo_if_empty:

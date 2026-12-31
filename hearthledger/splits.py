@@ -268,8 +268,10 @@ def get_splits_overview(db: Database, user_id: int, month: str | None = None) ->
     ]
     params: list[Any] = [user_id, user_id, user_id]
     if ym:
-        where.append("t.txn_date LIKE ?")
-        params.append(f"{ym}%")
+        # Include all splits from the selected month PLUS any unsettled splits carried over from earlier months
+        month_start = f"{ym}-01"
+        where.append("(t.txn_date LIKE ? OR (COALESCE(s.is_settled, 0) = 0 AND t.txn_date < ?))")
+        params.extend([f"{ym}%", month_start])
 
     with db.read() as conn:
         users = {
@@ -316,20 +318,30 @@ def get_splits_overview(db: Database, user_id: int, month: str | None = None) ->
     paid_totals: dict[int, float] = {uid: 0.0 for uid in users}
     owed_totals: dict[int, float] = {uid: 0.0 for uid in users}
     total_volume = 0.0
+    unsettled_count = 0
+    carried_over_count = 0
     items: list[dict[str, Any]] = []
 
     for r in rows:
         sid = int(r["id"])
         parts = parts_by_split.get(sid, [])
         total = float(r["total_amount"])
+        is_settled = bool(r["is_settled"])
+        carried_over = bool(ym and not is_settled and (r["txn_date"] or "") < f"{ym}-01")
         total_volume = round(total_volume + total, 2)
+        if not is_settled:
+            unsettled_count += 1
+        if carried_over:
+            carried_over_count += 1
         payer_id = int(r["paid_by_user_id"]) if r["paid_by_user_id"] is not None else None
-        if payer_id is not None and payer_id in paid_totals:
-            paid_totals[payer_id] = round(paid_totals[payer_id] + total, 2)
-        for p in parts:
-            uid = p["user_id"]
-            if uid in owed_totals:
-                owed_totals[uid] = round(owed_totals[uid] + p["owed_amount"], 2)
+        # Only unsettled splits contribute to the running owed balance
+        if not is_settled:
+            if payer_id is not None and payer_id in paid_totals:
+                paid_totals[payer_id] = round(paid_totals[payer_id] + total, 2)
+            for p in parts:
+                uid = p["user_id"]
+                if uid in owed_totals:
+                    owed_totals[uid] = round(owed_totals[uid] + p["owed_amount"], 2)
 
         # Per-split balance impact (explains clearly how this row contributes to Settle Up)
         row_debtors = []
@@ -374,6 +386,8 @@ def get_splits_overview(db: Database, user_id: int, month: str | None = None) ->
                 "total_amount": total,
                 "currency": r["currency"] or "INR",
                 "note": r["note"] or "",
+                "is_settled": is_settled,
+                "carried_over": carried_over,
                 "participants": parts,
                 "impact_text": impact_text,
                 "impact_amount": impact_amount,
@@ -428,6 +442,8 @@ def get_splits_overview(db: Database, user_id: int, month: str | None = None) ->
         "month": ym,
         "stats": {
             "split_count": len(items),
+            "unsettled_count": unsettled_count,
+            "carried_over_count": carried_over_count,
             "total_volume": total_volume,
             "my_net": my_bal,
         },
@@ -435,3 +451,40 @@ def get_splits_overview(db: Database, user_id: int, month: str | None = None) ->
         "settle_lines": settle_lines,
         "splits": items,
     }
+
+
+def set_split_settled(db: Database, txn_id: int, actor_user_id: int, is_settled: bool) -> dict[str, Any]:
+    with db.read() as conn:
+        row = conn.execute(
+            """
+            SELECT s.id, s.created_by_user_id, s.paid_by_user_id, t.owner_user_id, a.owner_type AS acct_owner_type
+            FROM splits s
+            JOIN transactions t ON t.id = s.transaction_id
+            JOIN accounts a ON a.id = t.account_id
+            WHERE s.transaction_id = ?
+            """,
+            (txn_id,),
+        ).fetchone()
+    if not row:
+        raise LookupError("Split not found")
+    with db.read() as conn:
+        is_participant = bool(
+            conn.execute(
+                "SELECT 1 FROM split_participants WHERE split_id = ? AND user_id = ?",
+                (int(row["id"]), actor_user_id),
+            ).fetchone()
+        )
+    if (
+        row["acct_owner_type"] == "personal"
+        and row["owner_user_id"] != actor_user_id
+        and row["created_by_user_id"] != actor_user_id
+        and not is_participant
+    ):
+        raise LookupError("Split not found")
+    now = utc_now()
+    with db.write() as conn:
+        conn.execute(
+            "UPDATE splits SET is_settled = ?, settled_at = ?, updated_at = ? WHERE id = ?",
+            (1 if is_settled else 0, now if is_settled else None, now, int(row["id"])),
+        )
+    return {"transaction_id": txn_id, "is_settled": is_settled}

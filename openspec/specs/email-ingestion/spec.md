@@ -47,13 +47,21 @@ The system SHALL tag completed auto-pay / e-mandate / standing-instruction debit
 - **WHEN** the parser processes the email
 - **THEN** it records a debit transaction and triggers bill matching against pending bills
 
-### Requirement: LLM-as-a-Judge Lifecycle and Structured Logging
-When `judge_enabled` is `'1'`, the system SHALL audit 100% of regex-parsed emails during Week 1 (days 0–6 from `judge_started_at`) and then switch to deterministic seeded daily sampling capped at `judge_daily_sample_limit` (default `10/day`). Judge responses SHALL include a `suggested_regex_update` hint when flagging a failure, and every parsed, skipped, failed, duplicate, or previewed email SHALL log its email timestamp and subject at `INFO` level.
+### Requirement: LLM-as-a-Judge Lifecycle and Self-Healing Templates
+When `judge_enabled` is `'1'`, the system SHALL audit 100% of regex-parsed emails for the first 30 days (`month1_all`, configurable via `judge_full_days`), then switch to deterministic seeded daily sampling (`judge_daily_sample_limit`). On Judge `fail`, the system SHALL relaunch LLM extraction, synthesize and verify a replacement regex rule (up to 2 attempts), and bind it to the email's normalized template fingerprint (`email_templates`).
 
-#### Scenario: Week 1 transitions to daily sampling
-- **GIVEN** `judge_enabled` is `'1'` and `judge_started_at` is 7 or more days before today
+#### Scenario: Month 1 transitions to daily sampling
+- **GIVEN** `judge_enabled` is `'1'` and `judge_started_at` is 30 or more days before today
 - **WHEN** `GET /api/judge/status` is requested
 - **THEN** `phase` reports `"daily_sample"` with the configured `daily_sample_limit` and `random_seed`
+
+### Requirement: Email Template Matching with Similarity Fallback
+The system SHALL normalize each email into a structural skeleton (replacing amounts, dates, times, masked accounts, refs, and URLs with placeholders) and match incoming emails by exact `template_hash` or hybrid similarity score (`>= 0.80`) to prioritize the bound `regex_rule_id`. Templates SHALL promote to `finalized` after 3 consecutive Judge passes with zero failures.
+
+#### Scenario: Similar bank alert picks the bound regex rule
+- **GIVEN** a template is stored with a verified `regex_rule_id` for an Axis Bank debit alert
+- **WHEN** a new debit alert with different amount, date, and reference arrives (exact hash or similarity >= `0.80`)
+- **THEN** the ingestion pipeline prioritizes that template's bound `regex_rule_id` first
 
 ### Requirement: Read-Only Batch Preview and Dry-Run Token Estimation
 The system SHALL provide `POST /api/mailboxes/preview` to inspect 1–20 matching emails (including raw body previews and parse results) without writing transactions, and `scripts/dry_run_estimate.py` (`just dry-run`) to estimate regex coverage and potential LLM token cost without modifying the DB.
@@ -62,3 +70,20 @@ The system SHALL provide `POST /api/mailboxes/preview` to inspect 1–20 matchin
 - **GIVEN** IMAP mailboxes are configured and credentials are injected via `pass`
 - **WHEN** the operator runs `just dry-run`
 - **THEN** the script fetches emails read-only using regex-only parsing and prints estimated LLM fallback token usage without mutating SQLite
+
+### Requirement: Sender-Matched Few-Shot Examples and Review Flagging
+The system SHALL store normalized few-shot LLM examples keyed by exact `sender_email` (and optional `subject_pattern`) in `llm_examples`, seeding default examples for `dbsbank@dbs.com`, `alerts@axis.bank.in`, `onlinesbicard@sbicard.com`, and `paynet@billdesk.in`. When invoking the LLM or Judge, the system SHALL inject only examples matching the email's `From` address plus the candidate account's balance/credit-limit context. Emails processed by LLM with no matching sender example SHALL be flagged `needs_review = 1` for admin review and optional promotion to `llm_examples`.
+
+#### Scenario: Unknown sender LLM parse flagged for review and promoted
+- **GIVEN** an incoming email arrives from a sender with no entry in `llm_examples`
+- **WHEN** the LLM parses it
+- **THEN** `email_logs.needs_review` is set to `1`
+- **AND** when an admin submits `POST /api/email-logs/{id}/review` with corrected JSON and `save_as_example: true`, the linked transaction is updated, `needs_review` clears, and future emails from that sender include the saved example
+
+### Requirement: Single-Email LLM Reprocessing
+The system SHALL expose `POST /api/email-logs/{id}/reprocess` (admin-only) to re-run a stored email directly through the LLM using sender-matched few-shot examples and account balance context, updating the linked transaction in-place when present or creating a new one otherwise.
+
+#### Scenario: Admin reprocesses a misclassified email
+- **GIVEN** an email log entry exists with a linked transaction wrongly marked `credit`
+- **WHEN** the admin calls `POST /api/email-logs/{id}/reprocess`
+- **THEN** the email is re-parsed via LLM with matching sender examples and account balance context, and the linked transaction is updated in-place

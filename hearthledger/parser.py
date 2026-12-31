@@ -73,6 +73,16 @@ TRANSFER_SIGNAL_RE = re.compile(
 AMT_PATTERN = r"(?:₹|rs\.?|inr|usd|\$|eur|€|gbp|£)\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)"
 AMT_RE = re.compile(AMT_PATTERN, re.IGNORECASE)
 
+AVAILABLE_BALANCE_RES = [
+    re.compile(
+        r"(?:available\s+(?:account\s+)?balance|avail\.?\s*bal(?:ance)?|avl\.?\s*bal(?:ance)?|"
+        r"current\s+balance|closing\s+balance|updated\s+balance|clear\s+balance|"
+        r"balance\s+in\s+your\s+account(?:\s+is)?|available\s+credit\s+limit|avail\.?\s*limit)"
+        r"[^0-9₹\$€£]{0,30}" + AMT_PATTERN,
+        re.IGNORECASE,
+    ),
+]
+
 TOTAL_DUE_RES = [
     re.compile(
         r"(?:total\s+(?:amount\s+)?due|total\s+outstanding|total\s+balance\s+due|"
@@ -224,6 +234,7 @@ class ParsedTransaction:
     account_identifier: str = ""
     institution: str = ""
     txn_time: str = ""
+    available_balance: float | None = None
     parse_method: str = "regex"
     confidence: float = 0.85
 
@@ -287,6 +298,22 @@ def parse_amount(raw: str) -> float | None:
         return round(val, 2) if val > 0 else None
     except ValueError:
         return None
+
+
+def extract_available_balance(text: str) -> float | None:
+    """Extract current/available account balance or available credit limit from email text."""
+    if not text:
+        return None
+    for rx in AVAILABLE_BALANCE_RES:
+        m = rx.search(text)
+        if m:
+            try:
+                val = round(float(m.group(1).replace(",", "").strip()), 2)
+                if val >= 0:
+                    return val
+            except ValueError:
+                continue
+    return None
 
 
 def parse_date(raw: str) -> str | None:
@@ -595,6 +622,7 @@ def parse_transaction_regex(
         reference_id=_extract_ref(text),
         account_identifier=_extract_account_id(text),
         institution=institution,
+        available_balance=extract_available_balance(text),
         parse_method="regex",
         confidence=0.85,
     )
@@ -786,6 +814,7 @@ def apply_single_learned_rule(
             reference_id=ref_id[:48],
             account_identifier=acct_id[:24],
             institution=institution[:60],
+            available_balance=extract_available_balance(text),
             parse_method="learned_regex",
             confidence=0.9,
         ),

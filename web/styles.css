@@ -508,6 +508,49 @@ body.map-fs-open { overflow: hidden; }
   border-radius: 9px;
   background: var(--bg);
 }
+
+/* Compact expandable Splits view */
+.splits-summary-card { padding: 14px 16px; margin-bottom: 12px; }
+.splits-summary-card.owe { background: var(--danger-soft); border-color: transparent; }
+.splits-summary-card.owed { background: var(--accent-soft); border-color: transparent; }
+.splits-summary-top { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.splits-summary-net { font-size: 1.4rem; font-weight: 750; letter-spacing: -0.02em; margin-top: 2px; }
+.splits-compact-list {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  overflow: hidden;
+}
+.split-row { border-bottom: 1px solid var(--border); }
+.split-row:last-child { border-bottom: 0; }
+.split-row.is-settled { opacity: 0.62; }
+.split-row-summary {
+  list-style: none;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 13px;
+}
+.split-row-summary::-webkit-details-marker { display: none; }
+.split-row-left { display: flex; flex-direction: column; min-width: 0; flex: 1; }
+.split-row-title {
+  font-size: 0.9rem;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.split-row-meta { font-size: 0.75rem; color: var(--muted); }
+.split-carry { color: var(--warn); font-weight: 600; }
+.split-row-right { display: flex; flex-direction: column; align-items: flex-end; flex-shrink: 0; }
+.split-row-delta { font-size: 0.86rem; font-weight: 750; font-variant-numeric: tabular-nums; }
+.split-row-delta.owe { color: var(--danger); }
+.split-row-delta.owed { color: var(--accent); }
+.split-row-delta.warn { color: var(--warn); }
+.split-row-total { font-size: 0.72rem; color: var(--muted); font-variant-numeric: tabular-nums; }
+.split-row-body { padding: 0 13px 11px; border-top: 1px dashed var(--border); padding-top: 8px; }
 .txn-right, .bill-right { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
 .txn-amt { font-weight: 750; font-size: 0.98rem; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .txn-amt.credit { color: var(--accent); }

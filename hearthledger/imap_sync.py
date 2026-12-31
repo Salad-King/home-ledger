@@ -15,6 +15,12 @@ from typing import Any
 from .billing import format_money, match_all_pending_bills, match_transaction_to_bills
 from .config import Settings
 from .db import Database, local_today, utc_now
+from .examples import (
+    find_matching_examples,
+    format_account_context,
+    upsert_example,
+    validate_and_normalize_example_json,
+)
 from .judge import (
     load_enabled_rules,
     record_rule_outcome,
@@ -27,14 +33,22 @@ from .llm import (
     synthesize_regex_rule_with_openrouter,
 )
 from .notifier import deliver_user_alert
+from .templates import find_best_template, record_template_outcome, upsert_template_rule
 from .timeline import correlate_single_transaction, get_local_tz, parse_iso_timestamp
 from .transfers import apply_counterparty_transfer_check, reconcile_internal_transfers
 from .parser import (
+    AMT_RE,
     ParseResult,
+    ParsedTransaction,
+    _extract_account_id,
     compute_bill_dedup_hash,
     compute_txn_dedup_hash,
     email_matches_filters,
+    extract_available_balance,
+    guess_category,
+    parse_amount,
     parse_email_regex,
+    parse_time,
     strip_html,
 )
 
@@ -215,6 +229,332 @@ def _resolve_account_for_email(
         return dict(row)
 
 
+def _find_candidate_account(
+    db: Database,
+    mailbox: dict[str, Any] | None,
+    account_identifier: str,
+    owner_type: str,
+    owner_user_id: int | None,
+) -> dict[str, Any] | None:
+    """Read-only lookup of the likely target account to supply balance/limit context to LLM."""
+    with db.read() as conn:
+        if owner_type == "joint":
+            rows = [dict(r) for r in conn.execute("SELECT * FROM accounts WHERE is_active = 1").fetchall()]
+        else:
+            rows = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT * FROM accounts WHERE is_active = 1 AND (owner_user_id = ? OR owner_type = 'joint')",
+                    (owner_user_id,),
+                ).fetchall()
+            ]
+    if account_identifier:
+        ident = account_identifier.strip().lower()[-4:]
+        for a in rows:
+            a_id = (a.get("identifier") or "").strip().lower()
+            if a_id and a_id == ident:
+                return a
+    if mailbox and mailbox.get("default_account_id"):
+        for a in rows:
+            if a["id"] == mailbox["default_account_id"]:
+                return a
+    return None
+
+
+def _resolve_txn_timestamp(
+    txn_date: str,
+    body_text: str,
+    received_at: str,
+    llm_time: str = "",
+) -> tuple[str, int | None, str, str]:
+    """Resolve full UTC transaction timestamp.
+
+    Priority:
+    1. Explicit time in email body (e.g. `29-12-26, 10:33:14 IST`).
+    2. Exact email `Date` header timestamp (`received_at`, including seconds & tz offset).
+    3. LLM-extracted `txn_time` fallback.
+    4. Date-only fallback (`txn_date` at 00:00 local).
+
+    Returns (utc_iso_str, utc_epoch_int, local_hhmm, source).
+    """
+    from datetime import datetime as _dt, timezone as _tz
+
+    local_tz = get_local_tz()
+    header_parsed = parse_iso_timestamp(received_at) if received_at else None
+
+    # 1. Explicit timestamp in the email body (regex preserves seconds when present)
+    body_hhmm = parse_time(body_text or "")
+    if body_hhmm and txn_date:
+        # Use timezone offset from header when available, else local tz
+        tz_info = local_tz
+        if received_at:
+            try:
+                dt_h = parsedate_to_datetime(received_at)
+                if dt_h.tzinfo is not None:
+                    tz_info = dt_h.tzinfo
+            except Exception:
+                try:
+                    iso_h = received_at[:-1] + "+00:00" if received_at.endswith("Z") else received_at
+                    dt_h = _dt.fromisoformat(iso_h)
+                    if dt_h.tzinfo is not None:
+                        tz_info = dt_h.tzinfo
+                except Exception:
+                    pass
+        try:
+            dt_b = _dt.fromisoformat(f"{txn_date}T{body_hhmm}:00").replace(tzinfo=tz_info)
+            utc_dt = dt_b.astimezone(_tz.utc)
+            return (
+                utc_dt.isoformat(timespec="seconds"),
+                int(utc_dt.timestamp()),
+                dt_b.astimezone(local_tz).strftime("%H:%M"),
+                "body",
+            )
+        except ValueError:
+            pass
+
+    # 2. Exact IMAP email Date header (`received_at`)
+    if header_parsed:
+        utc_iso, ep = header_parsed
+        local_hhmm = _dt.fromtimestamp(ep, tz=local_tz).strftime("%H:%M")
+        return (utc_iso, ep, local_hhmm, "email_header")
+
+    # 3. LLM-supplied HH:MM fallback
+    if llm_time and txn_date:
+        try:
+            hhmm = llm_time.strip()[:5]
+            dt_l = _dt.fromisoformat(f"{txn_date}T{hhmm}:00").replace(tzinfo=local_tz)
+            utc_dt = dt_l.astimezone(_tz.utc)
+            return (
+                utc_dt.isoformat(timespec="seconds"),
+                int(utc_dt.timestamp()),
+                hhmm,
+                "llm",
+            )
+        except ValueError:
+            pass
+
+    # 4. Date-only fallback
+    if txn_date:
+        try:
+            dt_d = _dt.fromisoformat(f"{txn_date}T00:00:00").replace(tzinfo=local_tz)
+            utc_dt = dt_d.astimezone(_tz.utc)
+            return (utc_dt.isoformat(timespec="seconds"), int(utc_dt.timestamp()), "", "date_only")
+        except ValueError:
+            pass
+    return ("", None, "", "unknown")
+
+
+def _find_previous_balance_for_txn(
+    db: Database,
+    account: dict[str, Any] | None,
+    target_epoch: int | None,
+    exclude_txn_id: int | None = None,
+) -> tuple[float | None, str, int | None]:
+    """Find the chronologically preceding balance snapshot strictly earlier than target_epoch.
+
+    Returns (prev_balance, prev_ts_utc_iso, prev_epoch). Never compares against a future txn!
+    """
+    if not account or target_epoch is None:
+        return (None, "", None)
+
+    acct_id = int(account["id"])
+    with db.read() as conn:
+        rows = conn.execute(
+            """
+            SELECT t.id, t.txn_date, t.txn_time, t.txn_ts, t.available_balance, e.received_at
+            FROM transactions t
+            LEFT JOIN email_logs e ON e.id = t.raw_email_id
+            WHERE t.account_id = ? AND t.available_balance IS NOT NULL
+            ORDER BY t.id DESC
+            LIMIT 200
+            """,
+            (acct_id,),
+        ).fetchall()
+
+    best_bal: float | None = None
+    best_iso = ""
+    best_ep: int | None = None
+    for r in rows:
+        if exclude_txn_id is not None and int(r["id"]) == int(exclude_txn_id):
+            continue
+        ts_raw = (r["txn_ts"] or "").strip() or (r["received_at"] or "").strip()
+        ep: int | None = None
+        iso_str = ""
+        if ts_raw:
+            parsed = parse_iso_timestamp(ts_raw)
+            if parsed:
+                iso_str, ep = parsed
+        if ep is None and r["txn_date"]:
+            hhmm = (r["txn_time"] or "00:00").strip()[:5] or "00:00"
+            parsed = parse_iso_timestamp(f"{r['txn_date']}T{hhmm}:00")
+            if parsed:
+                iso_str, ep = parsed
+        if ep is None or ep >= target_epoch:
+            continue
+        if best_ep is None or ep > best_ep:
+            best_ep = ep
+            best_bal = float(r["available_balance"])
+            best_iso = iso_str
+
+    if best_bal is not None:
+        return (best_bal, best_iso, best_ep)
+
+    # Fallback to manually configured / stored account current_balance ONLY if strictly older in UTC epoch
+    acct_bal = account.get("current_balance")
+    acct_ts = (account.get("balance_updated_at") or "").strip()
+    if acct_bal is not None:
+        if not acct_ts:
+            return (float(acct_bal), "", None)
+        parsed = parse_iso_timestamp(acct_ts)
+        if parsed and parsed[1] < target_epoch:
+            return (float(acct_bal), parsed[0], parsed[1])
+    return (None, "", None)
+
+
+def _compute_balance_delta(account_type: str, direction: str, category_type: str, amount: float, transfer_kind: str = "") -> float:
+    """Compute signed delta to apply to accounts.current_balance (or credit card available limit).
+
+    - Credit card: credits, refunds, and bill_payments INCREASE available limit (+amount);
+      expense debits DECREASE available limit (-amount).
+    - Bank/wallet/investment: credits INCREASE balance (+amount); debits DECREASE balance (-amount).
+    """
+    amt = round(float(amount or 0.0), 2)
+    if amt <= 0:
+        return 0.0
+    if (account_type or "bank") == "credit_card":
+        if direction == "credit" or category_type == "bill_payment" or transfer_kind == "card_payment":
+            return amt
+        if direction == "debit" and category_type == "expense":
+            return -amt
+        return 0.0
+    return amt if direction == "credit" else -amt
+
+
+def _correlate_balance_and_update_account(
+    db: Database,
+    account: dict[str, Any],
+    txn: ParsedTransaction,
+    txn_ts_iso: str,
+    txn_epoch: int | None,
+    exclude_txn_id: int | None = None,
+    old_balance_delta: float | None = None,
+) -> dict[str, Any]:
+    """Verify direction ONLY via exact arithmetic balance match against the preceding timestamped snapshot.
+
+    - When email reports `available_balance`: sets `accounts.current_balance = available_balance`
+      only if this email's UTC epoch >= `balance_updated_at`.
+    - When email omits `available_balance`: applies signed delta (+credit / -debit, or +payment / -spend
+      for credit cards) to `accounts.current_balance` if known and chronologically >= `balance_updated_at`.
+      Subtracts `old_balance_delta` first when reprocessing so repeated runs are idempotent.
+    """
+    info: dict[str, Any] = {
+        "direction_corrected": False,
+        "balance_updated": False,
+        "match_type": "none",
+        "applied_delta": None,
+    }
+    acct_ts = (account.get("balance_updated_at") or "").strip()
+    acct_ep = parse_iso_timestamp(acct_ts)[1] if acct_ts else None
+    is_latest = (acct_ep is None) or (txn_epoch is not None and txn_epoch >= acct_ep)
+    avail = txn.available_balance
+
+    if avail is None:
+        # No balance printed in email -> apply signed delta if account has a tracked balance/available limit
+        cur_bal = account.get("current_balance")
+        if cur_bal is None:
+            return info
+        new_delta = _compute_balance_delta(
+            account.get("account_type") or "bank",
+            txn.direction,
+            txn.category_type,
+            txn.amount,
+        )
+        prev_delta = float(old_balance_delta) if old_balance_delta is not None else 0.0
+        # If reprocessing an already-delta-applied row, apply only the net difference
+        if old_balance_delta is not None:
+            net_change = round(new_delta - prev_delta, 2)
+            if abs(net_change) > 0.001:
+                updated_bal = round(float(cur_bal) + net_change, 2)
+                with db.write() as conn:
+                    conn.execute(
+                        "UPDATE accounts SET current_balance = ? WHERE id = ?",
+                        (updated_bal, int(account["id"])),
+                    )
+                account["current_balance"] = updated_bal
+                info["balance_updated"] = True
+                info["applied_delta"] = new_delta
+                info["reason"] = f"Adjusted balance by {net_change:+.2f} -> {updated_bal:.2f}"
+            else:
+                info["applied_delta"] = new_delta
+            return info
+        if is_latest and abs(new_delta) > 0.001:
+            updated_bal = round(float(cur_bal) + new_delta, 2)
+            new_ts = txn_ts_iso if txn_ts_iso else utc_now()
+            with db.write() as conn:
+                conn.execute(
+                    "UPDATE accounts SET current_balance = ?, balance_updated_at = ? WHERE id = ?",
+                    (updated_bal, new_ts, int(account["id"])),
+                )
+            account["current_balance"] = updated_bal
+            account["balance_updated_at"] = new_ts
+            info["balance_updated"] = True
+            info["applied_delta"] = new_delta
+            label = "available limit" if (account.get("account_type") or "bank") == "credit_card" else "balance"
+            info["reason"] = f"Updated {label} by {new_delta:+.2f} -> {updated_bal:.2f}"
+        return info
+
+    prev_bal, prev_iso, _prev_ep = _find_previous_balance_for_txn(
+        db, account, txn_epoch, exclude_txn_id=exclude_txn_id
+    )
+
+    if prev_bal is not None and (account.get("account_type") or "bank") != "credit_card":
+        prev_f = float(prev_bal)
+        avail_f = float(avail)
+        amt_f = float(txn.amount)
+        info["previous_balance"] = round(prev_f, 2)
+        info["previous_balance_at"] = prev_iso
+        info["available_balance"] = round(avail_f, 2)
+
+        if abs((prev_f - amt_f) - avail_f) <= 1.0:
+            info["match_type"] = "exact_debit_match"
+            if txn.direction == "credit":
+                txn.direction = "debit"
+                if txn.category_type == "income":
+                    txn.category_type = "expense"
+                    txn.category = guess_category(txn.merchant, "expense")
+                info["direction_corrected"] = True
+                info["reason"] = f"Exact debit match: {prev_f:.2f} - {amt_f:.2f} = {avail_f:.2f}"
+                logger.info("balance_direction_fix acct=%s %s", account.get("name"), info["reason"])
+        elif abs((prev_f + amt_f) - avail_f) <= 1.0:
+            info["match_type"] = "exact_credit_match"
+            if txn.direction == "debit":
+                txn.direction = "credit"
+                if txn.category_type == "expense":
+                    txn.category_type = "income"
+                    txn.category = guess_category(txn.merchant, "income")
+                info["direction_corrected"] = True
+                info["reason"] = f"Exact credit match: {prev_f:.2f} + {amt_f:.2f} = {avail_f:.2f}"
+                logger.info("balance_direction_fix acct=%s %s", account.get("name"), info["reason"])
+        elif abs(avail_f - prev_f) > 0.01:
+            # Do NOT blindly flip direction when the math doesn't match (could be missing/out-of-order txn)
+            info["match_type"] = "mismatch"
+            info["reason"] = f"Balance delta mismatch ({prev_f:.2f} ± {amt_f:.2f} != {avail_f:.2f}); kept {txn.direction}"
+            logger.info("balance_mismatch acct=%s %s", account.get("name"), info["reason"])
+
+    # Update account's latest current_balance strictly by UTC epoch
+    if is_latest:
+        new_ts = txn_ts_iso if txn_ts_iso else utc_now()
+        with db.write() as conn:
+            conn.execute(
+                "UPDATE accounts SET current_balance = ?, balance_updated_at = ? WHERE id = ?",
+                (round(float(avail), 2), new_ts, int(account["id"])),
+            )
+        account["current_balance"] = round(float(avail), 2)
+        account["balance_updated_at"] = new_ts
+        info["balance_updated"] = True
+    return info
+
+
 def process_email_message(
     db: Database,
     settings: Settings,
@@ -245,6 +585,7 @@ def process_email_message(
     fallback_date = received_at[:10] if received_at else None
     clean_body = strip_html(body)
     body_preview = clean_body[:2500]
+    raw_body_store = clean_body[:16000]
     msg_id = message_id.strip() or hashlib.sha256(
         f"{sender}|{subject}|{received_at}|{clean_body[:200]}".encode("utf-8")
     ).hexdigest()
@@ -277,7 +618,13 @@ def process_email_message(
                 )
                 return {"status": "duplicate", "email_log_id": dup["id"], "previous_status": dup["status"]}
 
+    # Template fingerprint + similarity lookup prioritizes the best-matching learned regex rule
+    matched_template, template_similarity = find_best_template(db, sender, subject, clean_body)
     learned_rules = load_enabled_rules(db)
+    if matched_template and matched_template.get("regex_rule_id"):
+        pref_id = int(matched_template["regex_rule_id"])
+        learned_rules.sort(key=lambda r: 0 if int(r["id"]) == pref_id else 1)
+
     result: ParseResult = parse_email_regex(
         sender,
         subject,
@@ -290,6 +637,39 @@ def process_email_message(
     active_model = db.get_setting("openrouter_model", "").strip() or settings.openrouter_model
     today_str = local_today()
 
+    # Sender-specific few-shot examples & account balance context for LLM/Judge
+    eff_owner_type = owner_type or (mailbox["owner_type"] if mailbox else "personal")
+    eff_owner_user_id = (
+        None
+        if eff_owner_type == "joint"
+        else (owner_user_id if owner_user_id is not None else (mailbox.get("owner_user_id") if mailbox else None))
+    )
+    few_shot_examples = find_matching_examples(db, sender, subject)
+    example_matched_id: int | None = int(few_shot_examples[0]["id"]) if few_shot_examples else None
+    hint_acct_id = _extract_account_id(f"{subject}\n{clean_body}")
+    hint_avail_bal = extract_available_balance(f"{subject}\n{clean_body}")
+    hint_amt_m = AMT_RE.search(f"{subject}\n{clean_body}")
+    hint_amt = parse_amount(hint_amt_m.group(1)) if hint_amt_m else None
+    if result.transaction is not None and result.transaction.amount:
+        hint_amt = result.transaction.amount
+    candidate_acct = _find_candidate_account(db, mailbox, hint_acct_id, eff_owner_type, eff_owner_user_id)
+    hint_ts_iso, hint_ep, _, hint_ts_src = _resolve_txn_timestamp(
+        (result.transaction.txn_date if result.transaction else (fallback_date or "")),
+        clean_body,
+        received_at,
+    )
+    prev_bal_ctx, prev_iso_ctx, _ = _find_previous_balance_for_txn(db, candidate_acct, hint_ep)
+    account_context = format_account_context(
+        candidate_acct,
+        email_amount=hint_amt,
+        email_available_balance=hint_avail_bal,
+        prev_balance_override=prev_bal_ctx,
+        prev_balance_label=prev_iso_ctx,
+        use_account_balance=False,
+    )
+    if hint_ts_iso:
+        account_context = (f"{account_context}\n" if account_context else "") + f"Email/transaction timestamp (UTC): {hint_ts_iso} ({hint_ts_src})"
+
     judge_verdict = ""
     judge_reason = ""
     judge_suggested_regex = ""
@@ -297,14 +677,26 @@ def process_email_message(
     judge_tokens = 0
     judge_date = ""
     learned_rule_info: dict[str, Any] | None = None
+    needs_review = 0
+    review_reason = ""
 
     # Path A: Regex missed -> LLM fallback + auto-synthesize reusable regex rule
     llm_fallback_on = db.get_setting("llm_fallback_enabled", "1").strip() not in ("0", "false", "no")
     if result.kind == "unknown" and use_llm_fallback and llm_fallback_on and settings.openrouter_api_key:
         llm_res = parse_email_with_openrouter(
-            sender, subject, clean_body, settings, fallback_date=fallback_date, model_override=active_model
+            sender,
+            subject,
+            clean_body,
+            settings,
+            fallback_date=fallback_date,
+            model_override=active_model,
+            few_shot_examples=few_shot_examples,
+            account_context=account_context,
         )
         result = llm_res
+        if not few_shot_examples and result.kind in ("transaction", "bill", "unknown"):
+            needs_review = 1
+            review_reason = "no_few_shot_example"
         if learn_regex and not dry_run and result.kind in ("transaction", "bill"):
             cand_rule, synth_model, synth_tokens = synthesize_regex_rule_with_openrouter(
                 sender, subject, clean_body, result, settings, model_override=active_model
@@ -316,8 +708,10 @@ def process_email_message(
                 learned_rule_info = verify_and_save_learned_rule(
                     db, cand_rule, sender, subject, clean_body, fallback_date, settings.default_currency, result
                 )
+                if learned_rule_info:
+                    upsert_template_rule(db, sender, subject, clean_body, int(learned_rule_info["id"]), verdict="pass")
 
-    # Path B: Regex matched -> LLM-as-a-Judge (Week 1: 100%; after Week 1: seeded 10/day)
+    # Path B: Regex matched -> LLM-as-a-Judge (Month 1: 100%; after Month 1: seeded daily sample)
     elif (
         result.kind in ("transaction", "bill")
         and result.parse_method in ("regex", "learned_regex")
@@ -341,6 +735,8 @@ def process_email_message(
                 settings,
                 fallback_date=fallback_date,
                 model_override=active_model,
+                few_shot_examples=few_shot_examples,
+                account_context=account_context,
             )
             judge_verdict = j["verdict"]
             judge_reason = j["reason"] or reason_sched
@@ -353,18 +749,46 @@ def process_email_message(
                 judge_date = today_str
             if not dry_run and matched_rule_id:
                 record_rule_outcome(db, matched_rule_id, judge_verdict)
-            if judge_verdict == "fail" and j.get("corrected") is not None:
-                result = j["corrected"]
-                matched_rule_id = None
-                if learn_regex and not dry_run and result.kind in ("transaction", "bill"):
-                    cand_rule, _, synth_tokens = synthesize_regex_rule_with_openrouter(
-                        sender, subject, clean_body, result, settings, model_override=active_model
+            if not dry_run and judge_verdict == "pass":
+                upsert_template_rule(db, sender, subject, clean_body, matched_rule_id, verdict="pass")
+            elif judge_verdict == "fail":
+                if not dry_run and matched_template:
+                    record_template_outcome(db, int(matched_template["id"]), "fail")
+                # Relaunch with full LLM extraction if judge didn't already supply a valid corrected parse
+                if j.get("corrected") is not None:
+                    result = j["corrected"]
+                else:
+                    re_res = parse_email_with_openrouter(
+                        sender,
+                        subject,
+                        clean_body,
+                        settings,
+                        fallback_date=fallback_date,
+                        model_override=active_model,
+                        few_shot_examples=few_shot_examples,
+                        account_context=account_context,
                     )
-                    judge_tokens += synth_tokens
-                    if cand_rule:
-                        learned_rule_info = verify_and_save_learned_rule(
-                            db, cand_rule, sender, subject, clean_body, fallback_date, settings.default_currency, result
+                    judge_tokens += int(re_res.llm_tokens or 0)
+                    if re_res.kind in ("transaction", "bill", "skip"):
+                        result = re_res
+                if not few_shot_examples and result.kind in ("transaction", "bill"):
+                    needs_review = 1
+                    review_reason = "no_few_shot_example"
+                matched_rule_id = None
+                # Synthesize & test replacement regex rule (up to 2 attempts) and bind to this email template
+                if learn_regex and not dry_run and result.kind in ("transaction", "bill"):
+                    for _attempt in range(2):
+                        cand_rule, _, synth_tokens = synthesize_regex_rule_with_openrouter(
+                            sender, subject, clean_body, result, settings, model_override=active_model
                         )
+                        judge_tokens += synth_tokens
+                        if cand_rule:
+                            learned_rule_info = verify_and_save_learned_rule(
+                                db, cand_rule, sender, subject, clean_body, fallback_date, settings.default_currency, result
+                            )
+                            if learned_rule_info:
+                                upsert_template_rule(db, sender, subject, clean_body, int(learned_rule_info["id"]), verdict="pass")
+                                break
         else:
             judge_verdict = "skipped"
             judge_reason = reason_sched
@@ -372,6 +796,10 @@ def process_email_message(
                 record_rule_outcome(db, matched_rule_id, "")
     elif not dry_run and matched_rule_id:
         record_rule_outcome(db, matched_rule_id, "")
+
+    if result.kind == "unknown" and not few_shot_examples:
+        needs_review = 1
+        review_reason = review_reason or "no_few_shot_example"
 
     parsed_payload: dict[str, Any] = {"kind": result.kind}
     if result.transaction:
@@ -421,20 +849,14 @@ def process_email_message(
 
     now = utc_now()
     mailbox_id = mailbox["id"] if mailbox else None
-    eff_owner_type = owner_type or (mailbox["owner_type"] if mailbox else "personal")
-    eff_owner_user_id = (
-        None
-        if eff_owner_type == "joint"
-        else (owner_user_id if owner_user_id is not None else (mailbox.get("owner_user_id") if mailbox else None))
-    )
 
     def _log_email(status: str, detail: str = "") -> int:
         with db.write() as conn:
             cur = conn.execute(
-                "INSERT OR IGNORE INTO email_logs(mailbox_id, message_id, imap_uid, sender, subject, body_preview, received_at, "
+                "INSERT OR IGNORE INTO email_logs(mailbox_id, message_id, imap_uid, sender, subject, body_preview, raw_body, received_at, "
                 "status, parse_method, matched_rule_id, parsed_json, llm_model, llm_tokens, "
-                "judge_verdict, judge_reason, judge_model, judge_tokens, judge_date, detail, created_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "judge_verdict, judge_reason, judge_model, judge_tokens, judge_date, needs_review, review_reason, example_matched_id, detail, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     mailbox_id,
                     msg_id,
@@ -442,6 +864,7 @@ def process_email_message(
                     sender[:160],
                     subject[:200],
                     body_preview,
+                    raw_body_store,
                     received_at,
                     status,
                     result.parse_method,
@@ -454,6 +877,9 @@ def process_email_message(
                     judge_model,
                     judge_tokens,
                     judge_date,
+                    needs_review,
+                    review_reason,
+                    example_matched_id,
                     detail[:300],
                     now,
                 ),
@@ -499,6 +925,17 @@ def process_email_message(
         account = _resolve_account_for_email(
             db, mailbox, t.account_identifier, t.institution, eff_owner_user_id, eff_owner_type, t.currency, hint_account_type=hint_type
         )
+        # Ensure available_balance is captured and resolve full UTC timestamp (body -> email Date header -> LLM)
+        if t.available_balance is None:
+            t.available_balance = extract_available_balance(clean_body)
+        txn_ts_iso, txn_epoch, txn_time_val, _ts_src = _resolve_txn_timestamp(
+            t.txn_date, clean_body, received_at, llm_time=t.txn_time or ""
+        )
+        t.txn_time = txn_time_val
+        bal_info = _correlate_balance_and_update_account(db, account, t, txn_ts_iso, txn_epoch)
+        parsed_payload["transaction"] = t.__dict__
+        parsed_json_str = json.dumps(parsed_payload, ensure_ascii=False)
+
         dedup_hash = compute_txn_dedup_hash(
             account["id"], t.txn_date, t.amount, t.direction, t.merchant, t.reference_id
         )
@@ -506,29 +943,28 @@ def process_email_message(
             exists = conn.execute("SELECT id FROM transactions WHERE dedup_hash = ?", (dedup_hash,)).fetchone()
         if exists:
             log_id = _log_email("duplicate", f"Matches transaction #{exists['id']}")
+            with db.write() as conn:
+                conn.execute("UPDATE email_logs SET linked_txn_id = ? WHERE id = ?", (int(exists["id"]), log_id))
             return {"status": "duplicate", "transaction_id": exists["id"], "email_log_id": log_id}
 
-        txn_time_val = t.txn_time or ""
-        if not txn_time_val and received_at:
-            rp = parse_iso_timestamp(received_at)
-            if rp:
-                from datetime import datetime as _dt
-                txn_time_val = _dt.fromtimestamp(rp[1], tz=get_local_tz()).strftime("%H:%M")
-
-        log_id = _log_email("parsed_txn", f"{t.merchant} {t.currency} {t.amount}")
+        log_detail = f"{t.merchant} {t.currency} {t.amount}"
+        if bal_info.get("reason"):
+            log_detail += f" [{bal_info.get('reason')}]"
+        log_id = _log_email("parsed_txn", log_detail)
         is_shared = 1 if account["owner_type"] == "joint" else 0
         split_mode = "joint_covered"
         with db.write() as conn:
             cur = conn.execute(
-                "INSERT INTO transactions(account_id, owner_user_id, txn_date, txn_time, amount, currency, "
+                "INSERT INTO transactions(account_id, owner_user_id, txn_date, txn_time, txn_ts, amount, currency, "
                 "direction, category_type, category, merchant, description, reference_id, dedup_hash, "
-                "is_shared, split_mode, home_share_pct, source, parse_method, raw_email_id, created_at, updated_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 100.0, 'email', ?, ?, ?, ?)",
+                "is_shared, split_mode, home_share_pct, source, parse_method, available_balance, balance_delta, raw_email_id, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 100.0, 'email', ?, ?, ?, ?, ?, ?)",
                 (
                     account["id"],
                     account["owner_user_id"],
                     t.txn_date,
                     txn_time_val,
+                    txn_ts_iso,
                     t.amount,
                     t.currency,
                     t.direction,
@@ -541,12 +977,15 @@ def process_email_message(
                     is_shared,
                     split_mode,
                     t.parse_method,
+                    t.available_balance,
+                    bal_info.get("applied_delta"),
                     log_id,
                     now,
                     now,
                 ),
             )
             txn_id = int(cur.lastrowid)
+            conn.execute("UPDATE email_logs SET linked_txn_id = ? WHERE id = ?", (txn_id, log_id))
 
         matched_bills = match_transaction_to_bills(db, txn_id, settings)
         transfer_hit = apply_counterparty_transfer_check(db, txn_id)
@@ -630,6 +1069,7 @@ def process_email_message(
             ),
         )
         bill_id = int(cur.lastrowid)
+        conn.execute("UPDATE email_logs SET linked_bill_id = ? WHERE id = ?", (bill_id, log_id))
 
         target_user = None
         if assigned_user_id:
@@ -693,6 +1133,7 @@ def process_email_message(
 def sync_mailbox(db: Database, settings: Settings, mailbox_id: int) -> dict[str, Any]:
     lock = _get_mailbox_lock(mailbox_id)
     if not lock.acquire(blocking=False):
+        logger.info("imap_sync_skipped mailbox_id=%d reason=busy", mailbox_id)
         return {"ok": True, "mailbox_id": mailbox_id, "skipped_busy": True}
     try:
         return _sync_mailbox_locked(db, settings, mailbox_id)
@@ -704,6 +1145,7 @@ def _sync_mailbox_locked(db: Database, settings: Settings, mailbox_id: int) -> d
     with db.read() as conn:
         row = conn.execute("SELECT * FROM mailboxes WHERE id = ?", (mailbox_id,)).fetchone()
     if not row:
+        logger.warning("imap_sync_failed mailbox_id=%d error=mailbox_not_found", mailbox_id)
         return {"ok": False, "error": "mailbox_not_found"}
     mailbox = dict(row)
 
@@ -714,9 +1156,10 @@ def _sync_mailbox_locked(db: Database, settings: Settings, mailbox_id: int) -> d
         password = mailbox.get("password_value") or ""
     if not password:
         err = f"Missing IMAP password (set env var {mailbox.get('password_env') or 'or mailbox password'})"
+        logger.warning("imap_sync_failed mailbox=%s(id=%d) error=%s", mailbox["label"], mailbox_id, err)
         with db.write() as conn:
             conn.execute("UPDATE mailboxes SET last_error = ? WHERE id = ?", (err, mailbox_id))
-        return {"ok": False, "error": err}
+        return {"ok": False, "mailbox_id": mailbox_id, "label": mailbox["label"], "error": err}
 
     summary: dict[str, Any] = {
         "ok": True,
@@ -748,6 +1191,15 @@ def _sync_mailbox_locked(db: Database, settings: Settings, mailbox_id: int) -> d
         if since_tok:
             search_parts.append(f"SINCE {since_tok}")
         criteria = " ".join(search_parts) if search_parts else "ALL"
+        logger.info(
+            "imap_sync_start mailbox=%s(id=%d) host=%s folder=%s last_uid=%d criteria=%r",
+            mailbox["label"],
+            mailbox_id,
+            mailbox["imap_host"],
+            mailbox["folder"] or "INBOX",
+            last_uid,
+            criteria,
+        )
         status, data = client.uid("search", None, criteria)
         if status != "OK" or not data or not data[0]:
             with db.write() as conn:
@@ -755,11 +1207,40 @@ def _sync_mailbox_locked(db: Database, settings: Settings, mailbox_id: int) -> d
                     "UPDATE mailboxes SET last_synced_at = ?, last_error = '' WHERE id = ?",
                     (utc_now(), mailbox_id),
                 )
+            logger.info(
+                "imap_sync_done mailbox=%s(id=%d) search_status=%s new_uids=0 last_uid=%d",
+                mailbox["label"],
+                mailbox_id,
+                status,
+                last_uid,
+            )
             return summary
 
-        uids = [int(u) for u in data[0].split() if u.isdigit() and int(u) > last_uid]
+        raw_uids = [int(u) for u in data[0].split() if u.isdigit()]
+        uids = [u for u in raw_uids if u > last_uid]
+        if not uids:
+            with db.write() as conn:
+                conn.execute(
+                    "UPDATE mailboxes SET last_synced_at = ?, last_error = '' WHERE id = ?",
+                    (utc_now(), mailbox_id),
+                )
+            logger.info(
+                "imap_sync_done mailbox=%s(id=%d) raw_uids=%d new_uids=0 last_uid=%d",
+                mailbox["label"],
+                mailbox_id,
+                len(raw_uids),
+                last_uid,
+            )
+            return summary
         # Cap per-sync batch so very large historic inboxes process smoothly
         uids = sorted(uids)[:100]
+        logger.info(
+            "imap_sync_uids mailbox=%s(id=%d) raw_uids=%d processing=%d",
+            mailbox["label"],
+            mailbox_id,
+            len(raw_uids),
+            len(uids),
+        )
         max_uid = last_uid
 
         for uid in uids:
@@ -794,6 +1275,12 @@ def _sync_mailbox_locked(db: Database, settings: Settings, mailbox_id: int) -> d
                     mailbox.get("body_filter") or "",
                     mailbox.get("filter_match") or "any",
                 ):
+                    logger.info(
+                        "email_parse mailbox=%s email_ts=%s subject=%r status=skipped reason=filter_mismatch",
+                        mailbox["label"],
+                        received_at or "-",
+                        subject[:160],
+                    )
                     summary["skipped"] += 1
                     continue
                 res = process_email_message(
@@ -824,6 +1311,19 @@ def _sync_mailbox_locked(db: Database, settings: Settings, mailbox_id: int) -> d
                 "UPDATE mailboxes SET last_uid = ?, last_synced_at = ?, last_error = '' WHERE id = ?",
                 (max_uid, utc_now(), mailbox_id),
             )
+        logger.info(
+            "imap_sync_done mailbox=%s(id=%d) fetched=%d parsed_txn=%d parsed_bill=%d "
+            "skipped=%d duplicate=%d failed=%d last_uid=%d",
+            mailbox["label"],
+            mailbox_id,
+            summary["fetched"],
+            summary["parsed_txn"],
+            summary["parsed_bill"],
+            summary["skipped"],
+            summary["duplicate"],
+            summary["failed"],
+            max_uid,
+        )
         return summary
     except Exception as exc:
         err = str(exc)[:300]
@@ -845,6 +1345,10 @@ def _sync_mailbox_locked(db: Database, settings: Settings, mailbox_id: int) -> d
 def sync_all_mailboxes(db: Database, settings: Settings) -> list[dict[str, Any]]:
     with db.read() as conn:
         rows = conn.execute("SELECT id FROM mailboxes WHERE enabled = 1 ORDER BY id ASC").fetchall()
+    if not rows:
+        logger.info("imap_sync_all count=0 reason=no_enabled_mailboxes")
+        return []
+    logger.info("imap_sync_all count=%d", len(rows))
     return [sync_mailbox(db, settings, int(r["id"])) for r in rows]
 
 
@@ -980,3 +1484,435 @@ def preview_mailbox_emails(
                 client.logout()
             except Exception:
                 pass
+
+
+def reprocess_email_log(
+    db: Database,
+    settings: Settings,
+    log_id: int,
+    fallback_owner_user_id: int | None = None,
+) -> dict[str, Any]:
+    """Re-run a logged email directly through the LLM using sender few-shot examples & balance context.
+
+    Updates the linked transaction in-place (preserving user notes/shares/splits) or inserts a new one.
+    """
+    with db.read() as conn:
+        log = conn.execute("SELECT * FROM email_logs WHERE id = ?", (int(log_id),)).fetchone()
+    if not log:
+        return {"ok": False, "error": "email_log_not_found"}
+    log_d = dict(log)
+    sender = log_d.get("sender") or ""
+    subject = log_d.get("subject") or ""
+    body_text = (log_d.get("raw_body") or log_d.get("body_preview") or "").strip()
+    if not body_text and not subject:
+        return {"ok": False, "error": "no_stored_email_body"}
+
+    received_at = log_d.get("received_at") or ""
+    fallback_date = received_at[:10] if received_at else None
+
+    mailbox = None
+    if log_d.get("mailbox_id"):
+        with db.read() as conn:
+            mb_row = conn.execute("SELECT * FROM mailboxes WHERE id = ?", (int(log_d["mailbox_id"]),)).fetchone()
+            mailbox = dict(mb_row) if mb_row else None
+
+    eff_owner_type = mailbox["owner_type"] if mailbox else "personal"
+    eff_owner_user_id = (
+        None
+        if eff_owner_type == "joint"
+        else (mailbox.get("owner_user_id") if mailbox else fallback_owner_user_id)
+    )
+
+    # Check if a transaction is already linked to this email log (either via linked_txn_id or raw_email_id)
+    existing_txn = None
+    with db.read() as conn:
+        if log_d.get("linked_txn_id"):
+            r = conn.execute("SELECT * FROM transactions WHERE id = ?", (int(log_d["linked_txn_id"]),)).fetchone()
+            existing_txn = dict(r) if r else None
+        if not existing_txn:
+            r = conn.execute("SELECT * FROM transactions WHERE raw_email_id = ? ORDER BY id DESC LIMIT 1", (int(log_id),)).fetchone()
+            existing_txn = dict(r) if r else None
+
+    few_shot_examples = find_matching_examples(db, sender, subject)
+    example_matched_id: int | None = int(few_shot_examples[0]["id"]) if few_shot_examples else None
+    hint_acct_id = _extract_account_id(f"{subject}\n{body_text}")
+    hint_avail_bal = extract_available_balance(f"{subject}\n{body_text}")
+    hint_amt_m = AMT_RE.search(f"{subject}\n{body_text}")
+    hint_amt = parse_amount(hint_amt_m.group(1)) if hint_amt_m else (float(existing_txn["amount"]) if existing_txn else None)
+    candidate_acct = None
+    if existing_txn:
+        with db.read() as conn:
+            ar = conn.execute("SELECT * FROM accounts WHERE id = ?", (int(existing_txn["account_id"]),)).fetchone()
+            candidate_acct = dict(ar) if ar else None
+    if not candidate_acct:
+        candidate_acct = _find_candidate_account(db, mailbox, hint_acct_id, eff_owner_type, eff_owner_user_id)
+    hint_ts_iso, hint_ep, _, hint_ts_src = _resolve_txn_timestamp(
+        (existing_txn["txn_date"] if existing_txn else (fallback_date or "")),
+        body_text,
+        received_at,
+    )
+    prev_bal_ctx, prev_iso_ctx, _ = _find_previous_balance_for_txn(
+        db,
+        candidate_acct,
+        hint_ep,
+        exclude_txn_id=int(existing_txn["id"]) if existing_txn else None,
+    )
+    account_context = format_account_context(
+        candidate_acct,
+        email_amount=hint_amt,
+        email_available_balance=hint_avail_bal,
+        prev_balance_override=prev_bal_ctx,
+        prev_balance_label=prev_iso_ctx,
+        use_account_balance=False,
+    )
+    if hint_ts_iso:
+        account_context = (f"{account_context}\n" if account_context else "") + f"Email/transaction timestamp (UTC): {hint_ts_iso} ({hint_ts_src})"
+
+    if not settings.openrouter_api_key:
+        return {"ok": False, "error": "llm_not_configured"}
+
+    active_model = db.get_setting("openrouter_model", "").strip() or settings.openrouter_model
+    result = parse_email_with_openrouter(
+        sender,
+        subject,
+        body_text,
+        settings,
+        fallback_date=fallback_date,
+        model_override=active_model,
+        few_shot_examples=few_shot_examples,
+        account_context=account_context,
+    )
+
+    now = utc_now()
+    needs_review = 0 if few_shot_examples else (1 if result.kind in ("transaction", "bill", "unknown") else 0)
+    review_reason = "" if needs_review == 0 else "no_few_shot_example"
+
+    parsed_payload: dict[str, Any] = {"kind": result.kind}
+    if result.transaction:
+        parsed_payload["transaction"] = result.transaction.__dict__
+    if result.bill:
+        parsed_payload["bill"] = result.bill.__dict__
+
+    if result.kind == "skip":
+        with db.write() as conn:
+            conn.execute(
+                "UPDATE email_logs SET status = 'skipped', parse_method = 'llm', parsed_json = ?, "
+                "llm_model = ?, llm_tokens = llm_tokens + ?, example_matched_id = ?, needs_review = 0, "
+                "review_reason = '', detail = ? WHERE id = ?",
+                (
+                    json.dumps(parsed_payload, ensure_ascii=False)[:4000],
+                    result.llm_model,
+                    result.llm_tokens,
+                    example_matched_id,
+                    f"Reprocessed (LLM skip): {result.reason}"[:300],
+                    int(log_id),
+                ),
+            )
+        return {"ok": True, "status": "skipped", "reason": result.reason, "example_matched_id": example_matched_id}
+
+    if result.kind == "unknown" or (not result.transaction and not result.bill):
+        with db.write() as conn:
+            conn.execute(
+                "UPDATE email_logs SET status = 'failed', parse_method = 'llm', parsed_json = ?, "
+                "llm_model = ?, llm_tokens = llm_tokens + ?, example_matched_id = ?, needs_review = 1, "
+                "review_reason = ?, detail = ? WHERE id = ?",
+                (
+                    json.dumps(parsed_payload, ensure_ascii=False)[:4000],
+                    result.llm_model,
+                    result.llm_tokens,
+                    example_matched_id,
+                    review_reason or "llm_failed",
+                    f"Reprocess failed: {result.reason}"[:300],
+                    int(log_id),
+                ),
+            )
+        return {"ok": False, "error": result.reason or "llm_reprocess_failed", "needs_review": True}
+
+    if result.kind == "transaction" and result.transaction:
+        t = result.transaction
+        if t.available_balance is None:
+            t.available_balance = extract_available_balance(body_text)
+        low_txt = f"{subject} {body_text}".lower()
+        hint_type = (
+            "credit_card"
+            if "credit card" in low_txt or "card ending" in low_txt
+            else ("investment" if t.category_type == "investment" else "bank")
+        )
+        account = _resolve_account_for_email(
+            db, mailbox, t.account_identifier, t.institution, eff_owner_user_id, eff_owner_type, t.currency, hint_account_type=hint_type
+        )
+        txn_ts_iso, txn_epoch, txn_time_val, _ts_src = _resolve_txn_timestamp(
+            t.txn_date, body_text, received_at, llm_time=t.txn_time or ""
+        )
+        t.txn_time = txn_time_val
+
+        bal_info = _correlate_balance_and_update_account(
+            db,
+            account,
+            t,
+            txn_ts_iso,
+            txn_epoch,
+            exclude_txn_id=int(existing_txn["id"]) if existing_txn else None,
+            old_balance_delta=existing_txn.get("balance_delta") if existing_txn else None,
+        )
+        parsed_payload["transaction"] = t.__dict__
+        parsed_json_str = json.dumps(parsed_payload, ensure_ascii=False)
+
+        action = "updated"
+        if existing_txn:
+            txn_id = int(existing_txn["id"])
+            with db.write() as conn:
+                conn.execute(
+                    "UPDATE transactions SET account_id = ?, owner_user_id = ?, txn_date = ?, txn_time = ?, txn_ts = ?, "
+                    "amount = ?, currency = ?, direction = ?, category_type = ?, category = ?, merchant = ?, "
+                    "description = ?, reference_id = ?, available_balance = ?, balance_delta = ?, parse_method = 'llm', "
+                    "transfer_pair_id = CASE WHEN ? = 'self_transfer' THEN transfer_pair_id ELSE NULL END, "
+                    "transfer_kind = CASE WHEN ? = 'self_transfer' THEN transfer_kind ELSE '' END, "
+                    "updated_at = ? WHERE id = ?",
+                    (
+                        account["id"],
+                        account["owner_user_id"],
+                        t.txn_date,
+                        txn_time_val,
+                        txn_ts_iso,
+                        t.amount,
+                        t.currency,
+                        t.direction,
+                        t.category_type,
+                        t.category,
+                        t.merchant,
+                        t.description,
+                        t.reference_id,
+                        t.available_balance,
+                        bal_info.get("applied_delta"),
+                        t.category_type,
+                        t.category_type,
+                        now,
+                        txn_id,
+                    ),
+                )
+        else:
+            action = "created"
+            dedup_hash = compute_txn_dedup_hash(
+                account["id"], t.txn_date, t.amount, t.direction, t.merchant, t.reference_id
+            )
+            is_shared = 1 if account["owner_type"] == "joint" else 0
+            with db.write() as conn:
+                dup = conn.execute("SELECT id FROM transactions WHERE dedup_hash = ?", (dedup_hash,)).fetchone()
+                if dup:
+                    txn_id = int(dup["id"])
+                    action = "linked_existing"
+                else:
+                    txn_id = int(
+                        conn.execute(
+                            "INSERT INTO transactions(account_id, owner_user_id, txn_date, txn_time, txn_ts, amount, currency, "
+                            "direction, category_type, category, merchant, description, reference_id, dedup_hash, "
+                            "is_shared, split_mode, home_share_pct, source, parse_method, available_balance, balance_delta, raw_email_id, created_at, updated_at) "
+                            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'joint_covered', 100.0, 'email', 'llm', ?, ?, ?, ?, ?)",
+                            (
+                                account["id"],
+                                account["owner_user_id"],
+                                t.txn_date,
+                                txn_time_val,
+                                txn_ts_iso,
+                                t.amount,
+                                t.currency,
+                                t.direction,
+                                t.category_type,
+                                t.category,
+                                t.merchant,
+                                t.description,
+                                t.reference_id,
+                                dedup_hash,
+                                is_shared,
+                                t.available_balance,
+                                bal_info.get("applied_delta"),
+                                int(log_id),
+                                now,
+                                now,
+                            ),
+                        ).lastrowid
+                    )
+
+        detail = f"Reprocessed ({action}): {t.direction} {t.category_type} {t.currency} {t.amount} @ {t.merchant}"
+        if bal_info.get("reason"):
+            detail += f" [{bal_info.get('reason')}]"
+        with db.write() as conn:
+            conn.execute(
+                "UPDATE email_logs SET status = 'parsed_txn', parse_method = 'llm', parsed_json = ?, "
+                "llm_model = ?, llm_tokens = llm_tokens + ?, example_matched_id = ?, needs_review = ?, "
+                "review_reason = ?, linked_txn_id = ?, detail = ? WHERE id = ?",
+                (
+                    parsed_json_str[:4000],
+                    result.llm_model,
+                    result.llm_tokens,
+                    example_matched_id,
+                    needs_review,
+                    review_reason,
+                    txn_id,
+                    detail[:300],
+                    int(log_id),
+                ),
+            )
+        match_transaction_to_bills(db, txn_id, settings)
+        apply_counterparty_transfer_check(db, txn_id)
+        reconcile_internal_transfers(db)
+        return {
+            "ok": True,
+            "status": "parsed_txn",
+            "action": action,
+            "transaction_id": txn_id,
+            "example_matched_id": example_matched_id,
+            "needs_review": bool(needs_review),
+            "balance_info": bal_info,
+            "parsed": parsed_payload,
+        }
+
+    # Bill path
+    assert result.bill is not None
+    b = result.bill
+    account = _resolve_account_for_email(
+        db,
+        mailbox,
+        b.account_identifier,
+        b.biller_name,
+        eff_owner_user_id,
+        eff_owner_type,
+        b.currency,
+        hint_account_type="credit_card" if b.bill_type == "credit_card" else "bank",
+    )
+    with db.write() as conn:
+        if log_d.get("linked_bill_id"):
+            bill_id = int(log_d["linked_bill_id"])
+            conn.execute(
+                "UPDATE bills SET biller_name = ?, bill_type = ?, account_identifier = ?, total_amount_due = ?, "
+                "minimum_amount_due = ?, due_date = ?, currency = ?, parse_method = 'llm', updated_at = ? WHERE id = ?",
+                (b.biller_name, b.bill_type, b.account_identifier, b.total_amount_due, b.minimum_amount_due, b.due_date, b.currency, now, bill_id),
+            )
+        else:
+            dhash = compute_bill_dedup_hash(b.biller_name, b.account_identifier, b.due_date, b.total_amount_due)
+            existing_b = conn.execute("SELECT id FROM bills WHERE dedup_hash = ?", (dhash,)).fetchone()
+            if existing_b:
+                bill_id = int(existing_b["id"])
+            else:
+                bill_id = int(
+                    conn.execute(
+                        "INSERT INTO bills(account_id, biller_name, bill_type, account_identifier, statement_key, "
+                        "total_amount_due, minimum_amount_due, paid_amount, currency, due_date, assigned_to_user_id, "
+                        "is_shared, status, source, parse_method, dedup_hash, raw_email_id, created_at, updated_at) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, 0.0, ?, ?, ?, ?, 'pending', 'email', 'llm', ?, ?, ?, ?)",
+                        (
+                            account["id"], b.biller_name, b.bill_type, b.account_identifier, b.statement_key,
+                            b.total_amount_due, b.minimum_amount_due, b.currency, b.due_date,
+                            account["owner_user_id"], 1 if account["owner_type"] == "joint" else 0,
+                            dhash, int(log_id), now, now,
+                        ),
+                    ).lastrowid
+                )
+        conn.execute(
+            "UPDATE email_logs SET status = 'parsed_bill', parse_method = 'llm', parsed_json = ?, "
+            "llm_model = ?, llm_tokens = llm_tokens + ?, example_matched_id = ?, needs_review = ?, "
+            "review_reason = ?, linked_bill_id = ?, detail = ? WHERE id = ?",
+            (
+                json.dumps(parsed_payload, ensure_ascii=False)[:4000],
+                result.llm_model,
+                result.llm_tokens,
+                example_matched_id,
+                needs_review,
+                review_reason,
+                bill_id,
+                f"Reprocessed bill: {b.biller_name} {b.currency} {b.total_amount_due}"[:300],
+                int(log_id),
+            ),
+        )
+    return {"ok": True, "status": "parsed_bill", "bill_id": bill_id, "parsed": parsed_payload, "needs_review": bool(needs_review)}
+
+
+def apply_admin_review_to_email_log(
+    db: Database,
+    settings: Settings,
+    log_id: int,
+    expected_json: Any,
+    apply_to_ledger: bool = True,
+    save_as_example: bool = False,
+    example_name: str = "",
+    subject_pattern: str = "",
+    processing_context: str = "",
+) -> dict[str, Any]:
+    """Save admin-corrected JSON for an email log, optionally update transaction & create a few-shot example."""
+    with db.read() as conn:
+        log = conn.execute("SELECT * FROM email_logs WHERE id = ?", (int(log_id),)).fetchone()
+    if not log:
+        raise LookupError("email_log_not_found")
+    log_d = dict(log)
+    normalized = validate_and_normalize_example_json(expected_json)
+    now = utc_now()
+    saved_example = None
+    updated_txn_id: int | None = None
+
+    if save_as_example:
+        sample_email = f"Subject: {log_d.get('subject') or ''}\nFrom: {log_d.get('sender') or ''}\n\n{(log_d.get('raw_body') or log_d.get('body_preview') or '').strip()}"
+        saved_example = upsert_example(
+            db,
+            sender_email=log_d.get("sender") or "",
+            sample_email=sample_email,
+            expected_json=normalized,
+            name=example_name or f"Admin: {(log_d.get('subject') or '')[:48]}",
+            subject_pattern=subject_pattern,
+            processing_context=processing_context,
+            source="admin_review",
+        )
+
+    if apply_to_ledger and normalized["kind"] == "transaction":
+        t = normalized["transaction"]
+        with db.read() as conn:
+            existing_txn = None
+            if log_d.get("linked_txn_id"):
+                r = conn.execute("SELECT * FROM transactions WHERE id = ?", (int(log_d["linked_txn_id"]),)).fetchone()
+                existing_txn = dict(r) if r else None
+            if not existing_txn:
+                r = conn.execute("SELECT * FROM transactions WHERE raw_email_id = ? ORDER BY id DESC LIMIT 1", (int(log_id),)).fetchone()
+                existing_txn = dict(r) if r else None
+        if existing_txn:
+            updated_txn_id = int(existing_txn["id"])
+            with db.write() as conn:
+                conn.execute(
+                    "UPDATE transactions SET txn_date = ?, txn_time = ?, amount = ?, currency = ?, "
+                    "direction = ?, category_type = ?, category = ?, merchant = ?, description = ?, "
+                    "reference_id = ?, "
+                    "transfer_pair_id = CASE WHEN ? = 'self_transfer' THEN transfer_pair_id ELSE NULL END, "
+                    "transfer_kind = CASE WHEN ? = 'self_transfer' THEN transfer_kind ELSE '' END, "
+                    "updated_at = ? WHERE id = ?",
+                    (
+                        t["txn_date"], t["txn_time"], t["amount"], t["currency"],
+                        t["direction"], t["category_type"], t["category"], t["merchant"],
+                        t["description"], t["reference_id"], t["category_type"], t["category_type"],
+                        now, updated_txn_id,
+                    ),
+                )
+                if t.get("available_balance") is not None:
+                    conn.execute(
+                        "UPDATE accounts SET current_balance = ?, balance_updated_at = ? WHERE id = ?",
+                        (float(t["available_balance"]), f"{t['txn_date']}T{t['txn_time'] or '00:00'}:00", int(existing_txn["account_id"])),
+                    )
+
+    with db.write() as conn:
+        conn.execute(
+            "UPDATE email_logs SET parsed_json = ?, needs_review = 0, review_reason = '', "
+            "example_matched_id = COALESCE(?, example_matched_id), linked_txn_id = COALESCE(?, linked_txn_id), "
+            "detail = ? WHERE id = ?",
+            (
+                json.dumps(normalized, ensure_ascii=False)[:4000],
+                int(saved_example["id"]) if saved_example else None,
+                updated_txn_id,
+                f"Admin reviewed{' + saved example' if saved_example else ''}"[:300],
+                int(log_id),
+            ),
+        )
+    return {
+        "ok": True,
+        "email_log_id": int(log_id),
+        "updated_transaction_id": updated_txn_id,
+        "saved_example": saved_example,
+        "normalized": normalized,
+    }

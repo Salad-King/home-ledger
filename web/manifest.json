@@ -1,6 +1,6 @@
 {
-  "name": "HearthLedger",
-  "short_name": "HearthLedger",
+  "name": "HomeLedger",
+  "short_name": "HomeLedger",
   "description": "Self-hosted email-first family expense, investment, and bill reminder tracker",
   "start_url": "/",
   "display": "standalone",

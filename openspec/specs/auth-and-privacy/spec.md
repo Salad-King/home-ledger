@@ -41,6 +41,14 @@ The system SHALL expose all accounts, transactions, and stories marked as `joint
 - **WHEN** either household member queries `GET /api/accounts`, `GET /api/transactions`, or `GET /api/dashboard`
 - **THEN** the joint account and its transactions are visible to both users
 
+### Requirement: Admin-Only Sync and Settings Access
+Only users with `role = 'admin'` SHALL see **Sync & Settings** and **Sync**, and only admins SHALL access `/api/settings/llm*`, `/api/mailboxes*`, `/api/judge/*`, `/api/regex-rules*`, `/api/email-logs`, `/api/sync`, `/api/ingest/email`, `/api/profile/notifications`, and `POST /api/users`. Admins SHALL view and manage all users' mailboxes, email logs, and alert channels. Non-admins SHALL receive HTTP `403`.
+
+#### Scenario: Non-admin member blocked from Sync & Settings API
+- **GIVEN** User 2 has `role = 'member'`
+- **WHEN** User 2 requests `GET /api/mailboxes`, `GET /api/email-logs`, `POST /api/sync`, `POST /api/settings/llm`, or `POST /api/profile/notifications`
+- **THEN** the server responds with HTTP `403` and the UI hides **Sync & Settings** and **Sync**
+
 ### Requirement: Persistent Secret Key Fallback
 The system SHALL read `SECRET_KEY` from the environment when provided, or generate and persist a random 32-byte hex key at `<data_dir>/.secret_key` with mode `0600` so sessions survive container restarts.
 
