@@ -21,14 +21,12 @@ from .examples import (
     upsert_example,
     validate_and_normalize_example_json,
 )
-from .judge import (
+from .rules import (
     load_enabled_rules,
-    record_rule_outcome,
-    should_run_judge,
+    record_rule_hit,
     verify_and_save_learned_rule,
 )
 from .llm import (
-    judge_parse_with_openrouter,
     parse_email_with_openrouter,
     synthesize_regex_rule_with_openrouter,
 )
@@ -519,7 +517,7 @@ def _correlate_balance_and_update_account(
             info["match_type"] = "exact_debit_match"
             if txn.direction == "credit":
                 txn.direction = "debit"
-                if txn.category_type == "income":
+                if txn.category_type in ("income", "credit"):
                     txn.category_type = "expense"
                     txn.category = guess_category(txn.merchant, "expense")
                 info["direction_corrected"] = True
@@ -530,8 +528,8 @@ def _correlate_balance_and_update_account(
             if txn.direction == "debit":
                 txn.direction = "credit"
                 if txn.category_type == "expense":
-                    txn.category_type = "income"
-                    txn.category = guess_category(txn.merchant, "income")
+                    txn.category_type = "credit"
+                    txn.category = "Credit"
                 info["direction_corrected"] = True
                 info["reason"] = f"Exact credit match: {prev_f:.2f} + {amt_f:.2f} = {avail_f:.2f}"
                 logger.info("balance_direction_fix acct=%s %s", account.get("name"), info["reason"])
@@ -569,18 +567,14 @@ def process_email_message(
     owner_user_id: int | None = None,
     dry_run: bool = False,
     use_llm_fallback: bool = True,
-    run_judge: bool | None = None,
     learn_regex: bool = True,
 ) -> dict[str, Any]:
     """Run full ingestion pipeline:
 
     1. Deduplicate by Message-ID.
     2. Try learned regex rules (from `regex_rules`) then built-in regex templates.
-    3. If regex misses and OpenRouter is configured, fall back to LLM AND ask LLM to
+    3. If regex misses and LLM fallback is configured, fall back to LLM AND ask LLM to
        synthesize a reusable verified Python regex rule for future emails.
-    4. If regex matched, run LLM-as-a-Judge according to the Week 1 (100%) -> Day 7+
-       (seeded random 10/day) schedule; on judge FAIL, apply corrected parse and
-       synthesize a corrected regex rule.
     """
     fallback_date = received_at[:10] if received_at else None
     clean_body = strip_html(body)
@@ -635,9 +629,8 @@ def process_email_message(
     )
     matched_rule_id: int | None = result.extra.get("matched_rule_id")
     active_model = db.get_setting("openrouter_model", "").strip() or settings.openrouter_model
-    today_str = local_today()
 
-    # Sender-specific few-shot examples & account balance context for LLM/Judge
+    # Sender-specific few-shot examples & account balance context for LLM
     eff_owner_type = owner_type or (mailbox["owner_type"] if mailbox else "personal")
     eff_owner_user_id = (
         None
@@ -670,12 +663,6 @@ def process_email_message(
     if hint_ts_iso:
         account_context = (f"{account_context}\n" if account_context else "") + f"Email/transaction timestamp (UTC): {hint_ts_iso} ({hint_ts_src})"
 
-    judge_verdict = ""
-    judge_reason = ""
-    judge_suggested_regex = ""
-    judge_model = ""
-    judge_tokens = 0
-    judge_date = ""
     learned_rule_info: dict[str, Any] | None = None
     needs_review = 0
     review_reason = ""
@@ -711,91 +698,9 @@ def process_email_message(
                 if learned_rule_info:
                     upsert_template_rule(db, sender, subject, clean_body, int(learned_rule_info["id"]), verdict="pass")
 
-    # Path B: Regex matched -> LLM-as-a-Judge (Month 1: 100%; after Month 1: seeded daily sample)
-    elif (
-        result.kind in ("transaction", "bill")
-        and result.parse_method in ("regex", "learned_regex")
-        and settings.openrouter_api_key
-    ):
-        do_judge = False
-        reason_sched = ""
-        if run_judge is True:
-            do_judge, reason_sched = True, "forced_preview"
-        elif run_judge is None and not dry_run:
-            do_judge, reason_sched = should_run_judge(db, msg_id, today_str=today_str)
-        else:
-            reason_sched = "skipped_preview"
-
-        if do_judge:
-            j = judge_parse_with_openrouter(
-                sender,
-                subject,
-                clean_body,
-                result,
-                settings,
-                fallback_date=fallback_date,
-                model_override=active_model,
-                few_shot_examples=few_shot_examples,
-                account_context=account_context,
-            )
-            judge_verdict = j["verdict"]
-            judge_reason = j["reason"] or reason_sched
-            judge_suggested_regex = j.get("suggested_regex_update") or ""
-            if judge_suggested_regex and judge_verdict == "fail":
-                judge_reason = f"{judge_reason} | Regex update: {judge_suggested_regex}"[:240]
-            judge_model = j["llm_model"]
-            judge_tokens = int(j["llm_tokens"] or 0)
-            if judge_verdict in ("pass", "fail"):
-                judge_date = today_str
-            if not dry_run and matched_rule_id:
-                record_rule_outcome(db, matched_rule_id, judge_verdict)
-            if not dry_run and judge_verdict == "pass":
-                upsert_template_rule(db, sender, subject, clean_body, matched_rule_id, verdict="pass")
-            elif judge_verdict == "fail":
-                if not dry_run and matched_template:
-                    record_template_outcome(db, int(matched_template["id"]), "fail")
-                # Relaunch with full LLM extraction if judge didn't already supply a valid corrected parse
-                if j.get("corrected") is not None:
-                    result = j["corrected"]
-                else:
-                    re_res = parse_email_with_openrouter(
-                        sender,
-                        subject,
-                        clean_body,
-                        settings,
-                        fallback_date=fallback_date,
-                        model_override=active_model,
-                        few_shot_examples=few_shot_examples,
-                        account_context=account_context,
-                    )
-                    judge_tokens += int(re_res.llm_tokens or 0)
-                    if re_res.kind in ("transaction", "bill", "skip"):
-                        result = re_res
-                if not few_shot_examples and result.kind in ("transaction", "bill"):
-                    needs_review = 1
-                    review_reason = "no_few_shot_example"
-                matched_rule_id = None
-                # Synthesize & test replacement regex rule (up to 2 attempts) and bind to this email template
-                if learn_regex and not dry_run and result.kind in ("transaction", "bill"):
-                    for _attempt in range(2):
-                        cand_rule, _, synth_tokens = synthesize_regex_rule_with_openrouter(
-                            sender, subject, clean_body, result, settings, model_override=active_model
-                        )
-                        judge_tokens += synth_tokens
-                        if cand_rule:
-                            learned_rule_info = verify_and_save_learned_rule(
-                                db, cand_rule, sender, subject, clean_body, fallback_date, settings.default_currency, result
-                            )
-                            if learned_rule_info:
-                                upsert_template_rule(db, sender, subject, clean_body, int(learned_rule_info["id"]), verdict="pass")
-                                break
-        else:
-            judge_verdict = "skipped"
-            judge_reason = reason_sched
-            if not dry_run and matched_rule_id:
-                record_rule_outcome(db, matched_rule_id, "")
+    # Path B: Regex matched -> record hit
     elif not dry_run and matched_rule_id:
-        record_rule_outcome(db, matched_rule_id, "")
+        record_rule_hit(db, matched_rule_id)
 
     if result.kind == "unknown" and not few_shot_examples:
         needs_review = 1
@@ -819,15 +724,6 @@ def process_email_message(
             "llm_tokens": result.llm_tokens,
             "reason": result.reason,
             "body_preview": body_preview,
-            "judge": {
-                "verdict": judge_verdict,
-                "reason": judge_reason,
-                "suggested_regex_update": judge_suggested_regex,
-                "model": judge_model,
-                "tokens": judge_tokens,
-            }
-            if judge_verdict
-            else None,
             "learned_rule": learned_rule_info,
         }
         if result.transaction:
@@ -835,15 +731,14 @@ def process_email_message(
         if result.bill:
             out["bill"] = result.bill.__dict__
         logger.info(
-            "email_parse_preview mailbox=%s email_ts=%s subject=%r kind=%s method=%s rule_id=%s judge=%s tokens=%s",
+            "email_parse_preview mailbox=%s email_ts=%s subject=%r kind=%s method=%s rule_id=%s tokens=%s",
             mailbox.get("label") if mailbox else (owner_type or "manual"),
             received_at or fallback_date or "unknown",
             subject[:160],
             result.kind,
             result.parse_method or "none",
             matched_rule_id or "-",
-            judge_verdict or "-",
-            (result.llm_tokens or 0) + (judge_tokens or 0),
+            result.llm_tokens or 0,
         )
         return out
 
@@ -855,8 +750,8 @@ def process_email_message(
             cur = conn.execute(
                 "INSERT OR IGNORE INTO email_logs(mailbox_id, message_id, imap_uid, sender, subject, body_preview, raw_body, received_at, "
                 "status, parse_method, matched_rule_id, parsed_json, llm_model, llm_tokens, "
-                "judge_verdict, judge_reason, judge_model, judge_tokens, judge_date, needs_review, review_reason, example_matched_id, detail, created_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "needs_review, review_reason, example_matched_id, detail, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     mailbox_id,
                     msg_id,
@@ -872,11 +767,6 @@ def process_email_message(
                     parsed_json_str[:4000],
                     result.llm_model,
                     result.llm_tokens,
-                    judge_verdict,
-                    judge_reason[:240],
-                    judge_model,
-                    judge_tokens,
-                    judge_date,
                     needs_review,
                     review_reason,
                     example_matched_id,
@@ -890,15 +780,14 @@ def process_email_message(
             else:
                 log_id = int(cur.lastrowid)
         logger.info(
-            "email_parse mailbox=%s email_ts=%s subject=%r status=%s method=%s rule_id=%s judge=%s tokens=%s detail=%r",
+            "email_parse mailbox=%s email_ts=%s subject=%r status=%s method=%s rule_id=%s tokens=%s detail=%r",
             mailbox.get("label") if mailbox else eff_owner_type,
             received_at or fallback_date or "unknown",
             subject[:160],
             status,
             result.parse_method or "none",
             matched_rule_id or "-",
-            judge_verdict or "-",
-            (result.llm_tokens or 0) + (judge_tokens or 0),
+            result.llm_tokens or 0,
             detail[:120],
         )
         return log_id
@@ -931,6 +820,10 @@ def process_email_message(
         txn_ts_iso, txn_epoch, txn_time_val, _ts_src = _resolve_txn_timestamp(
             t.txn_date, clean_body, received_at, llm_time=t.txn_time or ""
         )
+        if _ts_src == "email_header" and txn_epoch is not None:
+            from datetime import datetime as _dt
+
+            t.txn_date = _dt.fromtimestamp(txn_epoch, tz=get_local_tz()).strftime("%Y-%m-%d")
         t.txn_time = txn_time_val
         bal_info = _correlate_balance_and_update_account(db, account, t, txn_ts_iso, txn_epoch)
         parsed_payload["transaction"] = t.__dict__
@@ -1000,8 +893,6 @@ def process_email_message(
             "is_shared": bool(is_shared),
             "parse_method": result.parse_method,
             "matched_rule_id": matched_rule_id,
-            "judge_verdict": judge_verdict,
-            "judge_reason": judge_reason,
             "learned_rule": learned_rule_info,
             "matched_bills": matched_bills,
             "marked_transfer": bool(transfer_hit or any(txn_id in (p["debit_txn_id"], p["credit_txn_id"]) for p in transfer_pairs)),
@@ -1091,8 +982,6 @@ def process_email_message(
             "assigned_to_user_id": assigned_user_id,
             "parse_method": result.parse_method,
             "matched_rule_id": matched_rule_id,
-            "judge_verdict": judge_verdict,
-            "judge_reason": judge_reason,
             "learned_rule": learned_rule_info,
             "email_log_id": log_id,
         }
@@ -1123,8 +1012,6 @@ def process_email_message(
         "assigned_to_user_id": assigned_user_id,
         "parse_method": result.parse_method,
         "matched_rule_id": matched_rule_id,
-        "judge_verdict": judge_verdict,
-        "judge_reason": judge_reason,
         "learned_rule": learned_rule_info,
         "email_log_id": log_id,
     }
@@ -1370,7 +1257,6 @@ def preview_mailbox_emails(
     filter_match: str = "any",
     limit: int = 5,
     use_llm_fallback: bool = False,
-    run_judge: bool = False,
     max_scan: int = 150,
 ) -> dict[str, Any]:
     """Fetch up to `limit` (default 5) recent emails matching subject and/or body filters and preview parsing."""
@@ -1451,7 +1337,6 @@ def preview_mailbox_emails(
                 imap_uid=uid,
                 dry_run=True,
                 use_llm_fallback=use_llm_fallback,
-                run_judge=True if run_judge else False,
                 learn_regex=False,
             )
             items.append(
@@ -1644,6 +1529,10 @@ def reprocess_email_log(
         txn_ts_iso, txn_epoch, txn_time_val, _ts_src = _resolve_txn_timestamp(
             t.txn_date, body_text, received_at, llm_time=t.txn_time or ""
         )
+        if _ts_src == "email_header" and txn_epoch is not None:
+            from datetime import datetime as _dt
+
+            t.txn_date = _dt.fromtimestamp(txn_epoch, tz=get_local_tz()).strftime("%Y-%m-%d")
         t.txn_time = txn_time_val
 
         bal_info = _correlate_balance_and_update_account(

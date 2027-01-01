@@ -7,8 +7,6 @@
 - Estimates tokens & USD cost for first execution:
   * Worst case: every regex miss calls LLM fallback + regex synthesis
   * Best case (after learning): 1 synthesis call per unique sender domain
-  * Week 1 LLM-as-a-Judge: 100% of regex-parsed emails
-  * Day 8+ LLM-as-a-Judge: capped at `judge_daily_sample_limit` (default 10/day)
 """
 from __future__ import annotations
 
@@ -29,7 +27,7 @@ sys.path.insert(0, str(ROOT))
 from hearthledger.config import Settings  # noqa: E402
 from hearthledger.db import Database  # noqa: E402
 from hearthledger.imap_sync import extract_email_text  # noqa: E402
-from hearthledger.judge import load_enabled_rules  # noqa: E402
+from hearthledger.rules import load_enabled_rules  # noqa: E402
 from hearthledger.parser import email_matches_filters, parse_email_regex, strip_html  # noqa: E402
 
 # Live OpenRouter $/1M pricing reference (prompt, completion)
@@ -47,8 +45,6 @@ FALLBACK_SYS_TOKENS = 420
 FALLBACK_OUT_TOKENS = 260
 SYNTH_SYS_TOKENS = 380
 SYNTH_OUT_TOKENS = 340
-JUDGE_SYS_TOKENS = 260
-JUDGE_OUT_TOKENS = 260
 
 
 def _decode_mime(val: str | None) -> str:
@@ -97,7 +93,6 @@ def run_dry_run(
     db = Database(settings.db_path)
     rules = load_enabled_rules(db)
     active_model = db.get_setting("openrouter_model", "").strip() or settings.openrouter_model
-    judge_cap = int(db.get_setting("judge_daily_sample_limit", "10") or 10)
 
     with db.read() as conn:
         if mailbox_id:
@@ -129,8 +124,6 @@ def run_dry_run(
     fallback_out_tok = 0
     synth_in_tok = 0
     synth_out_tok = 0
-    judge_in_tok = 0
-    judge_out_tok = 0
 
     for mb in mbs:
         pw = os.environ.get(mb.get("password_env") or "", "") or mb.get("password_value") or ""
@@ -215,13 +208,9 @@ def run_dry_run(
                 elif res.parse_method == "learned_regex":
                     mb_learned += 1
                     grand_learned += 1
-                    judge_in_tok += JUDGE_SYS_TOKENS + body_tok
-                    judge_out_tok += JUDGE_OUT_TOKENS
                 elif res.parse_method == "regex":
                     mb_builtin += 1
                     grand_builtin += 1
-                    judge_in_tok += JUDGE_SYS_TOKENS + body_tok
-                    judge_out_tok += JUDGE_OUT_TOKENS
                 else:
                     mb_miss += 1
                     grand_misses += 1
@@ -261,15 +250,9 @@ def run_dry_run(
         for dom, cnt in miss_domains.most_common(10):
             print(f"  {dom:<36} {cnt} email(s)")
 
-    # Estimate Day-1 worst-case (every miss calls fallback + synthesis) + Week-1 Judge (100% of regex hits)
-    n_regex = grand_learned + grand_builtin
-    w1_in = fallback_in_tok + synth_in_tok + judge_in_tok
-    w1_out = fallback_out_tok + synth_out_tok + judge_out_tok
-    # After Week 1 (sampling at most judge_cap/day, assuming regex learns the distinct domains)
-    avg_judge_in = (judge_in_tok // n_regex) if n_regex else 700
-    avg_judge_out = JUDGE_OUT_TOKENS
-    steady_judge_in = min(n_regex, judge_cap) * avg_judge_in
-    steady_judge_out = min(n_regex, judge_cap) * avg_judge_out
+    # Estimate Day-1 worst-case (every miss calls fallback + synthesis)
+    w1_in = fallback_in_tok + synth_in_tok
+    w1_out = fallback_out_tok + synth_out_tok
     unique_templates = len(miss_domains)
     amortized_scale = (unique_templates / grand_misses) if grand_misses else 0.0
     best_in = int((fallback_in_tok + synth_in_tok) * amortized_scale)
@@ -278,17 +261,16 @@ def run_dry_run(
     print("\nTOKEN ESTIMATES")
     print(f"  LLM fallback (all misses)     : ~{fallback_in_tok:,} in / {fallback_out_tok:,} out")
     print(f"  Regex synthesis (all misses)  : ~{synth_in_tok:,} in / {synth_out_tok:,} out")
-    print(f"  Week-1 Judge (100% regex hits): ~{judge_in_tok:,} in / {judge_out_tok:,} out")
     print(f"  Total First Run (worst case)  : ~{w1_in:,} in / {w1_out:,} out  ({w1_in + w1_out:,} total)")
-    print(f"  Once learned ({unique_templates} templates)      : ~{best_in:,} in / {best_out:,} out + ~{steady_judge_in + steady_judge_out:,}/day judge cap ({judge_cap}/day)")
+    print(f"  Once learned ({unique_templates} templates)      : ~{best_in:,} in / {best_out:,} out")
 
-    print("\nESTIMATED USD COST (First-run worst case vs. Steady-state per day)")
+    print("\nESTIMATED USD COST (First-run worst case vs. Once learned)")
     models_to_show = [active_model] + [m for m in MODEL_PRICING if m != active_model]
     for model in models_to_show:
         c_first = _cost_usd(w1_in, w1_out, model)
-        c_day = _cost_usd(steady_judge_in, steady_judge_out, model)
+        c_best = _cost_usd(best_in, best_out, model)
         tag = "  <-- active" if model == active_model else ""
-        print(f"  {model:<30} first=${c_first:.4f}   steady/day=${c_day:.4f}{tag}")
+        print(f"  {model:<30} first=${c_first:.4f}   learned=${c_best:.4f}{tag}")
 
     return 0
 

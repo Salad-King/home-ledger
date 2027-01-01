@@ -18,6 +18,19 @@ const state = {
   openrouterModel: "",
 };
 
+const TXN_TYPE_DEFAULTS = {
+  expense: { direction: "debit", category: "General", label: "Expense" },
+  credit: { direction: "credit", category: "Credit", label: "Credit (Non-Income)" },
+  income: { direction: "credit", category: "Income", label: "Income" },
+  investment: { direction: "debit", category: "Investments", label: "Investment" },
+  self_transfer: { direction: null, category: "Transfer", label: "Self Transfer" },
+  settlement: { direction: null, category: "Settlement", label: "Settlement" },
+  borrowed: { direction: null, category: "Borrowed", label: "Borrowed" },
+  bill_payment: { direction: "debit", category: "Bill Payment", label: "Bill Payment" },
+  refunded: { direction: "credit", category: "Refunded", label: "Refunded" },
+};
+const TXN_DEFAULT_CATEGORIES = new Set(Object.values(TXN_TYPE_DEFAULTS).map((v) => v.category.toLowerCase()));
+
 let expenseMap = null;
 let expenseMarkersLayer = null;
 let overviewMap = null;
@@ -81,11 +94,90 @@ function closeModal() {
   $("#modal-body").innerHTML = "";
 }
 
+const MONTH_NAMES_SHORT = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+let monthPopoverYear = new Date().getFullYear();
+
+function currentRealMonth() {
+  return new Date().toISOString().slice(0, 7);
+}
+
+function formatMonthLabel(ym) {
+  const [yStr, mStr] = String(ym || "").split("-");
+  const y = Number(yStr);
+  const m = Number(mStr);
+  if (!y || !m || m < 1 || m > 12) return ym || "";
+  return `${MONTH_NAMES_SHORT[m - 1]} ${y}`;
+}
+
+function shiftMonth(ym, delta) {
+  const [yStr, mStr] = String(ym || currentRealMonth()).split("-");
+  const d = new Date(Number(yStr), Number(mStr) - 1 + delta, 1);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`;
+}
+
+function updateMonthNav() {
+  const label = $("#btn-month-label");
+  if (label) label.textContent = formatMonthLabel(state.month);
+  const todayBtn = $("#btn-month-today");
+  if (todayBtn) todayBtn.disabled = state.month === currentRealMonth();
+}
+
+function setMonth(ym) {
+  if (!ym || !/^\d{4}-\d{2}$/.test(ym)) return;
+  state.month = ym;
+  updateMonthNav();
+  closeMonthPopover();
+  loadTab(state.tab);
+}
+
+function closeMonthPopover() {
+  const pop = $("#month-popover");
+  const btn = $("#btn-month-label");
+  if (pop) pop.classList.add("hidden");
+  if (btn) btn.setAttribute("aria-expanded", "false");
+}
+
+function renderMonthPopover() {
+  const pop = $("#month-popover");
+  if (!pop) return;
+  const realYm = currentRealMonth();
+  const cells = MONTH_NAMES_SHORT.map((name, idx) => {
+    const ym = `${monthPopoverYear}-${String(idx + 1).padStart(2, "0")}`;
+    const cls = ["month-cell"];
+    if (ym === realYm) cls.push("is-current");
+    if (ym === state.month) cls.push("active");
+    return `<button type="button" class="${cls.join(" ")}" data-pick-ym="${ym}">${name}</button>`;
+  }).join("");
+  pop.innerHTML = `
+    <div class="month-popover-head">
+      <button type="button" class="month-nav-btn" data-pop-yr="-1" aria-label="Previous year">‹</button>
+      <span class="month-popover-year">${monthPopoverYear}</span>
+      <button type="button" class="month-nav-btn" data-pop-yr="1" aria-label="Next year">›</button>
+    </div>
+    <div class="month-popover-grid">${cells}</div>
+    <div class="month-popover-foot">
+      <button type="button" class="btn btn-ghost btn-sm" data-pick-ym="${realYm}">Jump to ${formatMonthLabel(realYm)}</button>
+    </div>`;
+  $$("[data-pop-yr]", pop).forEach((b) => {
+    b.onclick = (e) => {
+      e.stopPropagation();
+      monthPopoverYear += Number(b.dataset.popYr);
+      renderMonthPopover();
+    };
+  });
+  $$("[data-pick-ym]", pop).forEach((b) => {
+    b.onclick = (e) => {
+      e.stopPropagation();
+      setMonth(b.dataset.pickYm);
+    };
+  });
+}
+
 async function boot() {
   if ("serviceWorker" in navigator) {
     navigator.serviceWorker.register("/sw.js").catch(() => {});
   }
-  $("#month-picker").value = state.month;
+  updateMonthNav();
   wireEvents();
   await checkAuth();
 }
@@ -519,14 +611,25 @@ async function renderTransactions() {
         )
         .join("");
   }
-  const qs = new URLSearchParams({ scope: state.txnScope, month: state.month });
+  const isReviewFilter = state.txnScope === "review";
+  const qs = new URLSearchParams({
+    scope: isReviewFilter ? "all" : state.txnScope,
+    month: state.month,
+  });
+  if (isReviewFilter) qs.set("needs_review", "1");
   if (state.txnAccountId) qs.set("account_id", state.txnAccountId);
   if (state.txnQuery) qs.set("q", state.txnQuery);
   const res = await api(`/api/transactions?${qs.toString()}`);
   const items = res.transactions || [];
+  const revCnt = Number(res.needs_review_count || 0);
+  const revBadge = $("#txn-review-badge");
+  if (revBadge) {
+    revBadge.textContent = String(revCnt);
+    revBadge.classList.toggle("hidden", revCnt === 0);
+  }
   const box = $("#txn-list");
   if (!items.length) {
-    box.innerHTML = `<div class="card center muted">No transactions found for this filter.</div>`;
+    box.innerHTML = `<div class="card center muted">${isReviewFilter ? "No transactions currently need review." : "No transactions found for this filter."}</div>`;
     return;
   }
   const formatTxnTime = (raw) => {
@@ -598,6 +701,8 @@ async function renderTransactions() {
       const typePill =
         t.category_type === "investment"
           ? `<span class="pill pill-inv">Investment</span>`
+          : t.category_type === "credit"
+          ? `<span class="pill pill-shared">Credit</span>`
           : t.category_type === "settlement"
           ? `<span class="pill pill-shared">Settlement</span>`
           : t.category_type === "borrowed"
@@ -651,11 +756,17 @@ async function renderTransactions() {
         ? "investment"
         : "";
       const sign = t.direction === "credit" ? "+" : "−";
+      const reviewPill = t.needs_review ? `<span class="pill pill-warn" title="${esc(t.review_reason || "Needs review")}">Needs Review</span>` : "";
       const canModify = isJoint || t.owner_user_id === state.user?.id;
       const typeForm = canModify
-        ? `<form class="txn-type-form" data-type-form="${t.id}" style="display:inline-flex;gap:4px;align-items:center">
+        ? `<form class="txn-type-form" data-type-form="${t.id}" style="display:inline-flex;gap:4px;align-items:center;flex-wrap:wrap">
+             <select name="direction" class="month-input" style="padding:4px 6px;font-size:0.78rem" aria-label="Debit or Credit">
+               <option value="debit" ${t.direction === "debit" ? "selected" : ""}>Debit (−)</option>
+               <option value="credit" ${t.direction === "credit" ? "selected" : ""}>Credit (+)</option>
+             </select>
              <select name="category_type" class="month-input" style="padding:4px 6px;font-size:0.78rem" aria-label="Transaction type">
                <option value="expense" ${t.category_type === "expense" ? "selected" : ""}>Expense</option>
+               <option value="credit" ${t.category_type === "credit" ? "selected" : ""}>Credit (Non-Income)</option>
                <option value="income" ${t.category_type === "income" ? "selected" : ""}>Income</option>
                <option value="investment" ${t.category_type === "investment" ? "selected" : ""}>Investment</option>
                <option value="self_transfer" ${t.category_type === "self_transfer" ? "selected" : ""}>Self Transfer</option>
@@ -666,6 +777,9 @@ async function renderTransactions() {
              </select>
              <button type="submit" class="btn btn-ghost btn-sm">Update</button>
            </form>`
+        : "";
+      const editBtn = canModify
+        ? `<button class="btn ${t.needs_review ? "btn-primary" : "btn-ghost"} btn-sm" data-edit-txn="${t.id}">${t.needs_review ? "Review" : "Edit"}</button>`
         : "";
       const storyBtn = `<button class="btn btn-ghost btn-sm" data-add-story="${t.id}">+ Story</button>`;
       const splitActionBtn = canModify
@@ -687,7 +801,7 @@ async function renderTransactions() {
       <div class="txn-item">
         <div class="txn-top">
           <div class="txn-main">
-            <div class="txn-title">${esc(t.merchant)} ${scopePill} ${typePill} ${splitPill} ${storyPills} ${locPill}</div>
+            <div class="txn-title">${esc(t.merchant)} ${scopePill} ${typePill} ${reviewPill} ${splitPill} ${storyPills} ${locPill}</div>
             <div class="txn-meta">${timeLabel ? `<strong class="txn-time">${esc(timeLabel)}</strong> · ` : ""}${cardLabel} · ${esc(t.category)}${t.description && t.description !== t.merchant ? ` · ${esc(t.description)}` : ""}</div>
             ${noteLine}
           </div>
@@ -697,6 +811,7 @@ async function renderTransactions() {
           </div>
         </div>
         <div class="txn-actions">
+          ${editBtn}
           ${splitActionBtn}
           ${noteBtn}
           ${typeForm}
@@ -732,18 +847,35 @@ async function renderTransactions() {
     btn.onclick = () => btn.closest(".txn-item").classList.toggle("expanded");
   });
 
+  $$("[data-edit-txn]", box).forEach((btn) => {
+    btn.onclick = () => {
+      const txn = items.find((x) => Number(x.id) === Number(btn.dataset.editTxn));
+      if (txn) openEditTxnModal(txn);
+    };
+  });
+
   $$("[data-type-form]", box).forEach((form) => {
+    const dirSel = form.querySelector('select[name="direction"]');
+    const typeSel = form.querySelector('select[name="category_type"]');
+    if (typeSel && dirSel) {
+      typeSel.onchange = () => {
+        const def = TXN_TYPE_DEFAULTS[typeSel.value];
+        if (def && def.direction) dirSel.value = def.direction;
+      };
+    }
     form.onsubmit = async (e) => {
       e.preventDefault();
       const tid = Number(form.dataset.typeForm);
-      const nextType = String(new FormData(form).get("category_type") || "");
-      const body = { category_type: nextType };
+      const fd = new FormData(form);
+      const nextType = String(fd.get("category_type") || "");
+      const nextDir = String(fd.get("direction") || "");
+      const body = { category_type: nextType, direction: nextDir };
       if (nextType === "settlement") {
         const other = state.users.find((u) => u.id !== state.user?.id);
         if (other) body.settlement_to_user_id = other.id;
       }
       await api(`/api/transactions/${tid}/category-type`, { method: "POST", body });
-      toast(`Updated type to ${nextType.replace("_", " ")}`);
+      toast(`Updated: ${nextDir} · ${nextType.replace("_", " ")}`);
       await renderTransactions();
     };
   });
@@ -2283,75 +2415,117 @@ function openExampleModal(ex = null) {
   };
 }
 
-function openReviewEmailLogModal(log) {
-  let prettyJson = "";
-  try {
-    prettyJson = JSON.stringify(log.parsed_json ? JSON.parse(log.parsed_json) : { kind: "transaction", transaction: {} }, null, 2);
-  } catch {
-    prettyJson = log.parsed_json || "";
-  }
+function openEditTxnModal(txn) {
+  const typeOpts = Object.entries(TXN_TYPE_DEFAULTS)
+    .map(
+      ([val, meta]) =>
+        `<option value="${val}" ${txn.category_type === val ? "selected" : ""}>${esc(meta.label)}</option>`
+    )
+    .join("");
+  const emailHint = txn.email_subject
+    ? `<div class="muted small" style="margin-bottom:8px"><strong>From email:</strong> ${esc(txn.email_sender || "—")} · ${esc(txn.email_subject)}</div>`
+    : "";
+  const canSaveEx = Boolean(txn.email_log_id && state.user?.role === "admin");
+  const saveExRow = canSaveEx
+    ? `<label style="flex-direction:row;align-items:center;gap:8px">
+         <input name="save_as_example" type="checkbox" style="width:auto" /> Save as few-shot example for <code>${esc(txn.email_sender || "this sender")}</code>
+       </label>`
+    : "";
   openModal(
-    `Review Email #${log.id}`,
-    `<div class="muted small" style="margin-bottom:8px"><strong>From:</strong> ${esc(log.sender || "—")} · <strong>Subject:</strong> ${esc(log.subject || "—")}</div>
-     <details open style="margin-bottom:8px">
-       <summary class="small" style="cursor:pointer;color:var(--accent)">Email text</summary>
-       <pre class="code-box" style="margin:6px 0;white-space:pre-wrap;max-height:160px;overflow:auto">${esc(log.body_preview || "")}</pre>
-     </details>
-     <form id="review-log-form" class="form-stack">
-       <label>Corrected JSON (app schema) <textarea name="expected_json" rows="9" required style="font-family:monospace;font-size:0.78rem">${esc(prettyJson)}</textarea></label>
+    txn.needs_review ? `Review Transaction #${txn.id}` : `Edit Transaction #${txn.id}`,
+    `${emailHint}
+     <form id="edit-txn-form" class="form-stack">
        <div class="grid-2">
-         <label>Example Name (if saving) <input name="example_name" value="${esc((log.subject || "").slice(0, 48))}" /></label>
-         <label>Subject Pattern (optional) <input name="subject_pattern" placeholder="e.g. funds transfer" /></label>
+         <label>Direction (Sign)
+           <select name="direction">
+             <option value="debit" ${txn.direction === "debit" ? "selected" : ""}>Debit (− Outflow)</option>
+             <option value="credit" ${txn.direction === "credit" ? "selected" : ""}>Credit (+ Inflow)</option>
+           </select>
+         </label>
+         <label>Transaction Type
+           <select name="category_type">${typeOpts}</select>
+         </label>
        </div>
-       <label>Processing Context (optional) <input name="processing_context" placeholder="e.g. Previous balance: 7676.00" /></label>
-       <label style="flex-direction:row;align-items:center;gap:8px">
-         <input name="apply_to_ledger" type="checkbox" checked style="width:auto" /> Apply corrected fields to linked transaction
-       </label>
-       <label style="flex-direction:row;align-items:center;gap:8px">
-         <input name="save_as_example" type="checkbox" checked style="width:auto" /> Save as few-shot example for <code>${esc(log.sender || "this sender")}</code>
-       </label>
+       <p class="muted small" style="margin:-4px 0 0">Changing Type auto-fills a sensible default Direction &amp; Category, which you can override manually.</p>
+       <div class="grid-2">
+         <label>Amount <input name="amount" type="number" step="0.01" min="0.01" value="${esc(txn.amount)}" required /></label>
+         <label>Date <input name="txn_date" type="date" value="${esc((txn.txn_date || "").slice(0, 10))}" required /></label>
+       </div>
+       <div class="grid-2">
+         <label>Merchant / Counterparty <input name="merchant" value="${esc(txn.merchant || "")}" required /></label>
+         <label>Category <input name="category" value="${esc(txn.category || "General")}" /></label>
+       </div>
+       <label>Description <input name="description" value="${esc(txn.description || "")}" /></label>
+       <label>Note (optional) <input name="notes" value="${esc(txn.notes || "")}" placeholder="Personal note..." /></label>
+       ${saveExRow}
        <div class="row-actions">
          <button type="button" class="btn btn-ghost" onclick="closeModal()">Cancel</button>
-         <button type="submit" class="btn btn-primary">Save Review</button>
+         <button type="submit" class="btn btn-primary">${txn.needs_review ? "Mark Reviewed & Save" : "Save Changes"}</button>
        </div>
      </form>`
   );
-  $("#review-log-form").onsubmit = async (e) => {
-    e.preventDefault();
-    const fd = new FormData(e.target);
-    let parsedJson;
-    try {
-      parsedJson = JSON.parse(String(fd.get("expected_json") || ""));
-    } catch (err) {
-      toast(`Invalid JSON: ${err.message}`);
-      return;
+  const form = $("#edit-txn-form");
+  form.category_type.onchange = () => {
+    const def = TXN_TYPE_DEFAULTS[form.category_type.value];
+    if (!def) return;
+    if (def.direction) form.direction.value = def.direction;
+    const curCat = String(form.category.value || "").trim().toLowerCase();
+    if (!curCat || TXN_DEFAULT_CATEGORIES.has(curCat)) {
+      form.category.value = def.category;
     }
+  };
+  form.onsubmit = async (e) => {
+    e.preventDefault();
+    const fd = new FormData(form);
     try {
-      const res = await api(`/api/email-logs/${log.id}/review`, {
-        method: "POST",
+      const res = await api(`/api/transactions/${txn.id}`, {
+        method: "PUT",
         body: {
-          expected_json: parsedJson,
-          apply_to_ledger: fd.get("apply_to_ledger") === "on",
+          direction: String(fd.get("direction") || "debit"),
+          category_type: String(fd.get("category_type") || "expense"),
+          amount: Number(fd.get("amount")),
+          txn_date: String(fd.get("txn_date") || ""),
+          merchant: String(fd.get("merchant") || "").trim(),
+          category: String(fd.get("category") || "").trim(),
+          description: String(fd.get("description") || "").trim(),
+          notes: String(fd.get("notes") || "").trim(),
+          clear_review: true,
           save_as_example: fd.get("save_as_example") === "on",
-          example_name: fd.get("example_name"),
-          subject_pattern: fd.get("subject_pattern"),
-          processing_context: fd.get("processing_context"),
         },
       });
       closeModal();
-      toast(res.saved_example ? "Saved review & created sender example!" : "Review saved");
-      await renderSettings();
+      toast(res.saved_example ? "Saved transaction & sender example!" : "Transaction updated");
+      await renderTransactions();
     } catch (err) {
       toast(err.message);
     }
   };
 }
 
+async function renderAdminLogs() {
+  const out = $("#admin-logs-output");
+  const cnt = $("#admin-logs-count");
+  if (!out) return;
+  const level = $("#admin-logs-level")?.value || "";
+  const q = ($("#admin-logs-search")?.value || "").trim();
+  const qs = new URLSearchParams({ limit: "500" });
+  if (level) qs.set("level", level);
+  if (q) qs.set("q", q);
+  try {
+    const res = await api(`/api/admin/logs?${qs.toString()}`);
+    const lines = res.lines || [];
+    if (cnt) cnt.textContent = `${lines.length} shown · ${res.total_buffered || 0}/${res.capacity || 500} buffered`;
+    out.textContent = lines.length ? lines.join("\n") : "(No matching log lines buffered yet.)";
+    out.scrollTop = out.scrollHeight;
+  } catch (err) {
+    out.textContent = `Failed to load logs: ${err.message}`;
+  }
+}
+
 async function renderSettings() {
-  const logsQuery = state.logsOnlyReview ? "/api/email-logs?needs_review=1" : "/api/email-logs";
   const [mbRes, logsRes, usersRes, rulesRes, tlRes, exRes] = await Promise.all([
     api("/api/mailboxes"),
-    api(logsQuery),
+    api("/api/email-logs"),
     api("/api/users"),
     api("/api/regex-rules"),
     api("/api/timeline/status"),
@@ -2552,37 +2726,7 @@ async function renderSettings() {
     };
   });
 
-  // Judge status & learned regex rules
-  const judge = logsRes.judge || {};
-  const badge = $("#judge-phase-badge");
-  if (badge) {
-    if (!judge.enabled) {
-      badge.textContent = "Judge Disabled";
-      badge.className = "pill pill-private";
-    } else if (judge.phase === "month1_all") {
-      badge.textContent = `Month 1: 100% Judging · Day ${judge.day_number}/${judge.full_judge_days || 30}`;
-      badge.className = "pill pill-warn";
-    } else {
-      badge.textContent = `Sampling: ${judge.judged_today}/${judge.daily_sample_limit} today`;
-      badge.className = "pill pill-shared";
-    }
-  }
-  const jsum = $("#judge-summary");
-  if (jsum) {
-    const acc = judge.accuracy_pct !== null && judge.accuracy_pct !== undefined ? `${judge.accuracy_pct}% accuracy` : "No judged emails yet";
-    jsum.innerHTML =
-      `Started <code>${esc(judge.started_at || "—")}</code> · ${acc} (${judge.pass_count || 0} pass / ${judge.fail_count || 0} fail) · ` +
-      `${judge.active_rules_count || 0} active learned regex rule(s) · ${judge.judge_tokens || 0} judge tokens used. ` +
-      `First ${judge.full_judge_days || 30} days audit every request; after Month 1, stops full judging and randomly audits up to <strong>${judge.daily_sample_limit ?? 10}/day</strong> using seed <code>${esc(judge.random_seed || "")}</code>. ` +
-      `Templates: <strong>${judge.template_count || 0}</strong> (${judge.finalized_templates_count || 0} finalized).`;
-  }
-  const jf = $("#judge-form");
-  if (jf) {
-    jf.enabled.checked = judge.enabled !== false;
-    jf.daily_sample_limit.value = judge.daily_sample_limit ?? 10;
-    jf.random_seed.value = judge.random_seed || "";
-  }
-
+  // Learned regex rules
   const rules = rulesRes.rules || [];
   $("#regex-rules-body").innerHTML = rules.length
     ? rules
@@ -2598,7 +2742,6 @@ async function renderSettings() {
             </td>
             <td><span class="pill pill-private">${esc(r.kind)}</span></td>
             <td>${r.hits || 0}</td>
-            <td>${r.judge_pass || 0} / ${r.judge_fail || 0}</td>
             <td><span class="pill ${r.enabled ? "pill-shared" : "pill-danger"}">${r.enabled ? "Active" : "Disabled"}</span></td>
             <td style="white-space:nowrap">
               <button class="btn btn-ghost btn-sm" data-toggle-rule="${r.id}">${r.enabled ? "Disable" : "Enable"}</button>
@@ -2607,7 +2750,7 @@ async function renderSettings() {
           </tr>`
         )
         .join("")
-    : `<tr><td colspan="6" class="muted small center">No learned regex rules yet. When regex misses a finance email and OpenRouter parses it, a verified regex rule is saved here automatically.</td></tr>`;
+    : `<tr><td colspan="5" class="muted small center">No learned regex rules yet. When regex misses a finance email and OpenRouter parses it, a verified regex rule is saved here automatically.</td></tr>`;
 
   $$("[data-toggle-rule]").forEach((btn) => {
     btn.onclick = async () => {
@@ -2666,33 +2809,18 @@ async function renderSettings() {
   }
 
   const st = logsRes.stats || {};
-  const revCnt = Number(st.needs_review_count || 0);
-  const revBadge = $("#logs-review-badge");
-  if (revBadge) {
-    revBadge.textContent = String(revCnt);
-    revBadge.classList.toggle("hidden", revCnt === 0);
-  }
-  const btnLogsAll = $("#btn-logs-all");
-  const btnLogsRev = $("#btn-logs-review");
-  if (btnLogsAll && btnLogsRev) {
-    btnLogsAll.classList.toggle("active", !state.logsOnlyReview);
-    btnLogsRev.classList.toggle("active", Boolean(state.logsOnlyReview));
-  }
-  $("#log-stats").textContent = `${st.total || 0} emails · ${st.learned_hits || 0} learned-regex · ${st.llm_calls || 0} LLM${revCnt ? ` · ${revCnt} needs review` : ""} (${st.llm_tokens || 0} + ${st.judge_tokens || 0} judge tokens)`;
+  $("#log-stats").textContent = `${st.total || 0} emails · ${st.learned_hits || 0} learned-regex · ${st.llm_calls || 0} LLM (${st.llm_tokens || 0} tokens)`;
   const logRows = logsRes.logs || [];
   $("#email-logs-body").innerHTML = logRows
     .map(
       (l) => {
-        const jCls = l.judge_verdict === "pass" ? "pill-shared" : l.judge_verdict === "fail" ? "pill-danger" : "pill-private";
         const parserText = l.matched_rule_id ? `${l.parse_method} #${l.matched_rule_id}` : (l.parse_method || "—");
-        const exText = l.example_matched_id ? `<div class="muted small">ex #${l.example_matched_id}</div>` : (l.needs_review ? `<div class="small" style="color:var(--danger)">no example</div>` : "");
-        const reviewPill = l.needs_review ? ` <span class="pill pill-warn">Needs Review</span>` : "";
+        const exText = l.example_matched_id ? `<div class="muted small">ex #${l.example_matched_id}</div>` : "";
         const detailBlock = `
           <details style="margin-top:4px">
             <summary class="small" style="cursor:pointer;color:var(--accent)">View email</summary>
             <div style="margin-top:6px">
               <div class="muted small">${l.mailbox_label ? `<strong>Mailbox:</strong> ${esc(l.mailbox_label)} · ` : ""}<strong>From:</strong> ${esc(l.sender || "—")} · <strong>Date:</strong> ${esc(l.received_at || l.created_at)}</div>
-              ${l.judge_reason ? `<div class="muted small"><strong>Judge:</strong> ${esc(l.judge_reason)}</div>` : ""}
               ${l.detail ? `<div class="muted small"><strong>Detail:</strong> ${esc(l.detail)}</div>` : ""}
               <pre class="code-box" style="margin:6px 0 0;white-space:pre-wrap;max-height:220px;overflow:auto">${esc(l.body_preview || "(No body captured)")}</pre>
               ${l.parsed_json ? `<pre class="code-box" style="margin:6px 0 0;font-size:0.74rem">${esc(l.parsed_json)}</pre>` : ""}
@@ -2700,16 +2828,12 @@ async function renderSettings() {
           </details>`;
         return `
       <tr>
-        <td><strong>${esc(l.subject || "(no subject)")}</strong>${reviewPill}${detailBlock}</td>
+        <td><strong>${esc(l.subject || "(no subject)")}</strong>${detailBlock}</td>
         <td><span class="pill ${l.status === "failed" ? "pill-danger" : l.status.startsWith("parsed") ? "pill-shared" : "pill-private"}">${esc(l.status)}</span></td>
         <td>${esc(parserText)}${exText}</td>
-        <td><span class="pill ${jCls}">${esc(l.judge_verdict || "—")}</span></td>
         <td style="white-space:nowrap">
-          <div style="display:flex;gap:4px;flex-wrap:wrap">
-            <button type="button" class="btn btn-primary btn-sm" data-reprocess-log="${l.id}">Reprocess (LLM)</button>
-            <button type="button" class="btn btn-ghost btn-sm" data-review-log="${l.id}">Review</button>
-          </div>
-          <div class="muted small" style="margin-top:2px">${(l.llm_tokens || 0) + (l.judge_tokens || 0)} tok</div>
+          <button type="button" class="btn btn-primary btn-sm" data-reprocess-log="${l.id}">Reprocess (LLM)</button>
+          <div class="muted small" style="margin-top:2px">${l.llm_tokens || 0} tok</div>
         </td>
       </tr>`;
       }
@@ -2732,12 +2856,7 @@ async function renderSettings() {
       }
     };
   });
-  $$("[data-review-log]").forEach((btn) => {
-    btn.onclick = () => {
-      const log = logRows.find((x) => String(x.id) === btn.dataset.reviewLog);
-      if (log) openReviewEmailLogModal(log);
-    };
-  });
+  await renderAdminLogs();
 
   $("#users-list").innerHTML = state.users
     .map(
@@ -2757,10 +2876,28 @@ function wireEvents() {
   $$(".tab-btn").forEach((b) => {
     b.onclick = () => loadTab(b.dataset.tab);
   });
-  $("#month-picker").onchange = (e) => {
-    state.month = e.target.value || state.month;
-    loadTab(state.tab);
+  $("#btn-month-prev").onclick = () => setMonth(shiftMonth(state.month, -1));
+  $("#btn-month-next").onclick = () => setMonth(shiftMonth(state.month, 1));
+  $("#btn-month-today").onclick = () => setMonth(currentRealMonth());
+  $("#btn-month-label").onclick = (e) => {
+    e.stopPropagation();
+    const pop = $("#month-popover");
+    const open = pop.classList.contains("hidden");
+    if (open) {
+      monthPopoverYear = Number(state.month.split("-")[0]) || new Date().getFullYear();
+      renderMonthPopover();
+      pop.classList.remove("hidden");
+      e.currentTarget.setAttribute("aria-expanded", "true");
+    } else {
+      closeMonthPopover();
+    }
   };
+  document.addEventListener("click", (e) => {
+    if (!e.target.closest(".month-nav")) closeMonthPopover();
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") closeMonthPopover();
+  });
   $("#btn-logout").onclick = async () => {
     await api("/api/auth/logout", { method: "POST" });
     state.user = null;
@@ -2906,19 +3043,22 @@ function wireEvents() {
            <label>Type
              <select name="category_type">
                <option value="expense">Expense</option>
-               <option value="investment">Investment / SIP</option>
+               <option value="credit">Credit (Non-Income)</option>
                <option value="income">Income</option>
+               <option value="investment">Investment / SIP</option>
                <option value="self_transfer">Self Transfer</option>
                <option value="bill_payment">Bill Payment</option>
+               <option value="refunded">Refunded</option>
+               <option value="borrowed">Borrowed</option>
              </select>
            </label>
            <label>Direction
-             <select name="direction"><option value="debit">Debit</option><option value="credit">Credit</option></select>
+             <select name="direction"><option value="debit">Debit (−)</option><option value="credit">Credit (+)</option></select>
            </label>
          </div>
          <div class="grid-2">
            <label>Merchant <input name="merchant" required placeholder="Blinkit" /></label>
-           <label>Category <input name="category" value="Groceries" /></label>
+           <label>Category <input name="category" value="General" /></label>
          </div>
          <label style="flex-direction:row;align-items:center;gap:8px;">
            <input name="is_shared" type="checkbox" style="width:auto" /> Mark as Home Expense (visible to both)
@@ -2929,7 +3069,15 @@ function wireEvents() {
          </div>
        </form>`
     );
-    $("#add-txn-form").onsubmit = async (e) => {
+    const addForm = $("#add-txn-form");
+    addForm.category_type.onchange = () => {
+      const def = TXN_TYPE_DEFAULTS[addForm.category_type.value];
+      if (!def) return;
+      if (def.direction) addForm.direction.value = def.direction;
+      const curCat = String(addForm.category.value || "").trim().toLowerCase();
+      if (!curCat || TXN_DEFAULT_CATEGORIES.has(curCat)) addForm.category.value = def.category;
+    };
+    addForm.onsubmit = async (e) => {
       e.preventDefault();
       const fd = new FormData(e.target);
       await api("/api/transactions", {
@@ -3117,39 +3265,36 @@ function wireEvents() {
       toast(err.message);
     }
   };
-  $("#judge-form").onsubmit = async (e) => {
-    e.preventDefault();
-    const fd = new FormData(e.target);
-    await api("/api/judge/settings", {
-      method: "POST",
-      body: {
-        enabled: fd.get("enabled") === "on",
-        daily_sample_limit: Number(fd.get("daily_sample_limit") ?? 10),
-        random_seed: String(fd.get("random_seed") || "").trim(),
-      },
-    });
-    toast("Judge settings saved");
-    await renderSettings();
-  };
-  $("#btn-reset-judge-week1").onclick = async () => {
-    await api("/api/judge/settings", { method: "POST", body: { reset_start_date: true } });
-    toast("Month 1 restarted (100% judging for next 30 days)");
-    await renderSettings();
-  };
   const btnAddEx = $("#btn-open-add-example");
   if (btnAddEx) btnAddEx.onclick = () => openExampleModal();
-  const btnLogsAll = $("#btn-logs-all");
-  const btnLogsRev = $("#btn-logs-review");
-  if (btnLogsAll) {
-    btnLogsAll.onclick = () => {
-      state.logsOnlyReview = false;
-      renderSettings();
+  const btnRefreshLogs = $("#btn-refresh-admin-logs");
+  if (btnRefreshLogs) btnRefreshLogs.onclick = () => renderAdminLogs();
+  const logsLevel = $("#admin-logs-level");
+  if (logsLevel) logsLevel.onchange = () => renderAdminLogs();
+  const logsSearch = $("#admin-logs-search");
+  if (logsSearch) {
+    let logTimer = null;
+    logsSearch.oninput = () => {
+      clearTimeout(logTimer);
+      logTimer = setTimeout(() => renderAdminLogs(), 200);
     };
   }
-  if (btnLogsRev) {
-    btnLogsRev.onclick = () => {
-      state.logsOnlyReview = true;
-      renderSettings();
+  const btnCopyLogs = $("#btn-copy-admin-logs");
+  if (btnCopyLogs) {
+    btnCopyLogs.onclick = async () => {
+      const txt = $("#admin-logs-output")?.textContent || "";
+      try {
+        await navigator.clipboard.writeText(txt);
+        toast("Copied logs to clipboard");
+      } catch {
+        toast("Could not copy logs");
+      }
+    };
+  }
+  const adminLogsDetails = $("#admin-logs-details");
+  if (adminLogsDetails) {
+    adminLogsDetails.ontoggle = () => {
+      if (adminLogsDetails.open) renderAdminLogs();
     };
   }
   $("#batch-preview-form").onsubmit = async (e) => {
@@ -3169,7 +3314,6 @@ function wireEvents() {
           filter_match: fd.get("filter_match"),
           limit: Number(fd.get("limit") || 5),
           use_llm_fallback: fd.get("use_llm_fallback") === "on",
-          run_judge: fd.get("run_judge") === "on",
         },
       });
       const items = res.items || [];
@@ -3182,9 +3326,6 @@ function wireEvents() {
         items
           .map((it, idx) => {
             const p = it.parse || {};
-            const jBadge = p.judge
-              ? `<span class="pill ${p.judge.verdict === "pass" ? "pill-shared" : p.judge.verdict === "fail" ? "pill-danger" : "pill-private"}">Judge: ${esc(p.judge.verdict)}</span>`
-              : "";
             const methodText = p.matched_rule_id ? `${p.parse_method} #${p.matched_rule_id}` : (p.parse_method || "none");
             return `
             <div class="card" style="margin-bottom:8px">
@@ -3195,7 +3336,6 @@ function wireEvents() {
                 </div>
                 <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
                   <span class="pill ${p.kind === "unknown" ? "pill-danger" : p.kind === "skip" ? "pill-private" : "pill-shared"}">${esc(p.kind)} (${esc(methodText)})</span>
-                  ${jBadge}
                   <button type="button" class="btn btn-primary btn-sm" data-ingest-preview="${idx}">Ingest This</button>
                 </div>
               </div>
@@ -3203,7 +3343,7 @@ function wireEvents() {
                 <summary class="small" style="cursor:pointer;color:var(--accent)">Email contents being parsed</summary>
                 <pre class="code-box" style="margin:6px 0;white-space:pre-wrap;max-height:200px;overflow:auto">${esc(it.body_preview || "(empty)")}</pre>
               </details>
-              <pre class="code-box" style="margin:6px 0 0;font-size:0.76rem">${esc(JSON.stringify({ kind: p.kind, parse_method: p.parse_method, transaction: p.transaction, bill: p.bill, judge: p.judge, reason: p.reason }, null, 2))}</pre>
+              <pre class="code-box" style="margin:6px 0 0;font-size:0.76rem">${esc(JSON.stringify({ kind: p.kind, parse_method: p.parse_method, transaction: p.transaction, bill: p.bill, reason: p.reason }, null, 2))}</pre>
             </div>`;
           })
           .join("");
@@ -3357,7 +3497,6 @@ function wireEvents() {
           subject: subj,
           body: bodyTxt,
           dry_run: dryRun,
-          run_judge: fd.get("run_judge") === "on" ? true : undefined,
         },
       });
       out.textContent = JSON.stringify(res, null, 2);

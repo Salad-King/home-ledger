@@ -142,7 +142,7 @@ def reconcile_internal_transfers(
             FROM transactions
             WHERE direction = 'credit'
               AND transfer_pair_id IS NULL
-              AND category_type IN ('income', 'self_transfer')
+              AND category_type IN ('income', 'credit', 'self_transfer')
             ORDER BY txn_date ASC, id ASC
             """
         ).fetchall()
@@ -258,7 +258,7 @@ def reconcile_card_payments(
             JOIN accounts a ON a.id = t.account_id
             WHERE a.account_type = 'credit_card'
               AND t.transfer_pair_id IS NULL
-              AND t.category_type IN ('bill_payment', 'expense', 'income', 'self_transfer')
+              AND t.category_type IN ('bill_payment', 'expense', 'income', 'credit', 'self_transfer')
             ORDER BY t.txn_date ASC, t.id ASC
             """
         ).fetchall()

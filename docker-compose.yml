@@ -14,7 +14,7 @@ services:
       - PORT=8080
       - TZ=${TZ:-Asia/Kolkata}
       - OPENROUTER_BASE_URL=${OPENROUTER_BASE_URL:-http://llama-cpp:8080/v1}
-      - OPENROUTER_MODEL=${OPENROUTER_MODEL:-local-qwen}
+      - OPENROUTER_MODEL=${OPENROUTER_MODEL:-NuExtract3}
       - SECRET_KEY=${SECRET_KEY:-}
       - TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN:-}
       - IMAP_PASS_USER1=${IMAP_PASS_USER1:-}
@@ -32,7 +32,7 @@ services:
 
   # Local LLM using llama.cpp (OpenAI-compatible /v1/chat/completions)
   # Runs alongside home-ledger; sleeps after LLAMA_IDLE_SLEEP_SEC (default 300s) to keep idle power low.
-  # Requires /models/${LLAMA_MODEL_FILE:-Qwen2.5-7B-Instruct-Q4_K_M.gguf} inside ./models/.
+  # Requires /models/${LLAMA_MODEL_FILE:-NuExtract3-Q4_K_M.gguf} inside ./models/ (text-only: no --mmproj needed).
   llama-cpp:
     image: ghcr.io/ggml-org/llama.cpp:server-cuda
     container_name: home-ledger-llm
@@ -44,7 +44,7 @@ services:
       - ./models:/models:ro
     command:
       - "-m"
-      - "/models/${LLAMA_MODEL_FILE:-Qwen2.5-7B-Instruct-Q4_K_M.gguf}"
+      - "/models/${LLAMA_MODEL_FILE:-NuExtract3-Q4_K_M.gguf}"
       - "--host"
       - "0.0.0.0"
       - "--port"
@@ -56,7 +56,7 @@ services:
       - "--sleep-idle-seconds"
       - "${LLAMA_IDLE_SLEEP_SEC:-300}"
       - "--alias"
-      - "local-qwen"
+      - "${OPENROUTER_MODEL:-NuExtract3}"
     deploy:
       resources:
         reservations:

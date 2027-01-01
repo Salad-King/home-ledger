@@ -23,8 +23,10 @@ def seed_demo_data(db: Database, settings: Settings, force: bool = False) -> dic
     today = date.today()
     cur = settings.default_currency
 
+    month_start = today.replace(day=1)
+
     def d(days_ago: int) -> str:
-        return (today - timedelta(days=days_ago)).isoformat()
+        return max(month_start, today - timedelta(days=days_ago)).isoformat()
 
     def dfut(days_ahead: int) -> str:
         return (today + timedelta(days=days_ahead)).isoformat()

@@ -27,8 +27,8 @@ from .imap_sync import (
     sync_all_mailboxes,
     sync_mailbox,
 )
-from .judge import get_judge_status
 from .llm import fetch_openrouter_models
+from .log_buffer import get_recent_logs, install_log_buffer
 from .parser import compute_bill_dedup_hash, compute_txn_dedup_hash
 from .splits import (
     delete_transaction_split,
@@ -56,6 +56,19 @@ from .transfers import apply_counterparty_transfer_check, reconcile_internal_tra
 logger = logging.getLogger(__name__)
 
 SESSION_COOKIE = "hl_session"
+
+TXN_TYPE_DEFAULTS: dict[str, tuple[str | None, str]] = {
+    "expense": ("debit", "General"),
+    "income": ("credit", "Income"),
+    "credit": ("credit", "Credit"),
+    "investment": ("debit", "Investments"),
+    "bill_payment": ("debit", "Bill Payment"),
+    "refunded": ("credit", "Refunded"),
+    "self_transfer": (None, "Transfer"),
+    "settlement": (None, "Settlement"),
+    "borrowed": (None, "Borrowed"),
+}
+VALID_TXN_TYPES = tuple(TXN_TYPE_DEFAULTS.keys())
 
 
 class AppContext:
@@ -328,6 +341,8 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                 if category_type:
                     where.append("t.category_type = ?")
                     params.append(category_type)
+                if qs.get("needs_review") == "1":
+                    where.append("COALESCE(e.needs_review, 0) = 1")
                 if qs.get("show_card_acks") != "1":
                     # Hide redundant credit-card payment acknowledgment row (bank outflow row already shows the payment once)
                     where.append("NOT (COALESCE(t.transfer_kind, '') = 'card_payment' AND t.direction = 'credit' AND t.category_type = 'self_transfer')")
@@ -345,7 +360,12 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                     SELECT t.*, a.name AS account_name, a.identifier AS account_identifier,
                            a.owner_type AS account_owner_type,
                            a.account_type, u.display_name AS owner_name,
-                           e.received_at AS email_received_at
+                           e.received_at AS email_received_at,
+                           e.id AS email_log_id,
+                           e.sender AS email_sender,
+                           e.subject AS email_subject,
+                           COALESCE(e.needs_review, 0) AS needs_review,
+                           COALESCE(e.review_reason, '') AS review_reason
                     FROM transactions t
                     JOIN accounts a ON a.id = t.account_id
                     LEFT JOIN users u ON u.id = t.owner_user_id
@@ -398,7 +418,19 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                         d["location_visit_id"] = None
                         d["location_visit_user_id"] = None
                     items.append(d)
-                self._send_json(200, {"transactions": items})
+                with ctx.db.read() as conn:
+                    rev_row = conn.execute(
+                        """
+                        SELECT COUNT(*) AS cnt
+                        FROM transactions t
+                        JOIN accounts a ON a.id = t.account_id
+                        JOIN email_logs e ON e.id = t.raw_email_id
+                        WHERE (a.owner_type = 'joint' OR t.is_shared = 1 OR t.owner_user_id = ?)
+                          AND COALESCE(e.needs_review, 0) = 1
+                        """,
+                        (user["id"],),
+                    ).fetchone()
+                self._send_json(200, {"transactions": items, "needs_review_count": int(rev_row["cnt"] if rev_row else 0)})
                 return
 
             if path == "/api/splits":
@@ -545,12 +577,6 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                 self._send_json(200, {"mailboxes": [dict(r) for r in rows]})
                 return
 
-            if path == "/api/judge/status":
-                if not self._require_admin(user):
-                    return
-                self._send_json(200, get_judge_status(ctx.db))
-                return
-
             if path == "/api/regex-rules":
                 if not self._require_admin(user):
                     return
@@ -559,6 +585,19 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                         "SELECT * FROM regex_rules ORDER BY enabled DESC, hits DESC, id DESC"
                     ).fetchall()
                 self._send_json(200, {"rules": [dict(r) for r in rows]})
+                return
+
+            if path == "/api/admin/logs":
+                if not self._require_admin(user):
+                    return
+                try:
+                    limit = max(1, min(500, int(qs.get("limit", "500") or 500)))
+                except ValueError:
+                    limit = 500
+                self._send_json(
+                    200,
+                    get_recent_logs(limit=limit, level=qs.get("level", ""), query=qs.get("q", "")),
+                )
                 return
 
             if path == "/api/llm-examples":
@@ -570,22 +609,16 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
             if path == "/api/email-logs":
                 if not self._require_admin(user):
                     return
-                only_review = qs.get("needs_review") == "1"
-                where_sql = "WHERE e.needs_review = 1" if only_review else ""
                 with ctx.db.read() as conn:
                     rows = conn.execute(
-                        f"""
+                        """
                         SELECT e.id, e.mailbox_id, m.label AS mailbox_label, e.sender, e.subject, e.body_preview, e.received_at,
                                e.status, e.parse_method, e.matched_rule_id, e.parsed_json,
-                               e.llm_model, e.llm_tokens, e.judge_verdict, e.judge_reason,
-                               e.judge_model, e.judge_tokens, e.judge_date,
-                               COALESCE(e.needs_review, 0) AS needs_review,
-                               COALESCE(e.review_reason, '') AS review_reason,
+                               e.llm_model, e.llm_tokens,
                                e.example_matched_id, e.linked_txn_id, e.linked_bill_id,
                                e.detail, e.created_at
                         FROM email_logs e
                         LEFT JOIN mailboxes m ON m.id = e.mailbox_id
-                        {where_sql}
                         ORDER BY e.id DESC
                         LIMIT 80
                         """
@@ -596,16 +629,11 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                             COUNT(*) AS total,
                             COALESCE(SUM(CASE WHEN parse_method = 'llm' THEN 1 ELSE 0 END), 0) AS llm_calls,
                             COALESCE(SUM(CASE WHEN parse_method = 'learned_regex' THEN 1 ELSE 0 END), 0) AS learned_hits,
-                            COALESCE(SUM(CASE WHEN COALESCE(needs_review, 0) = 1 THEN 1 ELSE 0 END), 0) AS needs_review_count,
-                            COALESCE(SUM(llm_tokens), 0) AS llm_tokens,
-                            COALESCE(SUM(judge_tokens), 0) AS judge_tokens
+                            COALESCE(SUM(llm_tokens), 0) AS llm_tokens
                         FROM email_logs
                         """
                     ).fetchone()
-                self._send_json(
-                    200,
-                    {"logs": [dict(r) for r in rows], "stats": dict(stats), "judge": get_judge_status(ctx.db)},
-                )
+                self._send_json(200, {"logs": [dict(r) for r in rows], "stats": dict(stats)})
                 return
 
             self._send_error(404, "Not found")
@@ -903,11 +931,13 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                     self._send_error(404, "Account not found")
                     return
                 txn_date = str(body.get("txn_date") or date.today().isoformat())
-                direction = "credit" if body.get("direction") == "credit" else "debit"
-                cat_type = str(body.get("category_type") or "expense")
-                if cat_type not in ("expense", "income", "investment", "self_transfer", "bill_payment"):
+                cat_type = str(body.get("category_type") or "expense").strip().lower()
+                if cat_type not in VALID_TXN_TYPES:
                     cat_type = "expense"
-                category = str(body.get("category") or "General").strip()
+                default_dir, default_cat = TXN_TYPE_DEFAULTS[cat_type]
+                raw_dir = str(body.get("direction") or "").strip().lower()
+                direction = raw_dir if raw_dir in ("debit", "credit") else (default_dir or "debit")
+                category = str(body.get("category") or default_cat).strip() or default_cat
                 merchant = str(body.get("merchant") or "Manual Entry").strip()
                 desc = str(body.get("description") or "").strip()
                 ref = str(body.get("reference_id") or "").strip()
@@ -1105,7 +1135,7 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
             if m_ctype:
                 tid = int(m_ctype.group(1))
                 new_type = str(body.get("category_type") or "").strip().lower()
-                if new_type not in ("expense", "income", "investment", "self_transfer", "bill_payment", "settlement", "refunded", "borrowed"):
+                if new_type not in VALID_TXN_TYPES:
                     self._send_error(400, "Invalid category_type")
                     return
                 with ctx.db.read() as conn:
@@ -1116,16 +1146,11 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                 if not row or (row["acct_owner_type"] == "personal" and row["owner_user_id"] != user["id"]):
                     self._send_error(404, "Transaction not found")
                     return
-                cat_map = {
-                    "self_transfer": "Transfer",
-                    "settlement": "Settlement",
-                    "investment": "Investments",
-                    "income": "Income",
-                    "bill_payment": "Bill Payment",
-                    "refunded": "Refunded",
-                    "borrowed": "Borrowed",
-                }
-                new_cat = cat_map.get(new_type, "General")
+                default_dir, default_cat = TXN_TYPE_DEFAULTS[new_type]
+                raw_dir = str(body.get("direction") or "").strip().lower()
+                new_dir = raw_dir if raw_dir in ("debit", "credit") else (default_dir or str(row["direction"] or "debit"))
+                raw_cat = str(body.get("category") or "").strip()
+                new_cat = raw_cat if raw_cat else default_cat
                 now = utc_now()
                 with ctx.db.write() as conn:
                     if new_type == "settlement":
@@ -1147,9 +1172,9 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                             to_uid = int(other_u["id"]) if other_u else None
                         to_uid_val = int(to_uid) if str(to_uid or "").isdigit() else None
                         conn.execute(
-                            "UPDATE transactions SET category_type = 'settlement', category = 'Settlement', "
+                            "UPDATE transactions SET direction = ?, category_type = 'settlement', category = ?, "
                             "transfer_kind = 'settlement', settlement_to_user_id = ?, is_shared = 0, updated_at = ? WHERE id = ?",
-                            (to_uid_val, now, tid),
+                            (new_dir, new_cat, to_uid_val, now, tid),
                         )
                         # Sync paired leg as settlement too (privacy-safe: only updates category_type/settlement_to_user_id)
                         if pair_row:
@@ -1163,17 +1188,18 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                             {
                                 "ok": True,
                                 "id": tid,
+                                "direction": new_dir,
                                 "category_type": "settlement",
-                                "category": "Settlement",
+                                "category": new_cat,
                                 "settlement_to_user_id": to_uid_val,
                             },
                         )
                         return
                     if new_type == "borrowed":
                         conn.execute(
-                            "UPDATE transactions SET category_type = 'borrowed', category = 'Borrowed', "
+                            "UPDATE transactions SET direction = ?, category_type = 'borrowed', category = ?, "
                             "transfer_kind = 'borrowed', is_shared = 0, settlement_to_user_id = NULL, updated_at = ? WHERE id = ?",
-                            (now, tid),
+                            (new_dir, new_cat, now, tid),
                         )
                         if row["transfer_pair_id"]:
                             conn.execute(
@@ -1181,16 +1207,16 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                                 "transfer_kind = 'borrowed', settlement_to_user_id = NULL, updated_at = ? WHERE id = ?",
                                 (now, int(row["transfer_pair_id"])),
                             )
-                        self._send_json(200, {"ok": True, "id": tid, "category_type": "borrowed", "category": "Borrowed"})
+                        self._send_json(200, {"ok": True, "id": tid, "direction": new_dir, "category_type": "borrowed", "category": new_cat})
                         return
                     conn.execute(
-                        "UPDATE transactions SET category_type = ?, category = ?, "
+                        "UPDATE transactions SET direction = ?, category_type = ?, category = ?, "
                         "transfer_pair_id = CASE WHEN ? = 'self_transfer' THEN transfer_pair_id ELSE NULL END, "
                         "transfer_kind = CASE WHEN ? = 'self_transfer' THEN transfer_kind ELSE '' END, "
                         "settlement_to_user_id = NULL, updated_at = ? WHERE id = ?",
-                        (new_type, new_cat, new_type, new_type, now, tid),
+                        (new_dir, new_type, new_cat, new_type, new_type, now, tid),
                     )
-                self._send_json(200, {"ok": True, "id": tid, "category_type": new_type, "category": new_cat})
+                self._send_json(200, {"ok": True, "id": tid, "direction": new_dir, "category_type": new_type, "category": new_cat})
                 return
 
             # Toggle visibility (#5): private personal expense <-> Home Expense
@@ -1531,30 +1557,8 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                     filter_match=match_mode,
                     limit=limit,
                     use_llm_fallback=bool(body.get("use_llm_fallback", False)),
-                    run_judge=bool(body.get("run_judge", False)),
                 )
                 self._send_json(200 if res.get("ok") else 400, res)
-                return
-
-            if path == "/api/judge/settings":
-                if not self._require_admin(user):
-                    return
-                if body.get("enabled") is not None:
-                    ctx.db.set_setting("judge_enabled", "1" if body.get("enabled") else "0")
-                if body.get("daily_sample_limit") is not None:
-                    try:
-                        lim = max(0, min(500, int(body.get("daily_sample_limit"))))
-                        ctx.db.set_setting("judge_daily_sample_limit", str(lim))
-                    except (TypeError, ValueError):
-                        self._send_error(400, "daily_sample_limit must be an integer")
-                        return
-                if body.get("random_seed") is not None:
-                    seed = str(body.get("random_seed") or "").strip()[:80]
-                    if seed:
-                        ctx.db.set_setting("judge_random_seed", seed)
-                if body.get("reset_start_date"):
-                    ctx.db.set_setting("judge_started_at", date.today().isoformat())
-                self._send_json(200, {"ok": True, "judge": get_judge_status(ctx.db)})
                 return
 
             m_rule_toggle = re.fullmatch(r"/api/regex-rules/(\d+)/toggle", path)
@@ -1664,8 +1668,6 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                     self._send_error(400, "At least one of subject or body is required")
                     return
                 owner_type = "joint" if body.get("owner_type") == "joint" else "personal"
-                run_judge_arg = body.get("run_judge")
-                run_judge_val = bool(run_judge_arg) if run_judge_arg is not None else None
                 res = process_email_message(
                     ctx.db,
                     ctx.settings,
@@ -1677,7 +1679,6 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                     owner_user_id=None if owner_type == "joint" else user["id"],
                     dry_run=bool(body.get("dry_run", False)),
                     use_llm_fallback=bool(body.get("use_llm_fallback", True)),
-                    run_judge=run_judge_val,
                 )
                 self._send_json(200, res)
                 return
@@ -1800,6 +1801,130 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                         ),
                     )
                 self._send_json(200, {"ok": True, "id": sid})
+                return
+
+            m_txn_put = re.fullmatch(r"/api/transactions/(\d+)", path)
+            if m_txn_put:
+                tid = int(m_txn_put.group(1))
+                with ctx.db.read() as conn:
+                    existing = conn.execute(
+                        "SELECT t.*, a.owner_type AS acct_owner_type, a.identifier AS acct_identifier, "
+                        "a.institution AS acct_institution "
+                        "FROM transactions t JOIN accounts a ON a.id = t.account_id WHERE t.id = ?",
+                        (tid,),
+                    ).fetchone()
+                if not existing or (existing["acct_owner_type"] == "personal" and existing["owner_user_id"] != user["id"]):
+                    self._send_error(404, "Transaction not found")
+                    return
+                new_type = str(body.get("category_type", existing["category_type"]) or existing["category_type"]).strip().lower()
+                if new_type not in VALID_TXN_TYPES:
+                    self._send_error(400, "Invalid category_type")
+                    return
+                default_dir, default_cat = TXN_TYPE_DEFAULTS[new_type]
+                raw_dir = str(body.get("direction") or "").strip().lower()
+                if raw_dir in ("debit", "credit"):
+                    new_dir = raw_dir
+                elif new_type != existing["category_type"] and default_dir is not None:
+                    new_dir = default_dir
+                else:
+                    new_dir = str(existing["direction"] or "debit")
+                try:
+                    new_amt = round(float(body.get("amount", existing["amount"])), 2)
+                except (TypeError, ValueError):
+                    self._send_error(400, "Invalid amount")
+                    return
+                if new_amt <= 0:
+                    self._send_error(400, "Amount must be positive")
+                    return
+                new_date = str(body.get("txn_date", existing["txn_date"]) or existing["txn_date"]).strip()[:10]
+                new_cat = str(body.get("category", "")).strip() if "category" in body else str(existing["category"] or default_cat)
+                if not new_cat:
+                    new_cat = default_cat
+                new_merchant = str(body.get("merchant", existing["merchant"]) or "Merchant NA").strip()[:80]
+                new_desc = str(body.get("description", existing["description"] or "")).strip()[:200]
+                new_notes = str(body.get("notes", existing["notes"] or "")).strip()[:500]
+                to_uid_val = existing["settlement_to_user_id"]
+                if new_type == "settlement":
+                    raw_to = body.get("settlement_to_user_id")
+                    if str(raw_to or "").isdigit():
+                        to_uid_val = int(raw_to)
+                    elif not to_uid_val:
+                        with ctx.db.read() as conn:
+                            other_u = conn.execute(
+                                "SELECT id FROM users WHERE id != ? ORDER BY id ASC LIMIT 1",
+                                (user["id"],),
+                            ).fetchone()
+                        to_uid_val = int(other_u["id"]) if other_u else None
+                else:
+                    to_uid_val = None
+                now = utc_now()
+                with ctx.db.write() as conn:
+                    conn.execute(
+                        "UPDATE transactions SET txn_date = ?, amount = ?, direction = ?, category_type = ?, "
+                        "category = ?, merchant = ?, description = ?, notes = ?, "
+                        "transfer_pair_id = CASE WHEN ? IN ('self_transfer', 'settlement', 'borrowed') THEN transfer_pair_id ELSE NULL END, "
+                        "transfer_kind = CASE WHEN ? = 'settlement' THEN 'settlement' WHEN ? = 'borrowed' THEN 'borrowed' "
+                        "WHEN ? = 'self_transfer' THEN transfer_kind ELSE '' END, "
+                        "settlement_to_user_id = ?, "
+                        "is_shared = CASE WHEN ? IN ('settlement', 'borrowed') THEN 0 ELSE is_shared END, "
+                        "updated_at = ? WHERE id = ?",
+                        (
+                            new_date, new_amt, new_dir, new_type, new_cat[:40], new_merchant, new_desc, new_notes,
+                            new_type, new_type, new_type, new_type, to_uid_val, new_type, now, tid,
+                        ),
+                    )
+                    if body.get("clear_review", True) and existing["raw_email_id"]:
+                        conn.execute(
+                            "UPDATE email_logs SET needs_review = 0, review_reason = '' WHERE id = ?",
+                            (int(existing["raw_email_id"]),),
+                        )
+                saved_example = None
+                if body.get("save_as_example") and existing["raw_email_id"] and (user.get("role") or "member") == "admin":
+                    try:
+                        expected_payload = {
+                            "kind": "transaction",
+                            "transaction": {
+                                "txn_date": new_date,
+                                "txn_time": str(existing["txn_time"] or ""),
+                                "amount": new_amt,
+                                "currency": str(existing["currency"] or ctx.settings.default_currency),
+                                "direction": new_dir,
+                                "category_type": new_type,
+                                "category": new_cat[:40],
+                                "merchant": new_merchant,
+                                "description": new_desc,
+                                "reference_id": str(existing["reference_id"] or ""),
+                                "account_identifier": str(existing["acct_identifier"] or ""),
+                                "institution": str(existing["acct_institution"] or ""),
+                            },
+                        }
+                        rev = apply_admin_review_to_email_log(
+                            ctx.db,
+                            ctx.settings,
+                            int(existing["raw_email_id"]),
+                            expected_json=expected_payload,
+                            apply_to_ledger=False,
+                            save_as_example=True,
+                        )
+                        saved_example = rev.get("saved_example")
+                    except Exception as exc:
+                        logger.warning("save_as_example_from_txn_failed txn=%s err=%s", tid, exc)
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "id": tid,
+                        "direction": new_dir,
+                        "category_type": new_type,
+                        "category": new_cat[:40],
+                        "amount": new_amt,
+                        "txn_date": new_date,
+                        "merchant": new_merchant,
+                        "description": new_desc,
+                        "notes": new_notes,
+                        "saved_example": saved_example,
+                    },
+                )
                 return
 
             m_ex_put = re.fullmatch(r"/api/llm-examples/(\d+)", path)
@@ -1988,6 +2113,7 @@ class QuietThreadingHTTPServer(ThreadingHTTPServer):
 
 
 def create_server(db: Database, settings: Settings) -> ThreadingHTTPServer:
+    install_log_buffer(500)
     ctx = AppContext(db, settings)
     handler = make_handler(ctx)
     return QuietThreadingHTTPServer((settings.host, settings.port), handler)

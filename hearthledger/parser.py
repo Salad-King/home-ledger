@@ -186,6 +186,10 @@ CREDIT_RE = re.compile(
     r"\b(credited|received|refund(?:ed)?|cashback|salary|deposit(?:ed)?|dividend|reversal)\b",
     re.IGNORECASE,
 )
+INCOME_SIGNAL_RE = re.compile(
+    r"\b(salary|payroll|dividend|stipend|pension|bonus|interest\s+credited|freelance|wages?)\b",
+    re.IGNORECASE,
+)
 
 DATE_FORMATS = (
     "%Y-%m-%d",
@@ -389,6 +393,10 @@ def guess_category(text: str, category_type: str = "expense") -> str:
         return "Transfer"
     if category_type == "bill_payment":
         return "Bill Payment"
+    if category_type == "credit":
+        return "Credit"
+    if category_type == "refunded":
+        return "Refunded"
     low = text.lower()
     for category, keywords in CATEGORY_KEYWORDS:
         if any(kw in low for kw in keywords):
@@ -575,7 +583,7 @@ def parse_transaction_regex(
         category_type = "expense"
     elif is_credit:
         direction = "credit"
-        category_type = "income"
+        category_type = "income" if INCOME_SIGNAL_RE.search(text) else "credit"
     else:
         return None
 
@@ -778,8 +786,8 @@ def apply_single_learned_rule(
     if direction not in ("debit", "credit"):
         direction = "credit" if CREDIT_RE.search(text) and not DEBIT_RE.search(text) else "debit"
     cat_type = str(fixed.get("category_type") or "").lower()
-    if cat_type not in ("expense", "income", "investment", "self_transfer", "bill_payment"):
-        cat_type = "expense" if direction == "debit" else "income"
+    if cat_type not in ("expense", "income", "credit", "investment", "self_transfer", "bill_payment", "refunded", "borrowed", "settlement"):
+        cat_type = "expense" if direction == "debit" else ("income" if INCOME_SIGNAL_RE.search(text) else "credit")
     merchant = (
         _extract_group(str(patterns.get("merchant") or ""), text)
         or str(fixed.get("merchant") or "")

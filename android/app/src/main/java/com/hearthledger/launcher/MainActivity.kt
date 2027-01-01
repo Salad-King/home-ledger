@@ -3,6 +3,7 @@ package com.hearthledger.launcher
 import android.annotation.SuppressLint
 import android.app.AlertDialog
 import android.content.Intent
+import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.Typeface
 import android.net.Uri
@@ -24,6 +25,10 @@ import android.widget.ProgressBar
 import android.widget.TextView
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.concurrent.Executors
@@ -37,6 +42,34 @@ class MainActivity : AppCompatActivity() {
         const val DEFAULT_LAN = "http://192.0.2.10:3005"
         const val DEFAULT_ZT = "http://198.51.100.10:3005"
         const val TIMEOUT_MS = 2000
+
+        private val ANDROID_TOPBAR_FIX_JS = """
+            (function () {
+              if (document.getElementById('hl-android-fixes')) return;
+              var st = document.createElement('style');
+              st.id = 'hl-android-fixes';
+              st.textContent = [
+                '@media (max-width: 820px) {',
+                '  .topbar { display: flex !important; flex-wrap: wrap !important; align-items: center !important; gap: 8px !important; padding: 8px 12px !important; }',
+                '  .topbar .brand-row.compact { order: 1; margin-right: auto; min-width: 0; }',
+                '  .topbar .brand-name { font-size: 1rem; white-space: nowrap; }',
+                '  .topbar-actions { display: contents !important; }',
+                '  #user-pill { order: 2; max-width: 110px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 0.78rem; padding: 3px 8px; }',
+                '  #btn-logout { order: 3; white-space: nowrap; }',
+                '  .topbar::after { content: ""; order: 4; flex-basis: 100%; height: 0; }',
+                '  .month-nav, #month-picker { order: 5; margin-right: auto; max-width: calc(100% - 76px); }',
+                '  .month-nav-label { min-width: 72px; padding: 0 6px; font-size: 0.82rem; }',
+                '  .month-nav-btn { width: 28px; height: 28px; }',
+                '  .month-nav-today { font-size: 0.72rem; padding: 0 7px; }',
+                '  #btn-sync-top { order: 6; white-space: nowrap; }',
+                '  .month-popover { left: 0 !important; right: auto !important; max-width: calc(100vw - 24px) !important; }',
+                '  .tab-nav { -webkit-overflow-scrolling: touch; gap: 4px; padding: 4px; }',
+                '  .tab-btn { padding: 8px 11px; font-size: 0.84rem; }',
+                '}'
+              ].join('\n');
+              (document.head || document.documentElement).appendChild(st);
+            })();
+        """.trimIndent()
     }
 
     private lateinit var webView: WebView
@@ -61,8 +94,28 @@ class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        val root = FrameLayout(this).apply {
-            setBackgroundColor(Color.parseColor("#f5f4f0"))
+        // Stay clear of status bar, camera cutout (e.g. S24 Ultra), navigation bar & keyboard
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        val isDark = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
+            Configuration.UI_MODE_NIGHT_YES
+        val surfaceBg = if (isDark) Color.parseColor("#111614") else Color.parseColor("#f5f4f0")
+        val statusBg = Color.parseColor("#0f6e5b")
+        window.statusBarColor = statusBg
+        window.navigationBarColor = surfaceBg
+        WindowInsetsControllerCompat(window, window.decorView).apply {
+            isAppearanceLightStatusBars = false
+            isAppearanceLightNavigationBars = !isDark
+        }
+
+        val statusBarSpacer = View(this).apply {
+            setBackgroundColor(statusBg)
+        }
+        val contentFrame = FrameLayout(this).apply {
+            setBackgroundColor(surfaceBg)
+        }
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(surfaceBg)
         }
 
         webView = WebView(this).apply {
@@ -76,6 +129,7 @@ class MainActivity : AppCompatActivity() {
             webViewClient = object : WebViewClient() {
                 override fun onPageFinished(view: WebView?, url: String?) {
                     super.onPageFinished(view, url)
+                    view?.evaluateJavascript(ANDROID_TOPBAR_FIX_JS, null)
                     statusOverlay.visibility = View.GONE
                     webView.visibility = View.VISIBLE
                 }
@@ -148,9 +202,28 @@ class MainActivity : AppCompatActivity() {
             addView(editUrlsBtn)
         }
 
-        root.addView(webView, FrameLayout.LayoutParams(-1, -1))
-        root.addView(statusOverlay, FrameLayout.LayoutParams(-1, -1))
+        contentFrame.addView(webView, FrameLayout.LayoutParams(-1, -1))
+        contentFrame.addView(statusOverlay, FrameLayout.LayoutParams(-1, -1))
+        root.addView(statusBarSpacer, LinearLayout.LayoutParams(-1, 0))
+        root.addView(contentFrame, LinearLayout.LayoutParams(-1, 0, 1f))
         setContentView(root)
+
+        ViewCompat.setOnApplyWindowInsetsListener(root) { _, windowInsets ->
+            val bars = windowInsets.getInsets(
+                WindowInsetsCompat.Type.systemBars() or
+                    WindowInsetsCompat.Type.displayCutout()
+            )
+            val ime = windowInsets.getInsets(WindowInsetsCompat.Type.ime())
+            val topInset = bars.top
+            val bottomInset = maxOf(bars.bottom, ime.bottom)
+
+            statusBarSpacer.layoutParams = statusBarSpacer.layoutParams.apply {
+                height = topInset
+            }
+            contentFrame.setPadding(bars.left, 0, bars.right, bottomInset)
+            WindowInsetsCompat.CONSUMED
+        }
+        ViewCompat.requestApplyInsets(root)
 
         probeAndLoad()
     }

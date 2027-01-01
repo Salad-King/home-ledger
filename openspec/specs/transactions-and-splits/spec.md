@@ -5,8 +5,13 @@ Support private-to-home expense sharing with exact-amount or percentage splits, 
 
 ## Requirements
 
-### Requirement: Transaction Categories and Manual Reclassification
-The system SHALL allow owners (or either user for joint rows) to reclassify transactions via `POST /api/transactions/{id}/category-type` into `expense`, `income`, `investment`, `self_transfer`, `settlement`, `borrowed`, `bill_payment`, or `refunded`. Only `expense` debits SHALL count toward genuine spending totals; `refunded`, `borrowed`, `self_transfer`, `settlement`, and `bill_payment` SHALL remain retained in history without inflating spends.
+### Requirement: Transaction Categories, Direction Defaults, and Manual Editing
+The system SHALL allow owners (or either user for joint rows) to edit transactions via `PUT /api/transactions/{id}` or reclassify via `POST /api/transactions/{id}/category-type` into `expense`, `credit`, `income`, `investment`, `self_transfer`, `settlement`, `borrowed`, `bill_payment`, or `refunded`. Changing `category_type` SHALL apply sensible default `direction` and generic `category` via `TXN_TYPE_DEFAULTS` (e.g., `expense`→`debit`/`General`, `credit`→`credit`/`Credit`, `income`→`credit`/`Income`, `investment`→`debit`/`Investments`, `bill_payment`→`debit`/`Bill Payment`, `refunded`→`credit`/`Refunded`) unless explicitly overridden by the user.
+
+#### Scenario: Switching Income to Expense flips direction to debit
+- **GIVEN** a transaction has `direction: "credit"` and `category_type: "income"`
+- **WHEN** the owner updates `category_type` to `"expense"` without specifying `direction`
+- **THEN** `direction` updates to `"debit"`, `category` defaults to `"General"`, and the UI renders `−` instead of `+`
 
 #### Scenario: Mark cancelled order as refunded
 - **GIVEN** a credit card debit transaction for `₹1,41,588.00` was cancelled and refunded without a refund email
@@ -35,7 +40,7 @@ The system SHALL calculate each partner's personal-covered Home Expenses plus jo
 - **THEN** the Month-End Reconciliation updates to show User 2 owes User 1 `₹2,000.00`
 
 ### Requirement: Broad Search and Redundant Card-Ack Filtering
-`GET /api/transactions` SHALL match `?q=` against merchant, description, category, amount, date, account name, and last-4 identifier. By default, redundant credit-card payment acknowledgment rows (`transfer_kind = 'card_payment'`, `direction = 'credit'`, `category_type = 'self_transfer'`) SHALL be hidden unless `show_card_acks=1` is passed.
+`GET /api/transactions` SHALL match `?q=` against merchant, description, category, notes, amount, date, account name, and last-4 identifier, and SHALL support `?needs_review=1` (returning `needs_review_count`) joined from `email_logs`. By default, redundant credit-card payment acknowledgment rows (`transfer_kind = 'card_payment'`, `direction = 'credit'`, `category_type = 'self_transfer'`) SHALL be hidden unless `show_card_acks=1` is passed.
 
 #### Scenario: Search by exact amount or card last-4
 - **GIVEN** transactions exist across multiple cards

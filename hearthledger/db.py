@@ -75,8 +75,6 @@ CREATE TABLE IF NOT EXISTS regex_rules (
     sample_subject TEXT DEFAULT '',
     enabled INTEGER NOT NULL DEFAULT 1,
     hits INTEGER NOT NULL DEFAULT 0,
-    judge_pass INTEGER NOT NULL DEFAULT 0,
-    judge_fail INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -96,11 +94,6 @@ CREATE TABLE IF NOT EXISTS email_logs (
     parsed_json TEXT DEFAULT '',
     llm_model TEXT DEFAULT '',
     llm_tokens INTEGER NOT NULL DEFAULT 0,
-    judge_verdict TEXT DEFAULT '',                     -- pass | fail | skipped | ''
-    judge_reason TEXT DEFAULT '',
-    judge_model TEXT DEFAULT '',
-    judge_tokens INTEGER NOT NULL DEFAULT 0,
-    judge_date TEXT DEFAULT '',
     detail TEXT DEFAULT '',
     created_at TEXT NOT NULL,
     UNIQUE(message_id),
@@ -397,11 +390,6 @@ class Database:
             self._ensure_column(conn, "email_logs", "body_preview", "TEXT DEFAULT ''")
             self._ensure_column(conn, "email_logs", "matched_rule_id", "INTEGER")
             self._ensure_column(conn, "email_logs", "parsed_json", "TEXT DEFAULT ''")
-            self._ensure_column(conn, "email_logs", "judge_verdict", "TEXT DEFAULT ''")
-            self._ensure_column(conn, "email_logs", "judge_reason", "TEXT DEFAULT ''")
-            self._ensure_column(conn, "email_logs", "judge_model", "TEXT DEFAULT ''")
-            self._ensure_column(conn, "email_logs", "judge_tokens", "INTEGER NOT NULL DEFAULT 0")
-            self._ensure_column(conn, "email_logs", "judge_date", "TEXT DEFAULT ''")
             self._ensure_column(conn, "transactions", "transfer_pair_id", "INTEGER")
             self._ensure_column(conn, "transactions", "transfer_kind", "TEXT DEFAULT ''")
             self._ensure_column(conn, "transactions", "settlement_to_user_id", "INTEGER")

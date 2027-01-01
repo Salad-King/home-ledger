@@ -198,7 +198,7 @@ def seed_templates_from_logs(db: Database) -> dict[str, int]:
     with db.read() as conn:
         rows = conn.execute(
             """
-            SELECT e.sender, e.subject, e.body_preview, e.matched_rule_id, e.judge_verdict
+            SELECT e.sender, e.subject, e.body_preview, e.matched_rule_id
             FROM email_logs e
             JOIN regex_rules r ON r.id = e.matched_rule_id
             WHERE e.status IN ('parsed_txn', 'parsed_bill')
@@ -210,14 +210,13 @@ def seed_templates_from_logs(db: Database) -> dict[str, int]:
 
     seen_ids: set[int] = set()
     for r in rows:
-        verdict = (r["judge_verdict"] or "").strip().lower()
         res = upsert_template_rule(
             db,
             sender=r["sender"] or "",
             subject=r["subject"] or "",
             body=r["body_preview"] or "",
             regex_rule_id=int(r["matched_rule_id"]),
-            verdict=verdict if verdict in ("pass", "fail") else "",
+            verdict="",
         )
         seen_ids.add(int(res["id"]))
 

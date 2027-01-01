@@ -10,7 +10,7 @@ _EMAIL_ANGLE_RE = re.compile(r"<([^>]+@[^>]+)>")
 _EMAIL_BARE_RE = re.compile(r"([A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,})")
 
 VALID_DIRECTIONS = ("debit", "credit")
-VALID_CATEGORY_TYPES = ("expense", "income", "investment", "self_transfer", "bill_payment")
+VALID_CATEGORY_TYPES = ("expense", "income", "credit", "investment", "self_transfer", "bill_payment", "refunded", "borrowed", "settlement")
 VALID_BILL_TYPES = ("credit_card", "utility", "loan", "subscription", "other")
 
 

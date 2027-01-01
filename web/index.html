@@ -12,7 +12,7 @@
   <link rel="icon" href="/icon.svg" type="image/svg+xml" />
   <link rel="apple-touch-icon" href="/icon.svg" />
   <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" crossorigin="" />
-  <link rel="stylesheet" href="/styles.css?v=39" />
+  <link rel="stylesheet" href="/styles.css?v=41" />
 </head>
 <body>
   <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
@@ -78,7 +78,13 @@
         <span class="brand-name">HomeLedger</span>
       </div>
       <div class="topbar-actions">
-        <input type="month" id="month-picker" class="month-input" title="Month" />
+        <div class="month-nav" role="group" aria-label="Month navigation">
+          <button type="button" id="btn-month-prev" class="month-nav-btn" title="Previous month" aria-label="Previous month">‹</button>
+          <button type="button" id="btn-month-label" class="month-nav-label" title="Choose month" aria-haspopup="true" aria-expanded="false">Jan 2027</button>
+          <button type="button" id="btn-month-next" class="month-nav-btn" title="Next month" aria-label="Next month">›</button>
+          <button type="button" id="btn-month-today" class="month-nav-today" title="Jump to current month" disabled>Today</button>
+          <div id="month-popover" class="month-popover hidden" role="dialog" aria-label="Select month"></div>
+        </div>
         <button id="btn-sync-top" class="btn btn-ghost btn-sm" title="Sync mailboxes now">Sync</button>
         <span id="user-pill" class="user-pill"></span>
         <button id="btn-logout" class="btn btn-ghost btn-sm">Sign out</button>
@@ -182,6 +188,7 @@
             <button data-scope="all" class="filter-pill active">All Visible</button>
             <button data-scope="home" class="filter-pill">Home / Shared</button>
             <button data-scope="personal" class="filter-pill">My Personal</button>
+            <button data-scope="review" class="filter-pill">Needs Review <span id="txn-review-badge" class="badge hidden">0</span></button>
           </div>
           <div class="toolbar-right">
             <select id="txn-account-filter" class="month-input" title="Filter by card or account">
@@ -387,12 +394,13 @@
               <button type="submit" class="btn btn-primary btn-sm">Save Alert Settings</button>
             </form>
             <details class="details-box">
-              <summary>OpenRouter Fallback Model (optional LLM)</summary>
+              <summary>Fallback LLM Model (local NuExtract3 or OpenRouter)</summary>
               <div id="llm-status-box" class="small muted" style="margin:8px 0"></div>
               <form id="llm-form" class="form-stack">
-                <label>OpenRouter Fallback Model
-                  <input name="openrouter_model" list="openrouter-model-list" placeholder="z-ai/glm-5.3-flash" autocomplete="off" />
+                <label>Fallback Model Name
+                  <input name="openrouter_model" list="openrouter-model-list" placeholder="NuExtract3" autocomplete="off" />
                   <datalist id="openrouter-model-list">
+                    <option value="NuExtract3">NuExtract3 (local llama.cpp extraction)</option>
                     <option value="z-ai/glm-5.3-flash">z-ai/glm-5.3-flash ($0.075/$0.25 per 1M)</option>
                     <option value="z-ai/glm-4.7-flash">z-ai/glm-4.7-flash ($0.0605/$0.40 per 1M)</option>
                     <option value="google/gemini-2.5-flash-lite">google/gemini-2.5-flash-lite ($0.10/$0.40 per 1M)</option>
@@ -459,7 +467,6 @@
                 <label>Emails to Pull <input name="limit" type="number" min="1" max="20" value="5" /></label>
                 <div style="display:flex;align-items:flex-end;gap:12px;padding-bottom:6px;flex-wrap:wrap">
                   <label style="flex-direction:row;align-items:center;gap:6px"><input type="checkbox" name="use_llm_fallback" style="width:auto" /> Use LLM fallback</label>
-                  <label style="flex-direction:row;align-items:center;gap:6px"><input type="checkbox" name="run_judge" style="width:auto" /> Run Judge</label>
                 </div>
               </div>
               <div class="row-actions">
@@ -488,7 +495,6 @@
               </div>
               <label>Email Body (optional if subject set) <textarea name="body" rows="4" placeholder="Paste a bank debit alert, SIP email, or credit card statement reminder..."></textarea></label>
               <div class="row-actions" style="align-items:center;flex-wrap:wrap">
-                <label style="flex-direction:row;align-items:center;gap:6px;margin-right:auto;font-size:0.83rem"><input type="checkbox" name="run_judge" style="width:auto" /> Audit with LLM Judge</label>
                 <button type="button" id="btn-preview-email" class="btn btn-ghost">Preview Parse</button>
                 <button type="submit" class="btn btn-primary">Ingest into DB</button>
               </div>
@@ -499,24 +505,9 @@
 
         <details class="card card-collapse">
           <summary class="collapse-head">
-            <h3>LLM-as-a-Judge &amp; Learned Regex Rules</h3>
-            <span id="judge-phase-badge" class="pill pill-shared"></span>
+            <h3>Learned Regex Rules</h3>
           </summary>
           <div class="collapse-body">
-            <p id="judge-summary" class="muted small"></p>
-            <form id="judge-form" class="form-stack" style="margin-bottom:14px">
-              <div class="grid-3">
-                <label style="flex-direction:row;align-items:center;gap:8px;padding-top:20px">
-                  <input name="enabled" type="checkbox" style="width:auto" /> Judge Enabled
-                </label>
-                <label>Daily Sample Cap (after Month 1) <input name="daily_sample_limit" type="number" min="0" max="500" value="10" /></label>
-                <label>Random Seed <input name="random_seed" placeholder="home-ledger-judge-v1" /></label>
-              </div>
-              <div class="row-actions">
-                <button type="button" id="btn-reset-judge-week1" class="btn btn-ghost btn-sm">Restart Month 1 (100%)</button>
-                <button type="submit" class="btn btn-primary btn-sm">Save Judge Settings</button>
-              </div>
-            </form>
             <div class="table-wrap">
               <table class="data-table">
                 <thead>
@@ -524,7 +515,6 @@
                     <th>Rule</th>
                     <th>Kind</th>
                     <th>Hits</th>
-                    <th>Judge (P/F)</th>
                     <th>Status</th>
                     <th>Actions</th>
                   </tr>
@@ -551,17 +541,11 @@
 
         <details class="card card-collapse">
           <summary class="collapse-head">
-            <h3>Recent Email Ingestion Log</h3>
+            <h3>Recent Email Processing Log</h3>
             <span id="log-stats" class="muted small"></span>
           </summary>
           <div class="collapse-body">
-            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:10px">
-              <p class="muted small" style="margin:0">Click <strong>Reprocess (LLM)</strong> to re-run any email with few-shot examples &amp; balance context, or <strong>Review</strong> to fix fields &amp; save as a sender example.</p>
-              <div class="pill-group">
-                <button type="button" id="btn-logs-all" class="filter-pill active">All</button>
-                <button type="button" id="btn-logs-review" class="filter-pill">Needs Review <span id="logs-review-badge" class="badge hidden">0</span></button>
-              </div>
-            </div>
+            <p class="muted small" style="margin:0 0 10px">Read-only history of processed emails. Review and fix transactions directly in the <strong>Transactions</strong> tab.</p>
             <div class="table-wrap">
               <table class="data-table">
                 <thead>
@@ -569,13 +553,37 @@
                     <th>Subject &amp; Contents</th>
                     <th>Status</th>
                     <th>Parser / Example</th>
-                    <th>Judge</th>
                     <th>Actions</th>
                   </tr>
                 </thead>
                 <tbody id="email-logs-body"></tbody>
               </table>
             </div>
+          </div>
+        </details>
+
+        <details class="card card-collapse" id="admin-logs-details">
+          <summary class="collapse-head">
+            <h3>Application Logs (Last 500 Lines)</h3>
+            <span id="admin-logs-count" class="muted small"></span>
+          </summary>
+          <div class="collapse-body">
+            <div class="toolbar" style="margin-bottom:8px;gap:8px;flex-wrap:wrap">
+              <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+                <select id="admin-logs-level" class="month-input" title="Log level">
+                  <option value="">All Levels</option>
+                  <option value="INFO">INFO</option>
+                  <option value="WARNING">WARNING</option>
+                  <option value="ERROR">ERROR</option>
+                </select>
+                <input id="admin-logs-search" class="search-input" placeholder="Filter log lines..." />
+              </div>
+              <div class="row-actions" style="margin:0">
+                <button type="button" id="btn-copy-admin-logs" class="btn btn-ghost btn-sm">Copy</button>
+                <button type="button" id="btn-refresh-admin-logs" class="btn btn-primary btn-sm">Refresh</button>
+              </div>
+            </div>
+            <pre id="admin-logs-output" class="code-box" style="margin:0;white-space:pre-wrap;word-break:break-word;max-height:420px;overflow:auto;font-size:0.74rem;line-height:1.45">Expand or click Refresh to load recent logs.</pre>
           </div>
         </details>
 
@@ -617,6 +625,6 @@
   </div>
 
   <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin=""></script>
-  <script src="/app.js?v=39"></script>
+  <script src="/app.js?v=42"></script>
 </body>
 </html>

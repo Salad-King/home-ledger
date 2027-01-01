@@ -14,7 +14,26 @@ The transaction list UI SHALL keep resting rows clean and unobtrusive by hiding 
 - **THEN** `.txn-actions` smoothly expands below `.txn-top` while leaving merchant, metadata, and amount fully visible
 
 ### Requirement: Low-Attention Sections Collapsed by Default
-The **Bills → My Reminder Alerts** card SHALL display only unread alerts by default and place read alert history inside a collapsed `<details>` toggle (`Show alert history (N)`). The **Sync & Settings** tab SHALL keep **Email Mailboxes (IMAP)** and **My Alert Delivery Channels** expanded while collapsing **OpenRouter Fallback Model**, **Batch Preview**, **Paste Email Tester**, **LLM-as-a-Judge & Learned Regex Rules**, **Recent Email Ingestion Log**, and **Household Members** by default.
+The **Bills → My Reminder Alerts** card SHALL display only unread alerts by default and place read alert history inside a collapsed `<details>` toggle (`Show alert history (N)`). The **Sync & Settings** tab SHALL keep **Email Mailboxes (IMAP)** and **My Alert Delivery Channels** expanded while collapsing **Fallback LLM Model**, **Batch Preview**, **Paste Email Tester**, **Learned Regex Rules**, **LLM Few-Shot Examples**, **Recent Email Processing Log**, **Application Logs (Last 500 Lines)**, and **Household Members** by default.
+
+### Requirement: Admin Application Log Viewer
+The backend SHALL attach a thread-safe 500-line in-memory ring-buffer handler (`hearthledger/log_buffer.py`) to the root logger and expose `GET /api/admin/logs?limit=500&level=&q=` restricted strictly to admin users (`403` for non-admin members).
+
+#### Scenario: Member denied access to application logs
+- **GIVEN** an authenticated non-admin member requests `GET /api/admin/logs`
+- **WHEN** the server checks RBAC
+- **THEN** the response is HTTP `403`
+
+### Requirement: Click-Only Month Navigation
+The topbar SHALL provide previous/next month buttons (`‹` / `›`), a clickable month label opening a year + 4×3 month grid popover, and a permanently rendered `Today` button disabled when viewing the current real month so control widths never shift.
+
+#### Scenario: Today button disabled on current month
+- **GIVEN** the user navigates back to the current real month
+- **WHEN** `updateMonthNav()` runs
+- **THEN** the `Today` button remains visible in place with `disabled = true`
+
+### Requirement: Android Launcher Safe Insets, Topbar Layout, and Icon
+The Android wrapper (`android/`) targeting API 35 SHALL apply `WindowInsetsCompat` padding for `systemBars`, `displayCutout`, and `ime` with a `#0f6e5b` top spacer so content never clips under the front camera cutout (e.g., Galaxy S24 Ultra), inject narrow-screen CSS to stack `.topbar` into two balanced rows, and ship vector adaptive launcher icons matching `web/icon.svg`.
 
 #### Scenario: All alerts read
 - **GIVEN** a user has 20 read alerts and 0 unread alerts

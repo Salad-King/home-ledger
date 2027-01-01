@@ -15,7 +15,6 @@ from hearthledger.config import Settings
 from hearthledger.db import Database
 from hearthledger.demo import seed_demo_data
 from hearthledger.imap_sync import preview_mailbox_emails, process_email_message
-from hearthledger.judge import get_judge_status, should_run_judge
 from hearthledger.parser import email_matches_filters, parse_email_regex
 from hearthledger.transfers import reconcile_internal_transfers
 from hearthledger.server import create_server
@@ -339,8 +338,6 @@ class TestOpenRouterFallbackAndBilling(unittest.TestCase):
             settings = _make_settings(tmp)
             db = Database(settings.db_path)
             seed_demo_data(db, settings)
-            # Disable judge so only fallback + synthesis fire on email #1
-            db.set_setting("judge_enabled", "0")
 
             extract_resp = json.dumps(
                 {
@@ -452,41 +449,28 @@ class TestOpenRouterFallbackAndBilling(unittest.TestCase):
                 self.assertIn("FreshBake", log2["body_preview"])
             db.close()
 
-    def test_judge_week1_all_then_daily_10_cap_with_seed(self):
-        with tempfile.TemporaryDirectory() as td:
-            tmp = Path(td)
-            settings = _make_settings(tmp)
-            db = Database(settings.db_path)
-            start = date.today() - timedelta(days=2)
-            db.set_setting("judge_started_at", start.isoformat())
-            db.set_setting("judge_daily_sample_limit", "10")
-            db.set_setting("judge_random_seed", "my-seed")
+    def test_credit_vs_income_and_type_change_updates_direction(self):
+        # Generic credit email -> credit (NOT income); salary email -> income
+        r_generic = parse_email_regex(
+            "alerts@hdfcbank.net",
+            "Amount credited to A/c XX4321",
+            "Rs. 500.00 credited to your A/c XX4321 by Amazon on 2026-12-20.",
+            fallback_date="2026-12-20",
+        )
+        self.assertEqual(r_generic.kind, "transaction")
+        self.assertEqual(r_generic.transaction.direction, "credit")
+        self.assertEqual(r_generic.transaction.category_type, "credit")
+        self.assertEqual(r_generic.transaction.category, "Credit")
 
-            # Day 3 (inside Month 1 / 30 days): judges every request
-            ok, reason = should_run_judge(db, "msg-1", today_str=date.today().isoformat())
-            self.assertTrue(ok)
-            self.assertIn("month1", reason)
-
-            # Day 15 (still inside Month 1): still judges every request
-            mid_month = (start + timedelta(days=14)).isoformat()
-            st_mid = get_judge_status(db, today_str=mid_month)
-            self.assertEqual(st_mid["phase"], "month1_all")
-
-            # Day 35 (after Month 1): sampling mode, stops after 10 judged today
-            after_month = (start + timedelta(days=34)).isoformat()
-            st = get_judge_status(db, today_str=after_month)
-            self.assertEqual(st["phase"], "daily_sample")
-            with db.write() as conn:
-                for i in range(10):
-                    conn.execute(
-                        "INSERT INTO email_logs(message_id, subject, status, parse_method, judge_verdict, judge_date, created_at) "
-                        "VALUES (?, 's', 'parsed_txn', 'regex', 'pass', ?, ?)",
-                        (f"j-{i}", after_month, f"{after_month}T10:00:00Z"),
-                    )
-            ok_cap, reason_cap = should_run_judge(db, "msg-11", today_str=after_month)
-            self.assertFalse(ok_cap)
-            self.assertEqual(reason_cap, "daily_cap_reached")
-            db.close()
+        r_salary = parse_email_regex(
+            "alerts@hdfcbank.net",
+            "Salary credited",
+            "Rs. 80,000.00 salary credited to your A/c XX4321 on 2026-12-30.",
+            fallback_date="2026-12-30",
+        )
+        self.assertEqual(r_salary.kind, "transaction")
+        self.assertEqual(r_salary.transaction.direction, "credit")
+        self.assertEqual(r_salary.transaction.category_type, "income")
 
     def test_email_template_fingerprint_similarity_and_finalization(self):
         from hearthledger.templates import find_best_template, upsert_template_rule
@@ -524,8 +508,8 @@ class TestOpenRouterFallbackAndBilling(unittest.TestCase):
 
             with db.write() as conn:
                 conn.execute(
-                    "INSERT INTO email_logs(message_id, sender, subject, body_preview, status, parse_method, matched_rule_id, judge_verdict, created_at) "
-                    "VALUES ('m-seed-1', 'alerts@hdfcbank.net', 'HDFC Alert', 'Rs. 250.00 spent on XX4321 at Cafe on 2026-12-10', 'parsed_txn', 'learned_regex', ?, 'pass', '2026-12-10T10:00:00Z')",
+                    "INSERT INTO email_logs(message_id, sender, subject, body_preview, status, parse_method, matched_rule_id, created_at) "
+                    "VALUES ('m-seed-1', 'alerts@hdfcbank.net', 'HDFC Alert', 'Rs. 250.00 spent on XX4321 at Cafe on 2026-12-10', 'parsed_txn', 'learned_regex', ?, '2026-12-10T10:00:00Z')",
                     (rid,),
                 )
             seeded = seed_templates_from_logs(db)
@@ -673,9 +657,9 @@ class TestOpenRouterFallbackAndBilling(unittest.TestCase):
             self.assertEqual(tc_row["category_type"], "self_transfer")
             self.assertEqual(td_row["transfer_pair_id"], r_cred["transaction_id"])
             self.assertEqual(tc_row["transfer_pair_id"], r_deb["transaction_id"])
-            # Same-account refund untouched
+            # Same-account refund untouched (generic credit, NOT forced to income)
             self.assertEqual(tb_row["category_type"], "expense")
-            self.assertEqual(tr_row["category_type"], "income")
+            self.assertEqual(tr_row["category_type"], "credit")
             # One-sided joint account move detected via counterparty
             self.assertEqual(tj_row["category_type"], "self_transfer")
             # Re-running reconcile is idempotent
@@ -916,10 +900,11 @@ class TestEndToEndAPIAndPrivacy(unittest.TestCase):
         self.assertEqual(st_unauth, 404)
 
         # user1 toggles Myntra -> Home Expense -> user2 immediately sees it & Home total increases!
-        _, dash_before = self._req("GET", "/api/dashboard", token=u2_tok)
+        myntra_month = myntra["txn_date"][:7]
+        _, dash_before = self._req("GET", f"/api/dashboard?month={myntra_month}", token=u2_tok)
         st_ok, _ = self._req("POST", f"/api/transactions/{myntra['id']}/share", {"is_shared": True, "home_share_pct": 100}, token=u1_tok)
         self.assertEqual(st_ok, 200)
-        _, dash_after = self._req("GET", "/api/dashboard", token=u2_tok)
+        _, dash_after = self._req("GET", f"/api/dashboard?month={myntra_month}", token=u2_tok)
         self.assertAlmostEqual(
             dash_after["home"]["total_expenses"] - dash_before["home"]["total_expenses"],
             myntra["amount"],
@@ -1135,7 +1120,7 @@ class TestEndToEndAPIAndPrivacy(unittest.TestCase):
             ("GET", "/api/email-logs"),
             ("GET", "/api/regex-rules"),
             ("GET", "/api/settings/llm"),
-            ("GET", "/api/judge/status"),
+            ("GET", "/api/admin/logs"),
             ("POST", "/api/sync"),
             ("POST", "/api/settings/llm"),
             ("POST", "/api/profile/notifications"),
@@ -1983,12 +1968,12 @@ class FewShotAndBalanceTests(unittest.TestCase):
                         ing = json.loads(resp.read().decode())
                     log_id = ing["email_log_id"]
 
-                # Verify flagged needs_review
-                req = urllib.request.Request(f"{base}/api/email-logs?needs_review=1", headers=hdrs)
+                # Verify flagged needs_review on /api/transactions (moved out of email log UI)
+                req = urllib.request.Request(f"{base}/api/transactions?needs_review=1&month=2026-12", headers=hdrs)
                 with urllib.request.urlopen(req) as resp:
-                    logs_data = json.loads(resp.read().decode())
-                self.assertEqual(logs_data["stats"]["needs_review_count"], 1)
-                self.assertEqual(logs_data["logs"][0]["id"], log_id)
+                    txns_data = json.loads(resp.read().decode())
+                self.assertEqual(txns_data["needs_review_count"], 1)
+                self.assertEqual(txns_data["transactions"][0]["email_log_id"], log_id)
 
                 # Admin reviews, corrects to debit/expense, and saves as sender example
                 corrected = {
@@ -2076,6 +2061,240 @@ class FewShotAndBalanceTests(unittest.TestCase):
                 server.shutdown()
                 server.server_close()
                 db.close()
+
+    def test_txn_type_flip_direction_edit_review_and_admin_logs(self):
+        import logging
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            settings = _make_settings(tmp)
+            db = Database(settings.db_path)
+            seed_demo_data(db, settings)
+            server = create_server(db, settings)
+            t = threading.Thread(target=server.serve_forever, daemon=True)
+            t.start()
+            port = server.server_address[1]
+            base = f"http://127.0.0.1:{port}"
+            try:
+                login_req = urllib.request.Request(
+                    f"{base}/api/auth/login",
+                    data=json.dumps({"username": "user1", "password": "demo1234"}).encode(),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(login_req) as resp:
+                    tok = json.loads(resp.read().decode())["token"]
+                hdrs = {"Authorization": f"Bearer {tok}", "Content-Type": "application/json"}
+                with db.read() as conn:
+                    acct = conn.execute("SELECT id FROM accounts WHERE owner_type = 'personal' ORDER BY id ASC LIMIT 1").fetchone()
+                    with db.write() as wconn:
+                        log_id = wconn.execute(
+                            "INSERT INTO email_logs(message_id, sender, subject, status, needs_review, review_reason, created_at) "
+                            "VALUES ('rev-txn-1', 'alerts@bank.test', 'Credit alert', 'parsed_txn', 1, 'no_few_shot_example', '2026-12-20T00:00:00Z')"
+                        ).lastrowid
+                        tid = wconn.execute(
+                            "INSERT INTO transactions(account_id, owner_user_id, txn_date, amount, currency, direction, "
+                            "category_type, category, merchant, dedup_hash, raw_email_id, created_at, updated_at) "
+                            "VALUES (?, 1, '2026-12-20', 500.0, 'INR', 'credit', 'income', 'Income', 'RefundCo', 'dh-rev-1', ?, '2026-12-20T00:00:00Z', '2026-12-20T00:00:00Z')",
+                            (acct["id"], log_id),
+                        ).lastrowid
+
+                # Income (credit) -> Expense MUST flip direction to debit & set generic category
+                req = urllib.request.Request(
+                    f"{base}/api/transactions/{tid}/category-type",
+                    data=json.dumps({"category_type": "expense"}).encode(),
+                    headers=hdrs,
+                    method="POST",
+                )
+                with urllib.request.urlopen(req) as resp:
+                    res = json.loads(resp.read().decode())
+                self.assertEqual(res["direction"], "debit")
+                self.assertEqual(res["category_type"], "expense")
+                self.assertEqual(res["category"], "General")
+
+                # Expense (debit) -> generic Credit flips direction to credit (NOT income)
+                req = urllib.request.Request(
+                    f"{base}/api/transactions/{tid}/category-type",
+                    data=json.dumps({"category_type": "credit"}).encode(),
+                    headers=hdrs,
+                    method="POST",
+                )
+                with urllib.request.urlopen(req) as resp:
+                    res2 = json.loads(resp.read().decode())
+                self.assertEqual(res2["direction"], "credit")
+                self.assertEqual(res2["category_type"], "credit")
+                self.assertEqual(res2["category"], "Credit")
+
+                # Needs-review filter in /api/transactions returns this transaction
+                req = urllib.request.Request(f"{base}/api/transactions?needs_review=1&month=2026-12", headers=hdrs)
+                with urllib.request.urlopen(req) as resp:
+                    txns_res = json.loads(resp.read().decode())
+                self.assertEqual(txns_res["needs_review_count"], 1)
+                self.assertEqual(txns_res["transactions"][0]["id"], tid)
+
+                # PUT /api/transactions/{id} updates fields + explicit direction override + clears review
+                req = urllib.request.Request(
+                    f"{base}/api/transactions/{tid}",
+                    data=json.dumps({
+                        "direction": "debit",
+                        "category_type": "self_transfer",
+                        "amount": 500.0,
+                        "txn_date": "2026-12-20",
+                        "merchant": "Own Account",
+                        "category": "Transfer",
+                        "notes": "Verified",
+                        "clear_review": True,
+                    }).encode(),
+                    headers=hdrs,
+                    method="PUT",
+                )
+                with urllib.request.urlopen(req) as resp:
+                    put_res = json.loads(resp.read().decode())
+                self.assertEqual(put_res["direction"], "debit")
+                self.assertEqual(put_res["category_type"], "self_transfer")
+                with db.read() as conn:
+                    lr = conn.execute("SELECT needs_review FROM email_logs WHERE id = ?", (log_id,)).fetchone()
+                self.assertEqual(lr["needs_review"], 0)
+
+                # Admin logs endpoint returns buffered log lines & respects cap/filter
+                logging.getLogger("hearthledger.test_log").warning("admin-log-sentinel-xyz")
+                req = urllib.request.Request(f"{base}/api/admin/logs?limit=500&level=WARNING&q=sentinel-xyz", headers=hdrs)
+                with urllib.request.urlopen(req) as resp:
+                    logs_res = json.loads(resp.read().decode())
+                self.assertEqual(logs_res["capacity"], 500)
+                self.assertTrue(any("admin-log-sentinel-xyz" in line for line in logs_res["lines"]))
+            finally:
+                server.shutdown()
+                server.server_close()
+                db.close()
+
+    def test_nuextract3_prompt_format_disables_thinking_and_skips_regex_synth(self):
+        from hearthledger.llm import (
+            is_nuextract_model,
+            parse_email_with_openrouter,
+            synthesize_regex_rule_with_openrouter,
+        )
+
+        self.assertTrue(is_nuextract_model("NuExtract3"))
+        self.assertTrue(is_nuextract_model("numind/NuExtract3-GGUF"))
+        self.assertFalse(is_nuextract_model("google/gemini-2.5-flash-lite"))
+
+        with tempfile.TemporaryDirectory() as td:
+            settings = _make_settings(Path(td))
+            settings.openrouter_model = "NuExtract3"
+            settings.openrouter_api_key = "local"
+            captured: dict = {}
+
+            class FakeResp:
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *args):
+                    return False
+
+                def read(self):
+                    return json.dumps({
+                        "model": "NuExtract3",
+                        "usage": {"total_tokens": 90},
+                        "choices": [{
+                            "message": {
+                                "content": json.dumps({
+                                    "kind": "transaction",
+                                    "reason": None,
+                                    "transaction": {
+                                        "txn_date": "2026-12-25",
+                                        "txn_time": "14:15",
+                                        "amount": 420.5,
+                                        "currency": "INR",
+                                        "direction": "credit",
+                                        "category_type": "credit",
+                                        "category": "Credit",
+                                        "merchant": "Amazon",
+                                        "description": "Order refund",
+                                        "reference_id": "REF42",
+                                        "account_identifier": "4321",
+                                        "institution": "HDFC",
+                                        "available_balance": 12000.0,
+                                    },
+                                    "bill": None,
+                                }),
+                            }
+                        }],
+                    }).encode("utf-8")
+
+            def fake_urlopen(req, timeout=60):
+                captured["payload"] = json.loads(req.data.decode("utf-8"))
+                return FakeResp()
+
+            with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+                res = parse_email_with_openrouter(
+                    "alerts@hdfcbank.net",
+                    "Refund Alert",
+                    "Rs. 420.50 refunded by Amazon to A/c 4321",
+                    settings,
+                    fallback_date="2026-12-25",
+                    few_shot_examples=[{
+                        "sample_email": "Rs. 100 refunded",
+                        "expected_json": '{"kind":"transaction"}',
+                        "processing_context": "Prev bal: 500",
+                    }],
+                )
+            self.assertEqual(res.kind, "transaction")
+            self.assertEqual(res.transaction.category_type, "credit")
+            self.assertEqual(res.transaction.direction, "credit")
+            self.assertEqual(captured["payload"]["chat_template_kwargs"], {"enable_thinking": False})
+            msgs = captured["payload"]["messages"]
+            self.assertIn("NuExtract", msgs[0]["content"])
+            self.assertIn("# Template:", msgs[1]["content"])
+            self.assertIn("# Examples:", msgs[1]["content"])
+            self.assertIn("# Context:", msgs[1]["content"])
+
+            # Regex synthesis is skipped for NuExtract3 (no HTTP call)
+            with patch("urllib.request.urlopen", side_effect=AssertionError("Should not call LLM for regex synth")):
+                rule, model_used, toks = synthesize_regex_rule_with_openrouter(
+                    "alerts@hdfcbank.net", "Refund Alert", "body", res, settings, model_override="NuExtract3"
+                )
+            self.assertIsNone(rule)
+            self.assertEqual(model_used, "NuExtract3")
+            self.assertEqual(toks, 0)
+
+    def test_header_full_timestamp_keeps_txn_date_and_time_consistent(self):
+        # Delayed DBS email: body says 31-Dec-2026 (no clock time),
+        # header Date is 2027-01-01T03:06:39+08:00 (2027-01-01 00:36:39 IST).
+        # Full timestamp fallback MUST align txn_date & txn_time together.
+        with tempfile.TemporaryDirectory() as td:
+            settings = _make_settings(Path(td))
+            settings.openrouter_api_key = ""
+            settings.email_start_date = "2026-12-01"
+            db = Database(settings.db_path)
+            seed_demo_data(db, settings)
+            with patch.dict("os.environ", {"TZ": "Asia/Kolkata"}):
+                res = process_email_message(
+                    db,
+                    settings,
+                    sender="DBS Bank <dbsbank@dbs.com>",
+                    subject="digibank alert – Funds transfer successful",
+                    body=(
+                        "Your funds transfer request for INR 1530.00 from Account Number "
+                        "XXXXXXXX1111 has been completed on 31-Dec-2026 and the funds have "
+                        "been credited to the beneficiary account. The available balance in "
+                        "your account is INR 6710.36."
+                    ),
+                    received_at="2027-01-01T03:06:39+08:00",
+                    owner_type="personal",
+                    owner_user_id=1,
+                    use_llm_fallback=False,
+                )
+            self.assertEqual(res["status"], "parsed_txn")
+            with db.read() as conn:
+                row = conn.execute(
+                    "SELECT txn_date, txn_time, txn_ts FROM transactions WHERE id = ?",
+                    (res["transaction_id"],),
+                ).fetchone()
+            self.assertEqual(row["txn_date"], "2027-01-01")
+            self.assertEqual(row["txn_time"], "00:36")
+            self.assertEqual(row["txn_ts"], "2026-12-31T19:06:39+00:00")
+            db.close()
 
 
 if __name__ == "__main__":

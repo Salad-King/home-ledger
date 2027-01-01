@@ -10,6 +10,7 @@ from .config import Settings
 from .db import Database
 from .demo import seed_demo_data
 from .imap_sync import sync_all_mailboxes
+from .log_buffer import install_log_buffer
 from .scheduler import BackgroundScheduler
 from .server import create_server
 
@@ -19,6 +20,7 @@ def main(argv: list[str] | None = None) -> int:
         level=logging.INFO,
         format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
     )
+    install_log_buffer(500)
     parser = argparse.ArgumentParser(description="HearthLedger — Email-first family expense & bill tracker")
     parser.add_argument(
         "command",
@@ -54,8 +56,6 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "reset-index":
-        from datetime import date
-
         with db.write() as conn:
             conn.execute("DELETE FROM bill_payments")
             conn.execute("DELETE FROM alerts")
@@ -63,11 +63,6 @@ def main(argv: list[str] | None = None) -> int:
             conn.execute("DELETE FROM transactions")
             conn.execute("DELETE FROM email_logs")
             conn.execute("UPDATE mailboxes SET last_uid = 0, last_synced_at = NULL, last_error = ''")
-            conn.execute(
-                "INSERT INTO app_settings(key, value) VALUES('judge_started_at', ?) "
-                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                (date.today().isoformat(),),
-            )
         print(json.dumps({"ok": True, "email_start_date": settings.email_start_date, "note": "Cleared transactions, bills, alerts, email_logs, and reset last_uid=0. Kept users, accounts, mailboxes, regex_rules, and openrouter_model."}))
         return 0
 

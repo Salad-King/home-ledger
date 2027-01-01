@@ -110,7 +110,7 @@ class Settings:
                 "" if "openrouter.ai" in base_url.lower() else "local",
             ).strip(),
             openrouter_model=os.environ.get(
-                "OPENROUTER_MODEL", "local-qwen"
+                "OPENROUTER_MODEL", "NuExtract3"
             ).strip(),
             openrouter_app_name=os.environ.get("OPENROUTER_APP_NAME", "HearthLedger").strip(),
             ntfy_server_url=os.environ.get("NTFY_SERVER_URL", "https://ntfy.sh").rstrip("/"),

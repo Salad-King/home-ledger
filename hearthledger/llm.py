@@ -43,6 +43,7 @@ CRITICAL RULE FOR TRANSFERS & DIRECTION:
 - Always extract "available_balance" as a number if present in the email, otherwise null.
 - If the merchant/beneficiary name is not stated in the email, use "Merchant NA" (NEVER "Unknown").
 - For credit card bill payments: "direction": "debit", "category_type": "bill_payment", "category": "Bill Payment".
+- Do NOT mark every credit as "income". Use "income" only for salary, dividend, interest, or earned income; use "credit" for refunds, reversals, reimbursements, or generic credits.
 
 JSON schema:
 {
@@ -54,8 +55,8 @@ JSON schema:
     "amount": 1234.56,
     "currency": "INR",
     "direction": "debit" | "credit",
-    "category_type": "expense" | "income" | "investment" | "self_transfer" | "bill_payment",
-    "category": "Groceries | Dining | Utilities | Transport | Shopping | Healthcare | Rent & Home | Subscriptions | Investments | Salary | Transfer | Bill Payment | General",
+    "category_type": "expense" | "income" | "credit" | "investment" | "self_transfer" | "bill_payment",
+    "category": "Groceries | Dining | Utilities | Transport | Shopping | Healthcare | Rent & Home | Subscriptions | Investments | Salary | Income | Credit | Transfer | Bill Payment | General",
     "merchant": "short clean merchant/biller name",
     "description": "short summary",
     "reference_id": "UTR/ref id or empty string",
@@ -73,6 +74,85 @@ JSON schema:
     "due_date": "YYYY-MM-DD"
   }
 }"""
+
+
+NUEXTRACT_SYSTEM_PROMPT = (
+    "You are NuExtract, an information extraction tool created by NuMind. "
+    "For financial emails: use category_type \"income\" ONLY for salary, payroll, dividend, or interest; "
+    "use \"credit\" or \"refunded\" for refunds, reversals, reimbursements, or generic credits."
+)
+
+NUEXTRACT_TEMPLATE: dict[str, Any] = {
+    "kind": ["transaction", "bill", "skip"],
+    "reason": "string",
+    "transaction": {
+        "txn_date": "date",
+        "txn_time": "time",
+        "amount": "number",
+        "currency": "currency",
+        "direction": ["debit", "credit"],
+        "category_type": ["expense", "credit", "refunded", "income", "investment", "self_transfer", "bill_payment"],
+        "category": [
+            "Groceries",
+            "Dining",
+            "Utilities",
+            "Transport",
+            "Shopping",
+            "Healthcare",
+            "Rent & Home",
+            "Subscriptions",
+            "Investments",
+            "Salary",
+            "Income",
+            "Credit",
+            "Transfer",
+            "Bill Payment",
+            "General",
+        ],
+        "merchant": "verbatim-string",
+        "description": "string",
+        "reference_id": "verbatim-string",
+        "account_identifier": "verbatim-string",
+        "institution": "verbatim-string",
+        "available_balance": "number",
+    },
+    "bill": {
+        "biller_name": "verbatim-string",
+        "bill_type": ["credit_card", "utility", "loan", "subscription", "other"],
+        "account_identifier": "verbatim-string",
+        "total_amount_due": "number",
+        "minimum_amount_due": "number",
+        "currency": "currency",
+        "due_date": "date",
+    },
+}
+
+
+def is_nuextract_model(model_name: str | None) -> bool:
+    return "nuextract" in (model_name or "").strip().lower()
+
+
+def _build_nuextract_messages(
+    context_text: str,
+    few_shot_examples: list[dict[str, Any]] | None = None,
+) -> list[dict[str, str]]:
+    parts = [f"# Template:\n{json.dumps(NUEXTRACT_TEMPLATE, indent=2)}"]
+    if few_shot_examples:
+        ex_blocks = []
+        for ex in few_shot_examples:
+            sample = (ex.get("sample_email") or "").strip()[:1800]
+            expected = (ex.get("expected_json") or "").strip()
+            ctx = (ex.get("processing_context") or "").strip()
+            inp = f"Processing context:\n{ctx}\n\n{sample}" if ctx else sample
+            if inp and expected:
+                ex_blocks.append(f"## Input:\n{inp}\n## Output:\n{expected}")
+        if ex_blocks:
+            parts.append("# Examples:\n" + "\n\n".join(ex_blocks))
+    parts.append(f"# Context:\n{context_text}")
+    return [
+        {"role": "system", "content": NUEXTRACT_SYSTEM_PROMPT},
+        {"role": "user", "content": "\n\n".join(parts)},
+    ]
 
 
 def _extract_json_object(content: str | None) -> dict[str, Any] | None:
@@ -171,20 +251,26 @@ def parse_email_with_openrouter(
         f"Body:\n{clean_body}"
     )
 
-    messages: list[dict[str, str]] = [{"role": "system", "content": SYSTEM_PROMPT}]
-    if few_shot_examples:
-        from .examples import build_few_shot_messages
+    use_nuextract = is_nuextract_model(model_to_use)
+    if use_nuextract:
+        messages = _build_nuextract_messages(user_prompt, few_shot_examples=few_shot_examples)
+    else:
+        messages = [{"role": "system", "content": SYSTEM_PROMPT}]
+        if few_shot_examples:
+            from .examples import build_few_shot_messages
 
-        messages.extend(build_few_shot_messages(few_shot_examples))
-    messages.append({"role": "user", "content": user_prompt})
+            messages.extend(build_few_shot_messages(few_shot_examples))
+        messages.append({"role": "user", "content": user_prompt})
 
-    payload = {
+    payload: dict[str, Any] = {
         "model": model_to_use,
         "temperature": 0,
         "max_tokens": 900,
         "response_format": {"type": "json_object"},
         "messages": messages,
     }
+    if use_nuextract:
+        payload["chat_template_kwargs"] = {"enable_thinking": False}
 
     url = f"{settings.openrouter_base_url}/chat/completions"
     req = urllib.request.Request(
@@ -214,7 +300,7 @@ def parse_email_with_openrouter(
         msg_obj = outer["choices"][0]["message"]
         content = msg_obj.get("content")
         if not content:
-            content = msg_obj.get("reasoning") or ""
+            content = msg_obj.get("reasoning_content") or msg_obj.get("reasoning") or ""
         tokens = int(outer.get("usage", {}).get("total_tokens", 0) or 0)
         model_used = outer.get("model") or model_to_use
     except Exception as exc:
@@ -282,9 +368,9 @@ def parse_email_with_openrouter(
             direction = str(t.get("direction") or "debit").lower()
             if direction not in ("debit", "credit"):
                 direction = "debit"
-            cat_type = str(t.get("category_type") or "expense").lower()
-            if cat_type not in ("expense", "income", "investment", "self_transfer", "bill_payment"):
-                cat_type = "expense" if direction == "debit" else "income"
+            cat_type = str(t.get("category_type") or "").lower()
+            if cat_type not in ("expense", "income", "credit", "investment", "self_transfer", "bill_payment", "refunded", "borrowed", "settlement"):
+                cat_type = "expense" if direction == "debit" else "credit"
             merchant = str(t.get("merchant") or subject[:48] or "Merchant NA").strip()[:80]
             if merchant.lower() in ("unknown", "unkown", "n/a", "na"):
                 merchant = "Merchant NA"
@@ -369,40 +455,10 @@ JSON schema:
   "fixed_fields": {
     "currency": "INR",
     "direction": "debit" | "credit",
-    "category_type": "expense" | "income" | "investment" | "self_transfer" | "bill_payment",
+    "category_type": "expense" | "income" | "credit" | "investment" | "self_transfer" | "bill_payment",
     "bill_type": "credit_card" | "utility" | "loan" | "subscription" | "other",
     "institution": "optional bank/biller name",
     "biller_name": "optional biller name if static"
-  }
-}"""
-
-
-JUDGE_PROMPT = """You are a strict financial email parser auditor (LLM-as-a-Judge).
-Compare the extracted JSON produced by regex against the raw email below.
-Respond with ONLY a single JSON object (no markdown fences).
-
-Check:
-1. Is "kind" right (transaction vs bill vs skip)?
-2. For transactions: is amount, direction (debit/credit), category_type (expense/income/investment/self_transfer/bill_payment), account_identifier (last 4 digits), and merchant accurate?
-3. For bills: is total_amount_due the FULL/TOTAL due (NOT minimum due!) and is due_date accurate?
-4. If the email is noise/OTP/marketing promo and regex wrongly parsed it, verdict MUST be "fail" with corrected kind "skip".
-5. If money is moving between own accounts, joint account, or family/household members, category_type MUST be "self_transfer" (NOT expense or income).
-
-CRITICAL RULE FOR TRANSFERS:
-- If money is moving between the user's own accounts, to/from a joint account, or between family/household members, ALWAYS set "category_type": "self_transfer" and "category": "Transfer" (NEVER "expense" or "income").
-- If an email says "funds transfer request ... from Account ... credited to the beneficiary account", money LEFT your account -> "direction": "debit", "category_type": "expense" (NOT "credit", NOT "self_transfer" unless explicitly between own accounts).
-- Follow any reference few-shot example(s) and Processing context (Previous balance vs available balance) provided.
-
-JSON schema:
-{
-  "verdict": "pass" | "fail",
-  "reason": "brief 1-sentence reason",
-  "suggested_regex_update": "If verdict is fail, explain which regex field needs updating and provide a corrected Python regex pattern (group 1 = value). Null if pass.",
-  "corrected": null | {
-    "kind": "transaction" | "bill" | "skip",
-    "reason": "if skip",
-    "transaction": { ...same schema as extractor... },
-    "bill": { ...same schema as extractor... }
   }
 }"""
 
@@ -456,7 +512,7 @@ def _openrouter_chat_json(
         msg_obj = outer["choices"][0]["message"]
         content = msg_obj.get("content")
         if not content:
-            content = msg_obj.get("reasoning") or ""
+            content = msg_obj.get("reasoning_content") or msg_obj.get("reasoning") or ""
         tokens = int(outer.get("usage", {}).get("total_tokens", 0) or 0)
         model_used = outer.get("model") or model_to_use
     except Exception as exc:
@@ -528,9 +584,9 @@ def _parse_result_from_llm_dict(
             direction = str(t.get("direction") or "debit").lower()
             if direction not in ("debit", "credit"):
                 direction = "debit"
-            cat_type = str(t.get("category_type") or "expense").lower()
-            if cat_type not in ("expense", "income", "investment", "self_transfer", "bill_payment"):
-                cat_type = "expense" if direction == "debit" else "income"
+            cat_type = str(t.get("category_type") or "").lower()
+            if cat_type not in ("expense", "income", "credit", "investment", "self_transfer", "bill_payment", "refunded", "borrowed", "settlement"):
+                cat_type = "expense" if direction == "debit" else "credit"
             merchant = str(t.get("merchant") or subject[:48] or "Merchant NA").strip()[:80]
             if merchant.lower() in ("unknown", "unkown", "n/a", "na"):
                 merchant = "Merchant NA"
@@ -584,7 +640,10 @@ def synthesize_regex_rule_with_openrouter(
     settings: Settings,
     model_override: str = "",
 ) -> tuple[dict[str, Any] | None, str, int]:
-    """Ask OpenRouter to synthesize a reusable Python regex rule for this email format."""
+    """Ask OpenRouter/LLM to synthesize a reusable Python regex rule for this email format."""
+    model_to_use = (model_override or settings.openrouter_model).strip()
+    if is_nuextract_model(model_to_use):
+        return None, model_to_use, 0
     if target_result.kind not in ("transaction", "bill"):
         return None, "", 0
     expected: dict[str, Any] = {"kind": target_result.kind}
@@ -605,72 +664,3 @@ def synthesize_regex_rule_with_openrouter(
     if err or not data:
         return None, model_used, tokens
     return data, model_used, tokens
-
-
-def judge_parse_with_openrouter(
-    sender: str,
-    subject: str,
-    body: str,
-    regex_result: ParseResult,
-    settings: Settings,
-    fallback_date: str | None = None,
-    model_override: str = "",
-    few_shot_examples: list[dict[str, Any]] | None = None,
-    account_context: str = "",
-) -> dict[str, Any]:
-    """Use OpenRouter LLM-as-a-Judge to verify a regex-parsed email."""
-    extracted: dict[str, Any] = {"kind": regex_result.kind, "parse_method": regex_result.parse_method}
-    if regex_result.transaction:
-        extracted["transaction"] = regex_result.transaction.__dict__
-    elif regex_result.bill:
-        extracted["bill"] = regex_result.bill.__dict__
-    clean_body = strip_html(body)[:3500]
-    ctx_block = f"Processing context:\n{account_context.strip()}\n\n" if (account_context or "").strip() else ""
-    ref_block = ""
-    if few_shot_examples:
-        ex_lines = []
-        for ex in few_shot_examples:
-            ex_lines.append(
-                f"Sender: {ex.get('sender_email')}\n"
-                f"Sample:\n{(ex.get('sample_email') or '')[:800]}\n"
-                f"Expected JSON: {ex.get('expected_json')}"
-            )
-        ref_block = "Reference few-shot example(s) from this exact sender:\n" + "\n---\n".join(ex_lines) + "\n\n"
-    user_prompt = (
-        f"{ctx_block}{ref_block}"
-        f"Sender: {sender}\n"
-        f"Subject: {subject}\n"
-        f"Email date fallback: {fallback_date or ''}\n"
-        f"Body:\n{clean_body}\n\n"
-        f"Regex extraction to audit:\n{json.dumps(extracted, indent=2)}"
-    )
-    data, model_used, tokens, err = _openrouter_chat_json(
-        settings, JUDGE_PROMPT, user_prompt, model_override=model_override, max_tokens=1000
-    )
-    if err or not data:
-        return {
-            "verdict": "skipped",
-            "reason": err or "judge_no_response",
-            "suggested_regex_update": "",
-            "corrected": None,
-            "llm_model": model_used,
-            "llm_tokens": tokens,
-        }
-    verdict = str(data.get("verdict") or "pass").strip().lower()
-    if verdict not in ("pass", "fail"):
-        verdict = "pass"
-    corrected_res = None
-    if verdict == "fail" and isinstance(data.get("corrected"), dict):
-        cand = _parse_result_from_llm_dict(
-            data["corrected"], subject, settings, fallback_date, model_used, tokens, body_text=clean_body
-        )
-        if cand.kind in ("transaction", "bill", "skip"):
-            corrected_res = cand
-    return {
-        "verdict": verdict,
-        "reason": str(data.get("reason") or "")[:240],
-        "suggested_regex_update": str(data.get("suggested_regex_update") or "")[:360],
-        "corrected": corrected_res,
-        "llm_model": model_used,
-        "llm_tokens": tokens,
-    }

@@ -1,7 +1,7 @@
 # Email Ingestion Specification
 
 ## Purpose
-Poll dedicated IMAP folders/labels safely and privacy-first, parse transactions and bill statements using local regex rules first with optional gated OpenRouter LLM fallback and LLM-as-a-Judge auditing, and log every parse decision.
+Poll dedicated IMAP folders/labels safely and privacy-first, parse transactions and bill statements using local regex rules first with optional local NuExtract3 (or OpenRouter) LLM fallback, and log every parse decision without LLM-as-a-Judge.
 
 ## Requirements
 
@@ -26,13 +26,29 @@ The system SHALL honor `EMAIL_START_DATE` (default `2026-12-01`) via IMAP `SINCE
 - **WHEN** the command completes
 - **THEN** `transactions`, `bills`, `alerts`, `bill_payments`, and `email_logs` are cleared, `last_uid` resets to `0`, and `users`, `accounts`, `mailboxes`, `regex_rules`, and `openrouter_model` are preserved
 
-### Requirement: Regex-First Parsing with Gated LLM Fallback
-The system SHALL evaluate emails in order: (1) enabled learned `regex_rules`, (2) built-in regex patterns in `parser.py`, and (3) OpenRouter LLM fallback only when `llm_fallback_enabled` is enabled and `OPENROUTER_API_KEY` is configured. The system SHALL store the configured OpenRouter model in `app_settings` (`openrouter_model`) so updates via `POST /api/settings/llm` apply immediately without restarting the server.
+### Requirement: Regex-First Parsing with Local NuExtract3 / OpenRouter Fallback
+The system SHALL evaluate emails in order: (1) enabled learned `regex_rules` (managed by `hearthledger/rules.py`), (2) built-in regex patterns in `parser.py`, and (3) LLM fallback when `llm_fallback_enabled` is `'1'` and `OPENROUTER_API_KEY` is configured. When the active model contains `nuextract` (default `NuExtract3` via local `llama.cpp`), the system SHALL format prompts using `# Template:` / `# Examples:` / `# Context:`, pass `chat_template_kwargs: {"enable_thinking": false}`, read `reasoning_content` fallback, and skip Python regex synthesis.
 
-#### Scenario: LLM fallback disabled for local regex-only mode
-- **GIVEN** `app_settings.llm_fallback_enabled` is set to `'0'`
-- **WHEN** a finance email does not match any learned or built-in regex
-- **THEN** no external OpenRouter API request is made and the email is logged without sending email contents externally
+#### Scenario: NuExtract3 fallback uses native template extraction
+- **GIVEN** `OPENROUTER_MODEL` is `NuExtract3` and an email misses regex rules
+- **WHEN** `parse_email_with_openrouter` invokes the local `llama.cpp` server
+- **THEN** the payload uses `NUEXTRACT_TEMPLATE`, disables thinking mode, and skips regex rule synthesis
+
+### Requirement: Generic Credit Classification vs. Income
+The parser and LLM fallback SHALL classify credit emails as `category_type = "credit"` (`category = "Credit"`) by default rather than `"income"`. Only credits matching explicit income signals (`salary`, `payroll`, `dividend`, `stipend`, `pension`, `bonus`, `interest credited`, `freelance`, `wages`) SHALL default to `category_type = "income"`. Balance-delta flips from `debit` to `credit` SHALL also set `category_type = "credit"`.
+
+#### Scenario: Refund credit does not inflate income
+- **GIVEN** an email states `"Rs. 500.00 credited to your A/c XX4321 by Amazon"` with no income keywords
+- **WHEN** the parser extracts the transaction
+- **THEN** `direction` is `"credit"`, `category_type` is `"credit"`, and `category` is `"Credit"`
+
+### Requirement: Consistent Full Transaction Timestamp Resolution
+When resolving transaction timestamps, the system SHALL keep `txn_date`, `txn_time`, and `txn_ts` consistent from a single full timestamp source. If the email body includes an explicit clock time, both date and time derive from the body; otherwise, when falling back to `email_header` (`received_at`), `txn_date` SHALL align to the header's local calendar date alongside `txn_time`.
+
+#### Scenario: Delayed alert sent after midnight
+- **GIVEN** an email body states `"completed on 31-Dec-2026"` with no clock time and header `Date` is `2027-01-01T03:06:39+08:00` (`2027-01-01 00:36 IST`)
+- **WHEN** the transaction is saved or reprocessed
+- **THEN** `txn_date` is `"2027-01-01"`, `txn_time` is `"00:36"`, and `txn_ts` is `"2026-12-31T19:06:39+00:00"`
 
 ### Requirement: Autopay Detection and Pre-Debit Notice Filtering
 The system SHALL tag completed auto-pay / e-mandate / standing-instruction debit emails with `[Autopay]` (when not already stated in the description) and SHALL skip upcoming pre-debit notifications (e.g. `"will be debited from"`) so they are not recorded as completed transactions.
@@ -47,16 +63,8 @@ The system SHALL tag completed auto-pay / e-mandate / standing-instruction debit
 - **WHEN** the parser processes the email
 - **THEN** it records a debit transaction and triggers bill matching against pending bills
 
-### Requirement: LLM-as-a-Judge Lifecycle and Self-Healing Templates
-When `judge_enabled` is `'1'`, the system SHALL audit 100% of regex-parsed emails for the first 30 days (`month1_all`, configurable via `judge_full_days`), then switch to deterministic seeded daily sampling (`judge_daily_sample_limit`). On Judge `fail`, the system SHALL relaunch LLM extraction, synthesize and verify a replacement regex rule (up to 2 attempts), and bind it to the email's normalized template fingerprint (`email_templates`).
-
-#### Scenario: Month 1 transitions to daily sampling
-- **GIVEN** `judge_enabled` is `'1'` and `judge_started_at` is 30 or more days before today
-- **WHEN** `GET /api/judge/status` is requested
-- **THEN** `phase` reports `"daily_sample"` with the configured `daily_sample_limit` and `random_seed`
-
 ### Requirement: Email Template Matching with Similarity Fallback
-The system SHALL normalize each email into a structural skeleton (replacing amounts, dates, times, masked accounts, refs, and URLs with placeholders) and match incoming emails by exact `template_hash` or hybrid similarity score (`>= 0.80`) to prioritize the bound `regex_rule_id`. Templates SHALL promote to `finalized` after 3 consecutive Judge passes with zero failures.
+The system SHALL normalize each email into a structural skeleton (replacing amounts, dates, times, masked accounts, refs, and URLs with placeholders) and match incoming emails by exact `template_hash` or hybrid similarity score (`>= 0.80`) to prioritize the bound `regex_rule_id`. LLM-as-a-Judge auditing and Judge-based auto-disabling of regex rules SHALL NOT be used.
 
 #### Scenario: Similar bank alert picks the bound regex rule
 - **GIVEN** a template is stored with a verified `regex_rule_id` for an Axis Bank debit alert
@@ -72,13 +80,13 @@ The system SHALL provide `POST /api/mailboxes/preview` to inspect 1–20 matchin
 - **THEN** the script fetches emails read-only using regex-only parsing and prints estimated LLM fallback token usage without mutating SQLite
 
 ### Requirement: Sender-Matched Few-Shot Examples and Review Flagging
-The system SHALL store normalized few-shot LLM examples keyed by exact `sender_email` (and optional `subject_pattern`) in `llm_examples`, seeding default examples for `dbsbank@dbs.com`, `alerts@axis.bank.in`, `onlinesbicard@sbicard.com`, and `paynet@billdesk.in`. When invoking the LLM or Judge, the system SHALL inject only examples matching the email's `From` address plus the candidate account's balance/credit-limit context. Emails processed by LLM with no matching sender example SHALL be flagged `needs_review = 1` for admin review and optional promotion to `llm_examples`.
+The system SHALL store normalized few-shot LLM examples keyed by exact `sender_email` (and optional `subject_pattern`) in `llm_examples`, seeding default examples for `dbsbank@dbs.com`, `alerts@axis.bank.in`, `onlinesbicard@sbicard.com`, and `paynet@billdesk.in`. When invoking the LLM, the system SHALL inject only examples matching the email's `From` address plus the candidate account's balance/credit-limit context. Emails processed by LLM with no matching sender example SHALL be flagged `needs_review = 1` and surfaced directly in the **Transactions** tab (not the email log) for quick form-based review and optional promotion to `llm_examples`.
 
-#### Scenario: Unknown sender LLM parse flagged for review and promoted
+#### Scenario: Unknown sender LLM parse reviewed from Transactions
 - **GIVEN** an incoming email arrives from a sender with no entry in `llm_examples`
 - **WHEN** the LLM parses it
-- **THEN** `email_logs.needs_review` is set to `1`
-- **AND** when an admin submits `POST /api/email-logs/{id}/review` with corrected JSON and `save_as_example: true`, the linked transaction is updated, `needs_review` clears, and future emails from that sender include the saved example
+- **THEN** `email_logs.needs_review` is set to `1` and the linked transaction appears under `GET /api/transactions?needs_review=1`
+- **AND** when the user saves via `PUT /api/transactions/{id}` (with `clear_review: true` and optional `save_as_example: true` for admins), the transaction updates, `needs_review` clears, and future emails from that sender include the saved example
 
 ### Requirement: Single-Email LLM Reprocessing
 The system SHALL expose `POST /api/email-logs/{id}/reprocess` (admin-only) to re-run a stored email directly through the LLM using sender-matched few-shot examples and account balance context, updating the linked transaction in-place when present or creating a new one otherwise.
