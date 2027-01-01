@@ -12,15 +12,16 @@ context: |
     cache-busting (?v=N and CACHE_NAME = "hearthledger-vN").
   - Deployment: Docker Compose exposing host ${HOST_PORT:-3005} -> container 8080,
     managed via justfile + pass (secrets.env maps ENV_VAR=pass_path into RAM only).
-  - Tests: python3 -m unittest discover -s tests -v (37 tests).
+  - Tests: python3 -m unittest discover -s tests -v (40 tests).
 
   Key domain & privacy constraints:
   - Joint accounts and transactions are visible to both household members by default.
   - Personal accounts and unshared transactions MUST stay strictly hidden from the
     other user server-side (404 on direct access, excluded from aggregates).
-  - Local llama.cpp fallback uses NuExtract3-Q4_K_M.gguf (non-thinking template
-    extraction, text-only, no --mmproj needed); LLM-as-a-Judge has been removed.
-    regex_rules and few-shot llm_examples run first before calling local NuExtract3.
+  - Local llama.cpp uses NuExtract3-Q4_K_M.gguf (non-thinking template
+    extraction, text-only, no --mmproj needed) as the default extractor (with
+    automatic regex_rules + built-in regex fallback if LLM errors or returns
+    unknown); LLM-as-a-Judge has been removed.
   - Never expose raw secrets, tokens, or passwords in code, docs, logs, or commits.
   - Do not run `git add -A` (local .direnv and user-managed secrets.env live in repo).
   - Keep docker-compose.yml mapped to ${HOST_PORT:-3005}:8080 (host port 8080 is occupied).

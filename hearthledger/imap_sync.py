@@ -612,25 +612,8 @@ def process_email_message(
                 )
                 return {"status": "duplicate", "email_log_id": dup["id"], "previous_status": dup["status"]}
 
-    # Template fingerprint + similarity lookup prioritizes the best-matching learned regex rule
-    matched_template, template_similarity = find_best_template(db, sender, subject, clean_body)
-    learned_rules = load_enabled_rules(db)
-    if matched_template and matched_template.get("regex_rule_id"):
-        pref_id = int(matched_template["regex_rule_id"])
-        learned_rules.sort(key=lambda r: 0 if int(r["id"]) == pref_id else 1)
-
-    result: ParseResult = parse_email_regex(
-        sender,
-        subject,
-        clean_body,
-        fallback_date=fallback_date,
-        default_currency=settings.default_currency,
-        learned_rules=learned_rules,
-    )
-    matched_rule_id: int | None = result.extra.get("matched_rule_id")
-    active_model = db.get_setting("openrouter_model", "").strip() or settings.openrouter_model
-
     # Sender-specific few-shot examples & account balance context for LLM
+    active_model = db.get_setting("openrouter_model", "").strip() or settings.openrouter_model
     eff_owner_type = owner_type or (mailbox["owner_type"] if mailbox else "personal")
     eff_owner_user_id = (
         None
@@ -643,11 +626,9 @@ def process_email_message(
     hint_avail_bal = extract_available_balance(f"{subject}\n{clean_body}")
     hint_amt_m = AMT_RE.search(f"{subject}\n{clean_body}")
     hint_amt = parse_amount(hint_amt_m.group(1)) if hint_amt_m else None
-    if result.transaction is not None and result.transaction.amount:
-        hint_amt = result.transaction.amount
     candidate_acct = _find_candidate_account(db, mailbox, hint_acct_id, eff_owner_type, eff_owner_user_id)
     hint_ts_iso, hint_ep, _, hint_ts_src = _resolve_txn_timestamp(
-        (result.transaction.txn_date if result.transaction else (fallback_date or "")),
+        fallback_date or "",
         clean_body,
         received_at,
     )
@@ -664,43 +645,97 @@ def process_email_message(
         account_context = (f"{account_context}\n" if account_context else "") + f"Email/transaction timestamp (UTC): {hint_ts_iso} ({hint_ts_src})"
 
     learned_rule_info: dict[str, Any] | None = None
+    matched_rule_id: int | None = None
     needs_review = 0
     review_reason = ""
 
-    # Path A: Regex missed -> LLM fallback + auto-synthesize reusable regex rule
+    # Decide extraction order: LLM-first by default (for dedicated extractor models like NuExtract3),
+    # with automatic regex fallback when LLM fails, returns unknown, or is disabled.
     llm_fallback_on = db.get_setting("llm_fallback_enabled", "1").strip() not in ("0", "false", "no")
-    if result.kind == "unknown" and use_llm_fallback and llm_fallback_on and settings.openrouter_api_key:
-        llm_res = parse_email_with_openrouter(
+    llm_default_on = db.get_setting("llm_default_extractor", "1").strip() not in ("0", "false", "no")
+    llm_ready = bool(use_llm_fallback and llm_fallback_on and settings.openrouter_api_key)
+
+    def _run_regex() -> tuple[ParseResult, int | None]:
+        matched_template, _ = find_best_template(db, sender, subject, clean_body)
+        learned_rules = load_enabled_rules(db)
+        if matched_template and matched_template.get("regex_rule_id"):
+            pref_id = int(matched_template["regex_rule_id"])
+            learned_rules.sort(key=lambda r: 0 if int(r["id"]) == pref_id else 1)
+        rx_res = parse_email_regex(
             sender,
             subject,
             clean_body,
-            settings,
             fallback_date=fallback_date,
-            model_override=active_model,
-            few_shot_examples=few_shot_examples,
-            account_context=account_context,
+            default_currency=settings.default_currency,
+            learned_rules=learned_rules,
         )
-        result = llm_res
-        if not few_shot_examples and result.kind in ("transaction", "bill", "unknown"):
-            needs_review = 1
-            review_reason = "no_few_shot_example"
-        if learn_regex and not dry_run and result.kind in ("transaction", "bill"):
-            cand_rule, synth_model, synth_tokens = synthesize_regex_rule_with_openrouter(
-                sender, subject, clean_body, result, settings, model_override=active_model
-            )
-            result.llm_tokens += synth_tokens
-            if synth_model and not result.llm_model:
-                result.llm_model = synth_model
-            if cand_rule:
-                learned_rule_info = verify_and_save_learned_rule(
-                    db, cand_rule, sender, subject, clean_body, fallback_date, settings.default_currency, result
-                )
-                if learned_rule_info:
-                    upsert_template_rule(db, sender, subject, clean_body, int(learned_rule_info["id"]), verdict="pass")
+        return rx_res, rx_res.extra.get("matched_rule_id")
 
-    # Path B: Regex matched -> record hit
-    elif not dry_run and matched_rule_id:
-        record_rule_hit(db, matched_rule_id)
+    if llm_ready and llm_default_on:
+        # Path 1 (default): LLM primary extractor -> fall back to regex if LLM errors or returns unknown
+        try:
+            llm_res = parse_email_with_openrouter(
+                sender,
+                subject,
+                clean_body,
+                settings,
+                fallback_date=fallback_date,
+                model_override=active_model,
+                few_shot_examples=few_shot_examples,
+                account_context=account_context,
+            )
+        except Exception as exc:
+            logger.warning("llm_primary_failed fallback=regex error=%s", exc)
+            llm_res = ParseResult(kind="unknown", parse_method="llm", reason=f"llm_error:{exc}")
+
+        if llm_res.kind != "unknown":
+            result = llm_res
+            if not few_shot_examples and result.kind in ("transaction", "bill"):
+                needs_review = 1
+                review_reason = "no_few_shot_example"
+        else:
+            rx_res, matched_rule_id = _run_regex()
+            if rx_res.kind != "unknown":
+                result = rx_res
+                if not dry_run and matched_rule_id:
+                    record_rule_hit(db, matched_rule_id)
+            else:
+                result = llm_res
+    else:
+        # Path 2 (regex-first fallback mode): Regex -> LLM fallback + auto-synthesize reusable regex rule
+        result, matched_rule_id = _run_regex()
+        if result.transaction is not None and result.transaction.amount and not hint_amt:
+            hint_amt = result.transaction.amount
+        if result.kind == "unknown" and llm_ready:
+            llm_res = parse_email_with_openrouter(
+                sender,
+                subject,
+                clean_body,
+                settings,
+                fallback_date=fallback_date,
+                model_override=active_model,
+                few_shot_examples=few_shot_examples,
+                account_context=account_context,
+            )
+            result = llm_res
+            if not few_shot_examples and result.kind in ("transaction", "bill", "unknown"):
+                needs_review = 1
+                review_reason = "no_few_shot_example"
+            if learn_regex and not dry_run and result.kind in ("transaction", "bill"):
+                cand_rule, synth_model, synth_tokens = synthesize_regex_rule_with_openrouter(
+                    sender, subject, clean_body, result, settings, model_override=active_model
+                )
+                result.llm_tokens += synth_tokens
+                if synth_model and not result.llm_model:
+                    result.llm_model = synth_model
+                if cand_rule:
+                    learned_rule_info = verify_and_save_learned_rule(
+                        db, cand_rule, sender, subject, clean_body, fallback_date, settings.default_currency, result
+                    )
+                    if learned_rule_info:
+                        upsert_template_rule(db, sender, subject, clean_body, int(learned_rule_info["id"]), verdict="pass")
+        elif not dry_run and matched_rule_id:
+            record_rule_hit(db, matched_rule_id)
 
     if result.kind == "unknown" and not few_shot_examples:
         needs_review = 1
@@ -883,6 +918,13 @@ def process_email_message(
         matched_bills = match_transaction_to_bills(db, txn_id, settings)
         transfer_hit = apply_counterparty_transfer_check(db, txn_id)
         transfer_pairs = reconcile_internal_transfers(db)
+        try:
+            from .bookkeeping import apply_merchant_rules_to_txn, check_budget_alerts
+
+            apply_merchant_rules_to_txn(db, txn_id)
+            check_budget_alerts(db, settings, month=str(t.txn_date)[:7])
+        except Exception as exc:
+            logger.warning("bookkeeping_post_txn_hook_failed txn=%s err=%s", txn_id, exc)
         loc_hit = None
         if account["owner_user_id"]:
             loc_hit = correlate_single_transaction(db, txn_id, int(account["owner_user_id"]))

@@ -7,7 +7,13 @@ const state = {
   month: new Date().toISOString().slice(0, 7),
   txnScope: "all",
   txnAccountId: "",
+  txnTag: "",
   txnQuery: "",
+  trendMonths: 6,
+  trendScope: "all",
+  portfolioView: "table",
+  lastPortfolio: null,
+  lastPortfolioHistory: null,
   mapScope: "all",
   mapPeriod: "month",
   mapTypes: "expense",
@@ -279,6 +285,7 @@ async function loadTab(tab) {
   $$(".tab-panel").forEach((p) => p.classList.toggle("active", p.id === `tab-${tab}`));
   try {
     if (tab === "overview") await renderOverview();
+    if (tab === "insights") await renderInsights();
     if (tab === "transactions") await renderTransactions();
     if (tab === "map") await renderMap();
     if (tab === "splits") await renderSplits();
@@ -291,17 +298,1226 @@ async function loadTab(tab) {
   }
 }
 
+function shortAmt(val) {
+  const n = Number(val || 0);
+  const abs = Math.abs(n);
+  if (abs >= 1e7) return `${(n / 1e7).toFixed(1)}Cr`;
+  if (abs >= 1e5) return `${(n / 1e5).toFixed(1)}L`;
+  if (abs >= 1e3) return `${(n / 1e3).toFixed(0)}k`;
+  return String(Math.round(n));
+}
+
+const CHART_PALETTE = ["#0f6e5b", "#2563eb", "#d97706", "#dc2626", "#7c3aed", "#0891b2", "#db2777", "#65a30d"];
+
+function buildPortfolioSummaryHtml(pf, trendSeries, depData = null) {
+  const holdings = (pf?.holdings || []).slice();
+  const deposits = (depData?.deposits || []).slice();
+  const depTotal = Number(depData?.total_current || 0);
+  const fdTotal = Number(depData?.fd_total_current || 0);
+  const rdTotal = Number(depData?.rd_total_current || 0);
+  const snapPts = (trendSeries || []).filter((s) => s.net_worth !== null && s.net_worth !== undefined);
+  const latestSnap = snapPts.length ? snapPts[snapPts.length - 1] : null;
+  const totalCurrent = Number(pf?.total_current || 0);
+  const totalInvested = Number(pf?.total_invested || 0);
+  const totalPnl = Number(pf?.total_pnl || 0);
+  const totalPnlPct = Number(pf?.total_pnl_pct || 0);
+  const hasPf = holdings.length > 0;
+  const hasDep = deposits.length > 0;
+
+  let nwVal = "—";
+  let nwSub = "Add holdings, deposits, or snapshots";
+  if (latestSnap || hasPf || hasDep) {
+    const parts = [];
+    let totalNw = 0;
+    if (latestSnap) {
+      totalNw += Number(latestSnap.net_worth);
+      parts.push(`Cash ${shortAmt(latestSnap.net_worth)} (${esc(latestSnap.month)})`);
+    }
+    if (hasPf) {
+      totalNw += totalCurrent;
+      parts.push(`Portfolio ${shortAmt(totalCurrent)}`);
+    }
+    if (hasDep) {
+      totalNw += depTotal;
+      parts.push(`FD/RD ${shortAmt(depTotal)}`);
+    }
+    nwVal = money(totalNw);
+    nwSub = parts.join(" + ");
+  }
+
+  const pnlCls = !hasPf ? "" : totalPnl >= 0 ? "pos" : "neg";
+  const pnlSign = totalPnl >= 0 ? "+" : "−";
+  const pnlText = hasPf ? `${pnlSign}${money(Math.abs(totalPnl))}` : "—";
+  const pnlSub = hasPf ? `${totalPnlPct >= 0 ? "+" : ""}${totalPnlPct.toFixed(1)}% return overall` : "No cost basis loaded";
+
+  const kpis = `<div class="pf-kpi-grid">
+    <div class="pf-kpi primary">
+      <div class="cf-label">Net Portfolio Size</div>
+      <div class="pf-kpi-val">${hasPf ? money(totalCurrent) : "—"}</div>
+      <div class="pf-kpi-sub">${hasPf ? `${holdings.length} active holding${holdings.length === 1 ? "" : "s"}${hasDep ? ` · +FD/RD ${shortAmt(depTotal)}` : ""}` : hasDep ? `FD/RD only: ${money(depTotal)}` : "No holdings imported yet"}</div>
+    </div>
+    <div class="pf-kpi">
+      <div class="cf-label">Net Worth</div>
+      <div class="pf-kpi-val">${nwVal}</div>
+      <div class="pf-kpi-sub">${nwSub}</div>
+    </div>
+    <div class="pf-kpi">
+      <div class="cf-label">Invested</div>
+      <div class="pf-kpi-val">${hasPf ? money(totalInvested) : hasDep ? money(depData.total_invested || 0) : "—"}</div>
+      <div class="pf-kpi-sub">${hasPf ? `Equity &amp; MF cost basis${hasDep ? ` (+${shortAmt(depData.total_invested || 0)} FD/RD)` : ""}` : hasDep ? `${deposits.length} deposit${deposits.length === 1 ? "" : "s"}` : "Import via Insights"}</div>
+    </div>
+    <div class="pf-kpi">
+      <div class="cf-label">Unrealized P&amp;L</div>
+      <div class="pf-kpi-val ${pnlCls}">${pnlText}</div>
+      <div class="pf-kpi-sub">${pnlSub}</div>
+    </div>
+  </div>`;
+
+  if (!hasPf && !hasDep) {
+    return `${kpis}<div class="muted small center" style="padding:14px 8px;border:1px dashed var(--border);border-radius:10px">No portfolio holdings yet. Open <strong>Insights → Paste Portfolio</strong> (or click <strong>Details</strong>) to track your stocks, Mutual Funds &amp; FD/RD.</div>`;
+  }
+
+  // Exact allocation computed directly from holdings so mutual funds & crypto are tracked separately
+  const buckets = [
+    { key: "indstocks", label: "IN Stocks", color: "#0f6e5b", val: 0 },
+    { key: "indmoney_us", label: "US Stocks", color: "#2563eb", val: 0 },
+    { key: "mutual_funds", label: "Mutual Funds", color: "#d97706", val: 0 },
+    { key: "crypto", label: "Crypto", color: "#7c3aed", val: 0 },
+    { key: "fd", label: "FD", color: "#0891b2", val: fdTotal },
+    { key: "rd", label: "RD", color: "#0ea5e9", val: rdTotal },
+    { key: "other", label: "Other", color: "#64748b", val: 0 },
+  ];
+  const bucketMap = Object.fromEntries(buckets.map((b) => [b.key, b]));
+  let upCount = 0;
+  let downCount = 0;
+  let flatCount = 0;
+  for (const h of holdings) {
+    const val = Number(h.current_value_base ?? h.current_value ?? 0);
+    const b = bucketMap[h.source] || bucketMap.other;
+    b.val += Math.max(0, val);
+    const pct = Number(h.pnl_pct || 0);
+    if (pct > 0.05) upCount++;
+    else if (pct < -0.05) downCount++;
+    else flatCount++;
+  }
+  const allocSum = Math.max(1, buckets.reduce((s, b) => s + b.val, 0));
+  const activeBuckets = buckets.filter((b) => b.val > 0);
+  const allocBar = activeBuckets
+    .map((b) => {
+      const pct = (b.val / allocSum) * 100;
+      return `<div style="width:${pct.toFixed(2)}%;background:${b.color}" title="${esc(b.label)}: ${esc(money(b.val))} (${pct.toFixed(1)}%)"></div>`;
+    })
+    .join("");
+  const allocLegend = activeBuckets
+    .map((b) => {
+      const pct = ((b.val / allocSum) * 100).toFixed(0);
+      return `<span><i class="chart-legend-dot" style="background:${b.color}"></i>${esc(b.label)} <strong>${money(b.val)}</strong> (${pct}%)</span>`;
+    })
+    .join("");
+
+  if (!hasPf) {
+    return `${kpis}
+      <div>
+        <div class="pf-alloc-bar">${allocBar}</div>
+        <div class="pf-alloc-legend">${allocLegend}</div>
+      </div>`;
+  }
+
+  const tagMap = { indstocks: "IN", indmoney_us: "US", mutual_funds: "MF", crypto: "CRYPTO" };
+  holdings.sort((a, b) => Number(b.current_value_base ?? b.current_value ?? 0) - Number(a.current_value_base ?? a.current_value ?? 0));
+  const shown = holdings.slice(0, 12);
+  const extra = holdings.length - shown.length;
+  const tickers = shown
+    .map((h) => {
+      const pct = Number(h.pnl_pct || 0);
+      const cls = pct > 0.05 ? "up" : pct < -0.05 ? "down" : "flat";
+      const val = Number(h.current_value_base ?? h.current_value ?? 0);
+      const src = tagMap[h.source] || "Mix";
+      const sym = String(h.symbol || "").slice(0, 12);
+      const sign = pct > 0 ? "+" : "";
+      const tip = `${h.name || h.symbol} (${src}) · ${money(val)} · P&L ${sign}${pct.toFixed(2)}%`;
+      return `<span class="pf-ticker ${cls}" title="${esc(tip)}"><span class="pf-ticker-sym">${esc(sym)}</span><span>${sign}${pct.toFixed(1)}%</span></span>`;
+    })
+    .join("");
+  const extraChip = extra > 0 ? `<span class="pf-ticker flat">+${extra} more</span>` : "";
+  const healthCounts = [
+    upCount ? `${upCount} up` : "",
+    downCount ? `${downCount} down` : "",
+    flatCount ? `${flatCount} flat` : "",
+  ].filter(Boolean).join(" · ");
+
+  return `${kpis}
+    <div>
+      <div class="pf-alloc-bar">${allocBar}</div>
+      <div class="pf-alloc-legend">${allocLegend}</div>
+    </div>
+    <div>
+      <div class="pf-ticker-head">
+        <span>Portfolio Health Ticker</span>
+        <span>${esc(healthCounts)}</span>
+      </div>
+      <div class="pf-ticker-strip">${tickers}${extraChip}</div>
+    </div>`;
+}
+
+function niceAxisMax(rawMax) {
+  if (!Number.isFinite(rawMax) || rawMax <= 0) return 300;
+  const roughStep = rawMax / 3;
+  const mag = Math.pow(10, Math.floor(Math.log10(roughStep)));
+  const norm = roughStep / mag;
+  let step;
+  if (norm <= 1) step = 1;
+  else if (norm <= 2) step = 2;
+  else if (norm <= 2.5) step = 2.5;
+  else if (norm <= 5) step = 5;
+  else step = 10;
+  return step * mag * 3;
+}
+
+function buildTrendBarSvg(series, startMonth) {
+  if (!series || !series.length) {
+    return `<p class="muted small center">Trend reports start from <strong>${esc(startMonth || "2027-01")}</strong> (December 2026 data is incomplete, still accessible in Transactions &amp; Overview).</p>`;
+  }
+  const monthNames = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+  const fmtMonth = (ym) => {
+    const [yr, mo] = String(ym || "").split("-");
+    const name = monthNames[Number(mo) - 1] || mo || ym;
+    if (series.length <= 3 && yr) return `${name} '${yr.slice(-2)}`;
+    if (series.length <= 6) return name;
+    return name.slice(0, 1) + (mo === "01" && yr ? `'${yr.slice(-2)}` : "");
+  };
+
+  const W = 480, H = 220, padL = 46, padR = 14, padT = 20, padB = 28;
+  const chartW = W - padL - padR, chartH = H - padT - padB;
+  const rawMax = Math.max(0, ...series.flatMap((s) => [Number(s.income || 0), Number(s.net_spend || 0), Number(s.investments || 0)]));
+  const maxV = niceAxisMax(rawMax);
+  const groupW = chartW / series.length;
+  const barGap = series.length <= 6 ? 6 : 2;
+  const groupPad = series.length === 1 ? 180 : series.length <= 3 ? 64 : series.length <= 6 ? 22 : 6;
+  const barW = Math.min(34, Math.max(6, (groupW - groupPad - barGap * 2) / 3));
+  const y = (v) => padT + chartH - (Math.max(0, Number(v || 0)) / maxV) * chartH;
+
+  let grid = "";
+  for (let i = 0; i <= 3; i++) {
+    const val = (maxV * i) / 3;
+    const gy = y(val);
+    const dash = i === 0 ? "" : ` stroke-dasharray="3,3"`;
+    grid += `<line x1="${padL}" y1="${gy.toFixed(1)}" x2="${W - padR}" y2="${gy.toFixed(1)}" stroke="var(--border)"${dash} stroke-width="1"/>`;
+    grid += `<text x="${padL - 7}" y="${(gy + 3.5).toFixed(1)}" text-anchor="end" font-size="10.5" fill="var(--muted)">${esc(i === 0 ? "0" : shortAmt(val))}</text>`;
+  }
+
+  let bars = "";
+  const showVals = series.length <= 3;
+  series.forEach((s, idx) => {
+    const clusterW = barW * 3 + barGap * 2;
+    const gx = padL + idx * groupW + (groupW - clusterW) / 2;
+    const items = [
+      { v: Number(s.income || 0), c: "#0f6e5b", name: "Income" },
+      { v: Number(s.net_spend || 0), c: "#dc2626", name: "Net Spend" },
+      { v: Number(s.investments || 0), c: "#2563eb", name: "Invest" },
+    ];
+    items.forEach((it, bi) => {
+      const bx = gx + bi * (barW + barGap);
+      if (it.v > 0) {
+        const h = Math.max(2, (it.v / maxV) * chartH);
+        const by = padT + chartH - h;
+        bars += `<rect x="${bx.toFixed(1)}" y="${by.toFixed(1)}" width="${barW.toFixed(1)}" height="${h.toFixed(1)}" rx="3" fill="${it.c}"><title>${esc(s.month)} ${it.name}: ${esc(money(it.v))}</title></rect>`;
+        if (showVals) {
+          bars += `<text x="${(bx + barW / 2).toFixed(1)}" y="${(by - 5).toFixed(1)}" text-anchor="middle" font-size="10" font-weight="600" fill="var(--text)">${esc(shortAmt(it.v))}</text>`;
+        }
+      }
+    });
+    bars += `<text x="${(padL + idx * groupW + groupW / 2).toFixed(1)}" y="${H - 8}" text-anchor="middle" font-size="11" fill="var(--muted)">${esc(fmtMonth(s.month))}</text>`;
+  });
+
+  return `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="Monthly Income, Net Spend, and Investments">${grid}${bars}</svg>
+    <div class="chart-legend">
+      <span><i class="chart-legend-dot" style="background:#0f6e5b"></i>Income</span>
+      <span><i class="chart-legend-dot" style="background:#dc2626"></i>Net Spend</span>
+      <span><i class="chart-legend-dot" style="background:#2563eb"></i>Investments</span>
+    </div>`;
+}
+
+function buildDonutSvg(cats) {
+  if (!cats || !cats.length) return "";
+  const total = cats.reduce((s, c) => s + Number(c.amount || 0), 0);
+  if (total <= 0) return "";
+  const top = cats.slice(0, 6);
+  const rest = cats.slice(6).reduce((s, c) => s + Number(c.amount || 0), 0);
+  const slices = rest > 0 ? [...top, { category: "Other", amount: rest }] : top;
+  const cx = 76, cy = 76, r = 50, circ = 2 * Math.PI * r;
+  let offset = 0;
+  const segs = slices
+    .map((sl, idx) => {
+      const frac = Number(sl.amount || 0) / total;
+      const len = frac * circ;
+      const color = CHART_PALETTE[idx % CHART_PALETTE.length];
+      const svg = `<circle cx="${cx}" cy="${cy}" r="${r}" fill="none" stroke="${color}" stroke-width="22" stroke-dasharray="${len.toFixed(2)} ${circ.toFixed(2)}" stroke-dashoffset="${(-offset).toFixed(2)}" transform="rotate(-90 ${cx} ${cy})"><title>${esc(sl.category)}: ${esc(money(sl.amount))} (${(frac * 100).toFixed(1)}%)</title></circle>`;
+      offset += len;
+      return svg;
+    })
+    .join("");
+  const legend = slices
+    .map((sl, idx) => {
+      const pct = ((Number(sl.amount || 0) / total) * 100).toFixed(0);
+      const color = CHART_PALETTE[idx % CHART_PALETTE.length];
+      return `<div class="donut-legend-row">
+        <span class="donut-legend-name"><i class="chart-legend-dot" style="background:${color}"></i>${esc(sl.category)}</span>
+        <span class="donut-legend-val"><strong>${money(sl.amount)}</strong> <span class="muted">${pct}%</span></span>
+      </div>`;
+    })
+    .join("");
+  return `<svg width="152" height="152" viewBox="0 0 152 152" role="img" aria-label="Home spending by category pie chart">
+      ${segs}
+      <text x="${cx}" y="${cy - 4}" text-anchor="middle" font-size="10" fill="var(--muted)">Total</text>
+      <text x="${cx}" y="${cy + 12}" text-anchor="middle" font-size="13" font-weight="700" fill="var(--text)">${esc(shortAmt(total))}</text>
+    </svg>
+    <div class="donut-legend">${legend}</div>`;
+}
+
+function buildNetWorthLineSvg(series) {
+  const pts = (series || []).filter((s) => s.net_worth !== null && s.net_worth !== undefined);
+  if (!pts.length) {
+    return `<p class="muted small center" style="padding:20px 0">Add account balances or a manual snapshot to start your net worth chart.</p>`;
+  }
+  const W = 520, H = 190, padL = 48, padR = 14, padT = 16, padB = 28;
+  const chartW = W - padL - padR, chartH = H - padT - padB;
+  const vals = pts.map((p) => Number(p.net_worth));
+  const minV = Math.min(...vals);
+  const maxV = Math.max(...vals);
+  const span = Math.max(1, maxV - minV);
+  const x = (i) => (pts.length === 1 ? padL + chartW / 2 : padL + (i / (pts.length - 1)) * chartW);
+  const y = (v) => padT + chartH - ((Number(v) - minV) / span) * chartH;
+  const linePts = pts.map((p, i) => `${x(i).toFixed(1)},${y(p.net_worth).toFixed(1)}`).join(" ");
+  const areaPts = `${x(0).toFixed(1)},${padT + chartH} ${linePts} ${x(pts.length - 1).toFixed(1)},${padT + chartH}`;
+  const dots = pts
+    .map((p, i) => `<circle cx="${x(i).toFixed(1)}" cy="${y(p.net_worth).toFixed(1)}" r="4" fill="#0f6e5b"><title>${esc(p.month)}: ${esc(money(p.net_worth))}</title></circle><text x="${x(i).toFixed(1)}" y="${H - 8}" text-anchor="middle" font-size="9.5" fill="var(--muted)">${esc(String(p.month).slice(2))}</text>`)
+    .join("");
+  const last = pts[pts.length - 1];
+  return `<div class="muted small" style="margin-bottom:4px">Latest (${esc(last.month)}): <strong>${money(last.net_worth)}</strong></div>
+    <svg viewBox="0 0 ${W} ${H}" role="img" aria-label="Net worth history">
+      <line x1="${padL}" y1="${padT}" x2="${W - padR}" y2="${padT}" stroke="var(--border)" stroke-dasharray="3,3"/>
+      <line x1="${padL}" y1="${padT + chartH}" x2="${W - padR}" y2="${padT + chartH}" stroke="var(--border)"/>
+      <text x="${padL - 6}" y="${padT + 4}" text-anchor="end" font-size="9" fill="var(--muted)">${esc(shortAmt(maxV))}</text>
+      <text x="${padL - 6}" y="${padT + chartH + 3}" text-anchor="end" font-size="9" fill="var(--muted)">${esc(shortAmt(minV))}</text>
+      <polygon points="${areaPts}" fill="#0f6e5b" fill-opacity="0.14"/>
+      <polyline points="${linePts}" fill="none" stroke="#0f6e5b" stroke-width="2.5" stroke-linejoin="round"/>
+      ${dots}
+    </svg>`;
+}
+
+function openBudgetModal(existing = null) {
+  openModal(
+    existing ? `Edit Budget: ${existing.category}` : "Set Monthly Budget",
+    `<form id="budget-form" class="form-stack">
+       <div class="grid-2">
+         <label>Scope
+           <select name="scope">
+             <option value="home" ${(existing?.scope || "home") === "home" ? "selected" : ""}>Home / Shared</option>
+             <option value="personal" ${existing?.scope === "personal" ? "selected" : ""}>My Personal</option>
+           </select>
+         </label>
+         <label>Category <input name="category" required value="${esc(existing?.category || "")}" placeholder="Groceries" /></label>
+       </div>
+       <label>Monthly Limit (${esc(state.currency)}) <input name="monthly_limit" type="number" step="1" min="1" required value="${esc(existing?.monthly_limit || "")}" placeholder="10000" /></label>
+       <div class="row-actions">
+         <button type="button" class="btn btn-ghost" onclick="closeModal()">Cancel</button>
+         <button type="submit" class="btn btn-primary">Save Budget</button>
+       </div>
+     </form>`
+  );
+  $("#budget-form").onsubmit = async (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    try {
+      await api("/api/budgets", {
+        method: "POST",
+        body: {
+          scope: fd.get("scope"),
+          category: String(fd.get("category") || "").trim(),
+          monthly_limit: Number(fd.get("monthly_limit")),
+        },
+      });
+      closeModal();
+      toast("Budget saved");
+      await renderOverview();
+    } catch (err) {
+      toast(err.message);
+    }
+  };
+}
+
+function openMerchantRuleModal(existing = null) {
+  openModal(
+    "Add Merchant Auto-Rule",
+    `<form id="mrule-form" class="form-stack">
+       <label>Merchant Substring <input name="pattern" required placeholder="e.g. Blinkit" value="${esc(existing?.pattern || "")}" /></label>
+       <div class="grid-2">
+         <label>Category <input name="category" placeholder="Groceries" value="${esc(existing?.category || "")}" /></label>
+         <label>Type (optional)
+           <select name="category_type">
+             <option value="">Keep current</option>
+             ${Object.entries(TXN_TYPE_DEFAULTS).map(([k, v]) => `<option value="${k}">${esc(v.label)}</option>`).join("")}
+           </select>
+         </label>
+       </div>
+       <label>Home / Personal
+         <select name="is_shared">
+           <option value="">Keep current</option>
+           <option value="1">Mark as Home (Shared)</option>
+           <option value="0">Keep Private</option>
+         </select>
+       </label>
+       <label style="flex-direction:row;align-items:center;gap:8px">
+         <input name="apply_existing" type="checkbox" checked style="width:auto" /> Apply retroactively to existing matching transactions
+       </label>
+       <div class="row-actions">
+         <button type="button" class="btn btn-ghost" onclick="closeModal()">Cancel</button>
+         <button type="submit" class="btn btn-primary">Save Rule</button>
+       </div>
+     </form>`
+  );
+  $("#mrule-form").onsubmit = async (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    const sh = fd.get("is_shared");
+    try {
+      const res = await api("/api/merchant-rules", {
+        method: "POST",
+        body: {
+          pattern: fd.get("pattern"),
+          category: fd.get("category"),
+          category_type: fd.get("category_type"),
+          is_shared: sh === "" ? null : sh === "1",
+          apply_existing: fd.get("apply_existing") === "on",
+        },
+      });
+      closeModal();
+      toast(`Rule saved${res.rule?.applied_count ? ` · updated ${res.rule.applied_count} txn(s)` : ""}`);
+      await renderInsights();
+    } catch (err) {
+      toast(err.message);
+    }
+  };
+}
+
+function openSnapshotModal() {
+  const opts = state.accounts.map((a) => `<option value="${a.id}">${esc(a.name)}</option>`).join("");
+  openModal(
+    `Save Balance Snapshot (${state.month})`,
+    `<form id="snap-form" class="form-stack">
+       <label>Account <select name="account_id" required>${opts}</select></label>
+       <div class="grid-2">
+         <label>Month <input name="month" value="${esc(state.month)}" pattern="\\d{4}-\\d{2}" required /></label>
+         <label>Balance <input name="balance" type="number" step="0.01" required /></label>
+       </div>
+       <div class="row-actions">
+         <button type="button" class="btn btn-ghost" onclick="closeModal()">Cancel</button>
+         <button type="submit" class="btn btn-primary">Save Snapshot</button>
+       </div>
+     </form>`
+  );
+  $("#snap-form").onsubmit = async (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    try {
+      await api("/api/account-snapshots", {
+        method: "POST",
+        body: {
+          account_id: Number(fd.get("account_id")),
+          month: String(fd.get("month") || state.month).trim(),
+          balance: Number(fd.get("balance")),
+        },
+      });
+      closeModal();
+      toast("Balance snapshot saved");
+      await renderInsights();
+    } catch (err) {
+      toast(err.message);
+    }
+  };
+}
+
+function openIndmoneySyncModal() {
+  openModal(
+    "Refresh INDmoney Portfolio",
+    `<p class="muted small">Paste your daily access token from <code>indstocks.com/app/api-trading/access-tokens</code>. It is used <strong>once in memory</strong> to pull holdings &amp; live quotes, then discarded immediately — never stored in the DB or logs.</p>
+     <form id="indmoney-sync-form" class="form-stack">
+       <label>Access Token <input name="access_token" type="password" required autocomplete="off" placeholder="Paste token here..." /></label>
+       <div style="display:flex;gap:14px;flex-wrap:wrap">
+         <label style="flex-direction:row;align-items:center;gap:6px"><input name="include_in" type="checkbox" checked style="width:auto" /> Indian Stocks (INDstocks)</label>
+         <label style="flex-direction:row;align-items:center;gap:6px"><input name="include_us" type="checkbox" checked style="width:auto" /> US / Global Stocks</label>
+       </div>
+       <div class="row-actions">
+         <button type="button" class="btn btn-ghost" onclick="closeModal()">Cancel</button>
+         <button type="submit" class="btn btn-primary">Sync Now</button>
+       </div>
+     </form>`
+  );
+  const form = $("#indmoney-sync-form");
+  form.onsubmit = async (e) => {
+    e.preventDefault();
+    const fd = new FormData(form);
+    const btn = form.querySelector('button[type="submit"]');
+    btn.disabled = true;
+    btn.textContent = "Syncing...";
+    try {
+      const res = await api("/api/indmoney/sync", {
+        method: "POST",
+        body: {
+          access_token: String(fd.get("access_token") || "").trim(),
+          include_in: fd.get("include_in") === "on",
+          include_us: fd.get("include_us") === "on",
+        },
+      });
+      closeModal();
+      const parts = [];
+      if (res.in_result?.enabled) parts.push(res.in_result.ok ? `IN: ${res.in_result.count}` : `IN err: ${res.in_result.error}`);
+      if (res.us_result?.enabled) parts.push(res.us_result.ok ? `US: ${res.us_result.count}` : `US err: ${res.us_result.error}`);
+      toast(`Synced (${parts.join(" · ")})`);
+      await loadCoreData();
+      await renderInsights();
+    } catch (err) {
+      toast(err.message);
+      btn.disabled = false;
+      btn.textContent = "Sync Now";
+    }
+  };
+}
+
+function openMfPasteModal() {
+  openModal(
+    "Paste Portfolio Text (LLM Extract)",
+    `<p class="muted small">Copy &amp; paste your screen or summary from INDmoney or your crypto app (Mutual Funds, Indian Stocks, US Stocks, or Crypto). Your local LLM extracts current value, invested amount, and holdings — updating your Net Worth chart automatically. <em>Buy price is optional (only needed for P&amp;L).</em></p>
+     <form id="mf-paste-form" class="form-stack">
+       <label>Market / Portfolio
+         <select name="source">
+           <option value="mutual_funds">Mutual Funds (INR)</option>
+           <option value="indstocks">Indian Stocks (INR)</option>
+           <option value="indmoney_us">US / Global Stocks (USD)</option>
+           <option value="crypto">Crypto (INR / BTC, ETH, SOL...)</option>
+         </select>
+       </label>
+       <label>Portfolio Text <textarea name="text" rows="8" required placeholder="e.g.&#10;Total Invested: ₹4,20,000&#10;Current Value: ₹5,15,300&#10;Parag Parikh Flexi Cap: Invested 2,00,000, Current 2,55,000..."></textarea></label>
+       <div class="row-actions">
+         <button type="button" class="btn btn-ghost" onclick="closeModal()">Cancel</button>
+         <button type="submit" class="btn btn-primary">Extract &amp; Save</button>
+       </div>
+     </form>`
+  );
+  const form = $("#mf-paste-form");
+  form.onsubmit = async (e) => {
+    e.preventDefault();
+    const fd = new FormData(form);
+    const btn = form.querySelector('button[type="submit"]');
+    btn.disabled = true;
+    btn.textContent = "Extracting...";
+    try {
+      const res = await api("/api/indmoney/import-text", {
+        method: "POST",
+        body: {
+          source: String(fd.get("source") || "mutual_funds"),
+          text: String(fd.get("text") || ""),
+        },
+      });
+      closeModal();
+      const lbl = res.source === "indstocks" ? "IN" : res.source === "indmoney_us" ? "US" : res.source === "crypto" ? "Crypto" : "MF";
+      toast(`Saved ${res.count} ${lbl} row(s) · Current ${money(res.total_current, res.currency)}`);
+      await loadCoreData();
+      await renderInsights();
+    } catch (err) {
+      toast(err.message);
+      btn.disabled = false;
+      btn.textContent = "Extract & Save";
+    }
+  };
+}
+
+function openDepositModal(defaultType = "fd", existing = null) {
+  const curType = existing?.deposit_type || defaultType;
+  const todayIso = new Date().toISOString().slice(0, 10);
+  const nextYr = new Date();
+  nextYr.setFullYear(nextYr.getFullYear() + 1);
+  const nextYrIso = nextYr.toISOString().slice(0, 10);
+  const compOpts = [
+    ["quarterly", "Quarterly (standard)"],
+    ["monthly", "Monthly"],
+    ["half_yearly", "Half-yearly"],
+    ["yearly", "Yearly"],
+    ["simple", "Simple interest"],
+  ];
+  openModal(
+    existing ? `Edit ${curType.toUpperCase()}: ${existing.bank_name}` : `Add ${curType === "rd" ? "Recurring Deposit (RD)" : "Fixed Deposit (FD)"}`,
+    `<form id="deposit-form" class="form-stack">
+       <div class="grid-2">
+         <label>Type
+           <select name="deposit_type" id="dep-type-select">
+             <option value="fd" ${curType === "fd" ? "selected" : ""}>Fixed Deposit (FD)</option>
+             <option value="rd" ${curType === "rd" ? "selected" : ""}>Recurring Deposit (RD)</option>
+           </select>
+         </label>
+         <label>Bank / Institution <input name="bank_name" required placeholder="HDFC Bank" value="${esc(existing?.bank_name || "")}" /></label>
+       </div>
+       <div class="grid-2">
+         <label>Label / Ref (optional) <input name="label" placeholder="Emergency FD ••1234" value="${esc(existing?.label || "")}" /></label>
+         <label>Currency <input name="currency" maxlength="6" value="${esc(existing?.currency || state.currency || "INR")}" /></label>
+       </div>
+       <div class="grid-3">
+         <label><span id="dep-principal-label">${curType === "rd" ? "Monthly Installment" : "Principal Amount"}</span>
+           <input name="principal" type="number" step="0.01" min="1" required value="${esc(existing?.principal || "")}" placeholder="${curType === "rd" ? "5000" : "100000"}" />
+         </label>
+         <label>Interest Rate (% p.a.)
+           <input name="interest_rate" type="number" step="0.01" min="0" max="50" required value="${esc(existing?.interest_rate ?? "")}" placeholder="7.25" />
+         </label>
+         <label>Compounding
+           <select name="compounding">
+             ${compOpts.map(([k, v]) => `<option value="${k}" ${(existing?.compounding || "quarterly") === k ? "selected" : ""}>${esc(v)}</option>`).join("")}
+           </select>
+         </label>
+       </div>
+       <div class="grid-2">
+         <label>Start Date <input name="start_date" type="date" required value="${esc(existing?.start_date || todayIso)}" /></label>
+         <label>Maturity Date <input name="maturity_date" type="date" required value="${esc(existing?.maturity_date || nextYrIso)}" /></label>
+       </div>
+       <label>Notes (optional) <input name="notes" placeholder="Tax-saver 5Y, nominee, etc." value="${esc(existing?.notes || "")}" /></label>
+       <label style="flex-direction:row;align-items:center;gap:8px">
+         <input name="auto_renew" type="checkbox" ${existing?.auto_renew ? "checked" : ""} style="width:auto" /> Auto-renew on maturity
+       </label>
+       <div class="row-actions">
+         <button type="button" class="btn btn-ghost" onclick="closeModal()">Cancel</button>
+         <button type="submit" class="btn btn-primary">${existing ? "Save Changes" : "Add Deposit"}</button>
+       </div>
+     </form>`
+  );
+  const typeSel = $("#dep-type-select");
+  if (typeSel) {
+    typeSel.onchange = () => {
+      const lbl = $("#dep-principal-label");
+      if (lbl) lbl.textContent = typeSel.value === "rd" ? "Monthly Installment" : "Principal Amount";
+    };
+  }
+  $("#deposit-form").onsubmit = async (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    const payload = {
+      deposit_type: fd.get("deposit_type"),
+      bank_name: String(fd.get("bank_name") || "").trim(),
+      label: String(fd.get("label") || "").trim(),
+      principal: Number(fd.get("principal")),
+      interest_rate: Number(fd.get("interest_rate")),
+      compounding: fd.get("compounding"),
+      start_date: fd.get("start_date"),
+      maturity_date: fd.get("maturity_date"),
+      currency: String(fd.get("currency") || state.currency || "INR").trim().toUpperCase(),
+      auto_renew: fd.get("auto_renew") === "on",
+      notes: String(fd.get("notes") || "").trim(),
+    };
+    try {
+      if (existing) {
+        await api(`/api/deposits/${existing.id}`, { method: "PUT", body: payload });
+        toast("Deposit updated");
+      } else {
+        await api("/api/deposits", { method: "POST", body: payload });
+        toast(`${payload.deposit_type.toUpperCase()} added`);
+      }
+      closeModal();
+      await renderInsights();
+    } catch (err) {
+      toast(err.message);
+    }
+  };
+}
+
+function renderDepositsBox(depRes) {
+  const box = $("#deposits-box");
+  if (!box) return;
+  const items = depRes?.deposits || [];
+  if (!items.length) {
+    box.innerHTML = `<p class="muted small" style="margin:0">No Fixed or Recurring Deposits saved yet. Click <strong>+ Add FD</strong> or <strong>+ Add RD</strong> to track bank deposits, accrued interest, and maturity dates.</p>`;
+    return;
+  }
+  const compLabel = {
+    monthly: "monthly",
+    quarterly: "quarterly",
+    half_yearly: "half-yearly",
+    yearly: "yearly",
+    simple: "simple",
+  };
+  const rows = items
+    .map((d) => {
+      const isRd = d.deposit_type === "rd";
+      const cur = d.currency || state.currency || "INR";
+      const typePill = isRd ? `<span class="pill pill-inv">RD</span>` : `<span class="pill pill-tag">FD</span>`;
+      const statusPill =
+        d.status === "matured"
+          ? `<span class="pill pill-warn">Matured</span>`
+          : d.status === "upcoming"
+          ? `<span class="pill pill-private">Upcoming</span>`
+          : "";
+      const dueTxt =
+        d.status === "matured"
+          ? `Matured ${esc(d.maturity_date)}`
+          : d.days_to_maturity === 0
+          ? "Matures today"
+          : `${d.days_to_maturity}d left`;
+      const subBits = [
+        d.label ? esc(d.label) : "",
+        isRd ? `${money(d.principal, cur)}/mo (${d.installments_paid}/${d.installments_total})` : "",
+        d.auto_renew ? "Auto-renew" : "",
+      ].filter(Boolean).join(" · ");
+      return `<tr>
+        <td>
+          <strong>${esc(d.bank_name)}</strong> ${typePill} ${statusPill}
+          ${subBits ? `<div class="muted small">${subBits}</div>` : ""}
+        </td>
+        <td class="num">${Number(d.interest_rate).toFixed(2)}%<div class="muted small">${esc(compLabel[d.compounding] || d.compounding)}</div></td>
+        <td>
+          <div class="small">${esc(d.start_date)} → <strong>${esc(d.maturity_date)}</strong></div>
+          <div class="dep-prog-bar"><div class="dep-prog-fill ${d.status === "matured" ? "matured" : ""}" style="width:${Math.min(100, Math.max(0, Number(d.progress_pct || 0)))}%"></div></div>
+          <div class="muted small">${dueTxt} (${d.progress_pct}%)</div>
+        </td>
+        <td class="num">${money(d.invested_amount, cur)}</td>
+        <td class="num"><strong>${money(d.current_value, cur)}</strong><div class="small credit">+${money(d.accrued_interest, cur)}</div></td>
+        <td class="num">${money(d.maturity_value, cur)}<div class="muted small">+${money(d.expected_interest, cur)} total</div></td>
+        <td class="num" style="white-space:nowrap">
+          <button type="button" class="btn btn-ghost btn-sm" data-edit-dep="${d.id}">Edit</button>
+          <button type="button" class="btn btn-danger btn-sm" data-del-dep="${d.id}">Del</button>
+        </td>
+      </tr>`;
+    })
+    .join("");
+  box.innerHTML = `
+    <div class="cashflow-grid" style="margin-bottom:10px">
+      <div class="cf-item"><div class="cf-label">Deposited So Far</div><div class="cf-val">${money(depRes.total_invested)}</div></div>
+      <div class="cf-item"><div class="cf-label">Current Value</div><div class="cf-val">${money(depRes.total_current)}</div></div>
+      <div class="cf-item"><div class="cf-label">Accrued Interest</div><div class="cf-val pos">+${money(Math.max(0, Number(depRes.total_accrued_interest || 0)))}</div></div>
+      <div class="cf-item"><div class="cf-label">At Maturity</div><div class="cf-val">${money(depRes.total_maturity_value)}</div></div>
+    </div>
+    <div class="table-wrap">
+      <table class="data-table">
+        <thead><tr><th>Bank / Deposit</th><th class="num">Rate</th><th>Tenure</th><th class="num">Deposited</th><th class="num">Current</th><th class="num">Maturity</th><th class="num">Actions</th></tr></thead>
+        <tbody>${rows}</tbody>
+      </table>
+    </div>`;
+  const byId = Object.fromEntries(items.map((d) => [String(d.id), d]));
+  $$("[data-edit-dep]", box).forEach((btn) => {
+    btn.onclick = () => {
+      const d = byId[btn.dataset.editDep];
+      if (d) openDepositModal(d.deposit_type, d);
+    };
+  });
+  $$("[data-del-dep]", box).forEach((btn) => {
+    btn.onclick = async () => {
+      if (!confirm("Delete this deposit?")) return;
+      await api(`/api/deposits/${btn.dataset.delDep}`, { method: "DELETE" });
+      toast("Deposit deleted");
+      await renderInsights();
+    };
+  });
+}
+
+function openEditHoldingModal(h) {
+  const curSrc = h.source || "indstocks";
+  const cur = h.currency || (curSrc === "indmoney_us" ? "USD" : "INR");
+  openModal(
+    `Edit Holding: ${h.symbol}`,
+    `<form id="edit-holding-form" class="form-stack">
+       <div class="grid-2">
+         <label>Asset Type
+           <select name="source">
+             <option value="indstocks" ${curSrc === "indstocks" ? "selected" : ""}>Indian Stock (IN)</option>
+             <option value="indmoney_us" ${curSrc === "indmoney_us" ? "selected" : ""}>US / Global Stock (US)</option>
+             <option value="mutual_funds" ${curSrc === "mutual_funds" ? "selected" : ""}>Mutual Fund (MF)</option>
+             <option value="crypto" ${curSrc === "crypto" ? "selected" : ""}>Crypto</option>
+           </select>
+         </label>
+         <label>Currency <input name="currency" maxlength="6" value="${esc(cur)}" required /></label>
+       </div>
+       <label>Symbol / Scheme Name <input name="symbol" required value="${esc(h.symbol || "")}" /></label>
+       <div class="grid-3">
+         <label>Quantity <input name="quantity" type="number" step="any" min="0" value="${esc(h.quantity ?? 0)}" /></label>
+         <label>Avg Buy Price <input name="avg_price" type="number" step="0.01" min="0" value="${esc(h.avg_price ?? 0)}" /></label>
+         <label>LTP / NAV <input name="ltp" type="number" step="0.01" min="0" value="${esc(h.ltp ?? "")}" /></label>
+       </div>
+       <div class="grid-2">
+         <label>Invested Amount <input name="invested_amount" type="number" step="0.01" min="0" value="${esc(h.invested_amount ?? 0)}" /></label>
+         <label>Current Value <input name="current_value" type="number" step="0.01" min="0" value="${esc(h.current_value ?? 0)}" /></label>
+       </div>
+       <p class="muted small" style="margin:-4px 0 0">Switching between Mutual Fund and Stock clears cached scheme codes so the next price refresh resolves the right market feed.</p>
+       <div class="row-actions">
+         <button type="button" class="btn btn-danger" id="btn-modal-del-holding" style="margin-right:auto">Delete</button>
+         <button type="button" class="btn btn-ghost" onclick="closeModal()">Cancel</button>
+         <button type="submit" class="btn btn-primary">Save Changes</button>
+       </div>
+     </form>`
+  );
+  const form = $("#edit-holding-form");
+  form.source.onchange = () => {
+    form.currency.value = form.source.value === "indmoney_us" ? "USD" : (state.currency || "INR");
+  };
+  const delBtn = $("#btn-modal-del-holding");
+  if (delBtn) {
+    delBtn.onclick = async () => {
+      if (!confirm(`Delete holding "${h.symbol}"?`)) return;
+      try {
+        await api(`/api/indmoney/holdings/${h.id}`, { method: "DELETE" });
+        closeModal();
+        toast("Holding deleted");
+        await renderInsights();
+      } catch (err) {
+        toast(err.message);
+      }
+    };
+  }
+  form.onsubmit = async (e) => {
+    e.preventDefault();
+    const fd = new FormData(form);
+    const ltpRaw = String(fd.get("ltp") || "").trim();
+    try {
+      await api(`/api/indmoney/holdings/${h.id}`, {
+        method: "PUT",
+        body: {
+          source: fd.get("source"),
+          currency: String(fd.get("currency") || "").trim().toUpperCase(),
+          symbol: String(fd.get("symbol") || "").trim(),
+          quantity: Number(fd.get("quantity") || 0),
+          avg_price: Number(fd.get("avg_price") || 0),
+          ltp: ltpRaw === "" ? null : Number(ltpRaw),
+          invested_amount: Number(fd.get("invested_amount") || 0),
+          current_value: Number(fd.get("current_value") || 0),
+        },
+      });
+      closeModal();
+      toast("Holding updated");
+      await renderInsights();
+    } catch (err) {
+      toast(err.message);
+    }
+  };
+}
+
+function buildPortfolioDailyBarSvg(hist, baseCur) {
+  const series = (hist?.series || []).slice();
+  if (!series.length) {
+    return `<p class="muted small center" style="padding:28px 0">No daily portfolio snapshots yet. Click <strong>Refresh Prices</strong> or import holdings to record today's bar.</p>`;
+  }
+  const W = 720, H = 250, padL = 56, padR = 16, padT = 22, padB = 34;
+  const chartW = W - padL - padR, chartH = H - padT - padB;
+  const rawMax = Math.max(0, ...series.map((s) => Number(s.total_value || 0)));
+  const maxV = niceAxisMax(rawMax);
+  const slotW = chartW / series.length;
+  const barW = Math.min(48, Math.max(8, slotW * 0.56));
+  const y = (v) => padT + chartH - (Math.max(0, Number(v || 0)) / maxV) * chartH;
+
+  let grid = "";
+  for (let i = 0; i <= 3; i++) {
+    const val = (maxV * i) / 3;
+    const gy = y(val);
+    const dash = i === 0 ? "" : ` stroke-dasharray="3,3"`;
+    grid += `<line x1="${padL}" y1="${gy.toFixed(1)}" x2="${W - padR}" y2="${gy.toFixed(1)}" stroke="var(--border)"${dash} stroke-width="1"/>`;
+    grid += `<text x="${padL - 8}" y="${(gy + 3.5).toFixed(1)}" text-anchor="end" font-size="10.5" fill="var(--muted)">${esc(i === 0 ? "0" : shortAmt(val))}</text>`;
+  }
+
+  const labelStep = series.length > 14 ? Math.ceil(series.length / 10) : 1;
+  const showVals = series.length <= 10;
+  let bars = "";
+  series.forEach((s, idx) => {
+    const x = padL + idx * slotW + (slotW - barW) / 2;
+    const segs = [
+      { v: Number(s.in_value || 0), c: "#0f6e5b", name: "IN Stocks" },
+      { v: Number(s.us_value || 0), c: "#2563eb", name: "US Stocks" },
+      { v: Number(s.mf_value || 0), c: "#d97706", name: "Mutual Funds" },
+      { v: Number(s.crypto_value || 0), c: "#7c3aed", name: "Crypto" },
+    ];
+    let curY = padT + chartH;
+    const total = Number(s.total_value || 0);
+    const pnl = Number(s.total_pnl || 0);
+    const tip = `${s.date}\nTotal: ${money(total, baseCur)}\nIN: ${money(s.in_value, baseCur)} · US: ${money(s.us_value, baseCur)} · MF: ${money(s.mf_value, baseCur)} · Crypto: ${money(s.crypto_value || 0, baseCur)}\nP&L: ${pnl >= 0 ? "+" : "−"}${money(Math.abs(pnl), baseCur)}`;
+    let g = `<g><title>${esc(tip)}</title>`;
+    for (const seg of segs) {
+      if (seg.v <= 0) continue;
+      const h = Math.max(1.5, (seg.v / maxV) * chartH);
+      curY -= h;
+      g += `<rect x="${x.toFixed(1)}" y="${curY.toFixed(1)}" width="${barW.toFixed(1)}" height="${h.toFixed(1)}" fill="${seg.c}"/>`;
+    }
+    if (showVals && total > 0) {
+      g += `<text x="${(x + barW / 2).toFixed(1)}" y="${(curY - 6).toFixed(1)}" text-anchor="middle" font-size="10" font-weight="600" fill="var(--text)">${esc(shortAmt(total))}</text>`;
+    }
+    if (idx % labelStep === 0 || idx === series.length - 1) {
+      const lbl = String(s.date || "").slice(5); // MM-DD
+      g += `<text x="${(x + barW / 2).toFixed(1)}" y="${H - 10}" text-anchor="middle" font-size="10.5" fill="var(--muted)">${esc(lbl)}</text>`;
+    }
+    g += `</g>`;
+    bars += g;
+  });
+
+  let deltaBadge = "";
+  if (series.length >= 2) {
+    const prev = Number(series[series.length - 2].total_value || 0);
+    const curr = Number(series[series.length - 1].total_value || 0);
+    const diff = curr - prev;
+    const cls = diff >= 0 ? "pill-shared" : "pill-danger";
+    deltaBadge = `<span class="pill ${cls}">${diff >= 0 ? "+" : "−"}${money(Math.abs(diff), baseCur)} vs ${esc(series[series.length - 2].date.slice(5))}</span>`;
+  }
+
+  return `<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px">
+      <span class="muted small">Daily closing / synced value in <strong>${esc(baseCur)}</strong> (${series.length} day${series.length === 1 ? "" : "s"})</span>
+      ${deltaBadge}
+    </div>
+    <div class="chart-box"><svg viewBox="0 0 ${W} ${H}" role="img" aria-label="Daily portfolio value stacked bar chart">${grid}${bars}</svg></div>
+    <div class="chart-legend">
+      <span><i class="chart-legend-dot" style="background:#0f6e5b"></i>IN Stocks</span>
+      <span><i class="chart-legend-dot" style="background:#2563eb"></i>US Stocks</span>
+      <span><i class="chart-legend-dot" style="background:#d97706"></i>Mutual Funds</span>
+      <span><i class="chart-legend-dot" style="background:#7c3aed"></i>Crypto</span>
+    </div>`;
+}
+
+function renderIndmoneyBox(pf, hist = null) {
+  const box = $("#indmoney-portfolio-box");
+  if (!box) return;
+  if (pf) state.lastPortfolio = pf;
+  if (hist) state.lastPortfolioHistory = hist;
+  const activePf = pf || state.lastPortfolio || { holdings: [] };
+  const activeHist = hist || state.lastPortfolioHistory || { series: [] };
+  const baseCur = activePf.base_currency || state.currency || "INR";
+
+  const tBtn = $("#btn-pf-view-table");
+  const gBtn = $("#btn-pf-view-graph");
+  if (tBtn) tBtn.classList.toggle("active", state.portfolioView !== "graph");
+  if (gBtn) gBtn.classList.toggle("active", state.portfolioView === "graph");
+
+  const holdings = activePf?.holdings || [];
+  if (!holdings.length) {
+    box.innerHTML = `<p class="muted small" style="margin:0">No holdings saved yet. Click <strong>Paste Portfolio</strong> to extract Mutual Funds, Indian Stocks, or US Stocks with your local LLM (or <strong>API Sync</strong> with an INDstocks token).</p>`;
+    return;
+  }
+  const pnl = Number(activePf.total_pnl || 0);
+  const pnlCls = pnl >= 0 ? "pos" : "neg";
+  const lastSync = activePf.last_synced_at ? activePf.last_synced_at.slice(0, 16).replace("T", " ") + " UTC" : "—";
+  const fxNote = activePf.usd_fx_rate ? ` <span class="muted small">(1 USD = ${Number(activePf.usd_fx_rate).toFixed(2)} ${esc(baseCur)})</span>` : "";
+
+  const kpiStrip = `
+    <div class="cashflow-grid" style="margin-bottom:10px">
+      <div class="cf-item"><div class="cf-label">Invested (${esc(baseCur)})</div><div class="cf-val">${money(activePf.total_invested, baseCur)}</div></div>
+      <div class="cf-item"><div class="cf-label">Current Value (${esc(baseCur)})</div><div class="cf-val">${money(activePf.total_current, baseCur)}</div></div>
+      <div class="cf-item"><div class="cf-label">Unrealized P&amp;L (${esc(baseCur)})</div><div class="cf-val ${pnlCls}">${pnl >= 0 ? "+" : "−"}${money(Math.abs(pnl), baseCur)} (${activePf.total_pnl_pct}%)</div></div>
+      <div class="cf-item"><div class="cf-label">Last Synced</div><div class="cf-val" style="font-size:0.8rem">${esc(lastSync)}</div>${fxNote}</div>
+    </div>`;
+
+  if (state.portfolioView === "graph") {
+    box.innerHTML = kpiStrip + buildPortfolioDailyBarSvg(activeHist, baseCur);
+    return;
+  }
+
+  const rows = holdings
+    .map((h) => {
+      const isUs = h.source === "indmoney_us";
+      const isMf = h.source === "mutual_funds";
+      const isCrypto = h.source === "crypto";
+      const cur = (h.currency || (isUs ? "USD" : baseCur)).toUpperCase();
+      const isForeign = cur !== baseCur.toUpperCase();
+      const valBase = Number(h.current_value_base ?? h.current_value ?? 0);
+      const pnlBase = Number(h.pnl_base ?? (valBase - Number(h.invested_amount_base ?? h.invested_amount ?? 0)));
+      const hPnlNative = Number(h.pnl || 0);
+      const badgeCls = isUs ? "pill-inv" : isMf ? "pill-warn" : isCrypto ? "pill-tag" : "pill-shared";
+      const badgeTxt = isUs ? "US" : isMf ? "MF" : isCrypto ? "CRYPTO" : "IN";
+      const qtyText = isCrypto
+        ? Number(h.quantity).toLocaleString("en-US", { useGrouping: false, maximumFractionDigits: 18 })
+        : Number(h.quantity).toFixed(isUs ? 4 : isMf ? 2 : 0);
+      return `<tr>
+        <td><strong>${esc(h.symbol)}</strong> <span class="pill ${badgeCls}">${badgeTxt}</span></td>
+        <td class="num">${esc(qtyText)}</td>
+        <td class="num">${money(h.avg_price, cur)}</td>
+        <td class="num">${h.ltp !== null && h.ltp !== undefined ? money(h.ltp, cur) : "—"}</td>
+        <td class="num"><strong>${money(valBase, baseCur)}</strong>${isForeign ? `<div class="muted small">${money(h.current_value, cur)}</div>` : ""}</td>
+        <td class="num ${pnlBase >= 0 ? "credit" : ""}" style="${pnlBase < 0 ? "color:var(--danger)" : ""}">${pnlBase >= 0 ? "+" : "−"}${money(Math.abs(pnlBase), baseCur)} (${h.pnl_pct}%)${isForeign ? `<div class="muted small">${hPnlNative >= 0 ? "+" : "−"}${money(Math.abs(hPnlNative), cur)}</div>` : ""}</td>
+        <td class="num" style="white-space:nowrap">
+          <button type="button" class="btn btn-ghost btn-sm" data-edit-holding="${h.id}">Edit</button>
+          <button type="button" class="btn btn-danger btn-sm" data-del-holding="${h.id}">Del</button>
+        </td>
+      </tr>`;
+    })
+    .join("");
+  box.innerHTML = `${kpiStrip}
+    <div class="table-wrap">
+      <table class="data-table">
+        <thead><tr><th>Symbol</th><th class="num">Qty</th><th class="num">Avg</th><th class="num">LTP</th><th class="num">Value (${esc(baseCur)})</th><th class="num">P&amp;L (${esc(baseCur)})</th><th class="num">Actions</th></tr></thead>
+        <tbody>${rows}</tbody>
+      </table>
+    </div>`;
+  const byId = Object.fromEntries(holdings.map((h) => [String(h.id), h]));
+  $$("[data-edit-holding]", box).forEach((btn) => {
+    btn.onclick = () => {
+      const h = byId[btn.dataset.editHolding];
+      if (h) openEditHoldingModal(h);
+    };
+  });
+  $$("[data-del-holding]", box).forEach((btn) => {
+    btn.onclick = async () => {
+      const h = byId[btn.dataset.delHolding];
+      if (!h || !confirm(`Delete holding "${h.symbol}"?`)) return;
+      try {
+        await api(`/api/indmoney/holdings/${h.id}`, { method: "DELETE" });
+        toast("Holding deleted");
+        await renderInsights();
+      } catch (err) {
+        toast(err.message);
+      }
+    };
+  });
+}
+
+async function renderInsights() {
+  const todayD = new Date();
+  const defFy = todayD.getMonth() >= 3 ? todayD.getFullYear() : todayD.getFullYear() - 1;
+  const fySel = $("#fy-select");
+  if (fySel && !fySel.options.length) {
+    fySel.innerHTML = [defFy, defFy - 1, defFy - 2]
+      .map((y) => `<option value="${y}">FY ${y}-${String(y + 1).slice(-2)}</option>`)
+      .join("");
+  }
+  const activeFy = fySel ? Number(fySel.value || defFy) : defFy;
+
+  const csvAcctSel = $("#csv-account-select");
+  if (csvAcctSel) {
+    csvAcctSel.innerHTML = state.accounts
+      .map((a) => `<option value="${a.id}">${esc(a.name)}${a.identifier ? ` ••${esc(a.identifier)}` : ""}</option>`)
+      .join("");
+  }
+
+  const [trendsRes, recRes, fyRes, rulesRes, fxRes, pfRes, pfHistRes, depRes] = await Promise.all([
+    api(`/api/trends?month=${encodeURIComponent(state.month)}&months=12`),
+    api("/api/recurring"),
+    api(`/api/fy-summary?fy=${activeFy}`),
+    api("/api/merchant-rules"),
+    api("/api/fx-rates"),
+    api("/api/indmoney/portfolio"),
+    api("/api/indmoney/history?days=30"),
+    api("/api/deposits"),
+  ]);
+  renderIndmoneyBox(pfRes, pfHistRes);
+  renderDepositsBox(depRes);
+
+  // Portfolio & Net Worth summary card at top of Insights
+  const pfPill = $("#ins-pf-health-pill");
+  const pfSub = $("#ins-pf-sub");
+  const pfBody = $("#ins-pf-summary-body");
+  const pfCount = Number(pfRes?.count || 0);
+  const depCount = Number(depRes?.count || 0);
+  if (pfPill) {
+    if (!pfCount && !depCount) {
+      pfPill.textContent = "No data";
+      pfPill.className = "pill pill-private";
+    } else if (!pfCount) {
+      pfPill.textContent = "FD/RD Active";
+      pfPill.className = "pill pill-shared";
+    } else {
+      const pp = Number(pfRes.total_pnl_pct || 0);
+      pfPill.textContent = pp >= 0 ? `Healthy (+${pp}%)` : pp >= -5 ? `Watch (${pp}%)` : `Down (${pp}%)`;
+      pfPill.className = `pill ${pp >= 0 ? "pill-shared" : pp >= -5 ? "pill-warn" : "pill-danger"}`;
+    }
+  }
+  if (pfSub) {
+    const syncTxt = pfRes?.last_synced_at ? `Updated ${pfRes.last_synced_at.slice(0, 16).replace("T", " ")} UTC` : "Net portfolio size, net worth & holding health";
+    const depTxt = depCount ? ` · ${depCount} deposit${depCount === 1 ? "" : "s"}` : "";
+    pfSub.textContent = `${pfCount} holding${pfCount === 1 ? "" : "s"}${depTxt} · ${syncTxt}`;
+  }
+  if (pfBody) pfBody.innerHTML = buildPortfolioSummaryHtml(pfRes, trendsRes.series || [], depRes);
+
+  const nwBox = $("#networth-chart-box");
+  if (nwBox) nwBox.innerHTML = buildNetWorthLineSvg(trendsRes.series || []);
+
+  const fyBox = $("#fy-summary-box");
+  if (fyBox) {
+    const tagRows = (fyRes.by_tag || []).length
+      ? fyRes.by_tag.map((t) => `<div class="kv-row"><span><span class="pill pill-tag">${esc(t.tag)}</span></span><strong>${money(t.total)}</strong></div>`).join("")
+      : `<div class="muted small">No tagged transactions in FY ${esc(fyRes.fy)} yet. Add tags like <code>80C</code> or <code>Reimbursable</code> in Edit Transaction.</div>`;
+    fyBox.innerHTML = `
+      <div class="kv-row"><span>Income</span><strong class="credit">${money(fyRes.income)}</strong></div>
+      <div class="kv-row"><span>Net Spend (after refunds)</span><strong>${money(fyRes.net_spend)}</strong></div>
+      <div class="kv-row"><span>Investments</span><strong>${money(fyRes.investments)}</strong></div>
+      <div style="border-top:1px dashed var(--border);margin-top:6px;padding-top:6px">
+        <div class="small muted" style="margin-bottom:4px"><strong>By Tax / Custom Tag</strong></div>
+        ${tagRows}
+      </div>`;
+  }
+
+  const recSum = $("#recurring-summary");
+  if (recSum) {
+    recSum.textContent = `Spend ~${money(recRes.monthly_recurring_spend)}/mo (${money(recRes.annual_recurring_spend)}/yr) · SIP ~${money(recRes.monthly_recurring_sip)}/mo`;
+  }
+  const recList = $("#recurring-list");
+  if (recList) {
+    const rItems = recRes.items || [];
+    recList.innerHTML = rItems.length
+      ? rItems
+          .map(
+            (it) => `<div class="kv-row" style="align-items:center">
+              <span><strong>${esc(it.merchant)}</strong> <span class="pill ${it.kind === "sip" ? "pill-inv" : "pill-private"}">${esc(it.kind)}</span> ${it.price_hiked ? `<span class="pill pill-danger">+${it.price_change_pct}% hike</span>` : ""} <span class="muted small">· ${it.months_seen} mo · last ${esc(it.last_date)}</span></span>
+              <strong>${money(it.avg_amount)}/mo</strong>
+            </div>`
+          )
+          .join("")
+      : `<p class="muted small">No recurring merchants detected yet (needs ≥2 months of similar debits).</p>`;
+  }
+
+  const mrList = $("#merchant-rules-list");
+  if (mrList) {
+    const rules = rulesRes.rules || [];
+    mrList.innerHTML = rules.length
+      ? rules
+          .map(
+            (r) => `<div class="kv-row" style="align-items:center">
+              <span><code>${esc(r.pattern)}</code> → ${r.category ? `<strong>${esc(r.category)}</strong>` : ""}${r.category_type ? ` <span class="pill pill-private">${esc(r.category_type)}</span>` : ""}${r.is_shared === 1 ? ` <span class="pill pill-shared">Home</span>` : r.is_shared === 0 ? ` <span class="pill pill-private">Private</span>` : ""} <span class="muted small">· ${r.hits || 0} hits</span></span>
+              <button type="button" class="btn btn-danger btn-sm" data-del-mrule="${r.id}">Del</button>
+            </div>`
+          )
+          .join("")
+      : `<p class="muted small">No merchant auto-rules yet.</p>`;
+    $$("[data-del-mrule]", mrList).forEach((btn) => {
+      btn.onclick = async () => {
+        await api(`/api/merchant-rules/${btn.dataset.delMrule}`, { method: "DELETE" });
+        toast("Merchant rule deleted");
+        await renderInsights();
+      };
+    });
+  }
+
+  const fxBadge = $("#fx-base-badge");
+  if (fxBadge) fxBadge.textContent = `Base: ${fxRes.base_currency}`;
+  const fxList = $("#fx-rates-list");
+  if (fxList) {
+    fxList.innerHTML = Object.entries(fxRes.rates || {})
+      .sort()
+      .map(([c, r]) => `<div class="kv-row"><span><strong>1 ${esc(c)}</strong></span><span>${Number(r).toFixed(4)} ${esc(fxRes.base_currency)}</span></div>`)
+      .join("");
+  }
+  const fxForm = $("#fx-rate-form");
+  if (fxForm) fxForm.classList.toggle("hidden", (state.user?.role || "member") !== "admin");
+}
+
 async function renderOverview() {
-  const data = await api(`/api/dashboard?month=${encodeURIComponent(state.month)}`);
-  $("#stat-home-total").textContent = money(data.home.total_expenses);
-  $("#stat-home-sub").textContent = `Joint ${money(data.home.joint_spend)} + personal ${money(data.home.personal_covered)}`;
-  $("#stat-personal-spend").textContent = money(data.personal.spends);
-  $("#stat-personal-shared").textContent = `${money(data.personal.shared_to_home)} shared to Home`;
+  const [data, trendData, budgetData, pfData, depData] = await Promise.all([
+    api(`/api/dashboard?month=${encodeURIComponent(state.month)}`),
+    api(`/api/trends?month=${encodeURIComponent(state.month)}&months=${state.trendMonths || 6}&scope=${encodeURIComponent(state.trendScope || "all")}`),
+    api(`/api/budgets?month=${encodeURIComponent(state.month)}`),
+    api("/api/indmoney/portfolio").catch(() => ({ holdings: [] })),
+    api("/api/deposits").catch(() => ({ deposits: [] })),
+  ]);
+
+  // Top Net Portfolio stat box (clicks through to Insights)
+  const pfCount = Number(pfData?.count || 0);
+  const depCount = Number(depData?.count || 0);
+  const pfTotal = Number(pfData?.total_current || 0);
+  const depTotal = Number(depData?.total_current || 0);
+  const pfStatEl = $("#stat-net-portfolio");
+  const pfStatSubEl = $("#stat-net-portfolio-sub");
+  if (pfStatEl) pfStatEl.textContent = pfCount || depCount ? money(pfTotal + depTotal) : money(0);
+  if (pfStatSubEl) {
+    if (!pfCount && !depCount) {
+      pfStatSubEl.textContent = "Tap to add in Insights";
+    } else if (pfCount) {
+      const pp = Number(pfData?.total_pnl_pct || 0);
+      pfStatSubEl.textContent = `${pp >= 0 ? "+" : ""}${pp}% P&L · ${pfCount} holding${pfCount === 1 ? "" : "s"}${depCount ? ` + ${depCount} FD/RD` : ""}`;
+    } else {
+      pfStatSubEl.textContent = `${depCount} FD/RD deposit${depCount === 1 ? "" : "s"}`;
+    }
+  }
+  const pfStatBtn = $("#stat-portfolio-btn");
+  if (pfStatBtn) pfStatBtn.onclick = () => loadTab("insights");
+  const homeNet = Number(data.home.net_expenses ?? data.home.total_expenses);
+  const homeRef = Number(data.home.refunds || 0);
+  $("#stat-home-total").textContent = money(homeNet);
+  $("#stat-home-sub").textContent = `Joint ${money(data.home.joint_spend)} + personal ${money(data.home.personal_covered)}${homeRef > 0 ? ` − ref ${money(homeRef)}` : ""}`;
+  const pNet = Number(data.personal.net_spend ?? data.personal.spends);
+  const pRef = Number(data.personal.refunds || 0);
+  $("#stat-personal-spend").textContent = money(pNet);
+  $("#stat-personal-shared").textContent = `${money(data.personal.shared_to_home)} Home${pRef > 0 ? ` · −${money(pRef)} ref` : ""}`;
   const totalInv = Number(data.personal.investments || 0) + Number(data.home.joint_investments || 0);
   $("#stat-investments").textContent = money(totalInv);
   $("#stat-inv-sub").textContent = `Mine ${money(data.personal.investments)} · Joint ${money(data.home.joint_investments)}`;
   $("#stat-bills-due").textContent = money(data.bills.total_remaining);
   $("#stat-bills-sub").textContent = `${data.bills.pending_count} pending · ${data.bills.my_active_reminders} assigned to me`;
+
+  // Cashflow & Savings summary card
+  const pInc = Number(data.personal.income || 0);
+  const pInv = Number(data.personal.investments || 0);
+  const pSav = Number(data.personal.savings || 0);
+  const pRate = Number(data.personal.savings_rate_pct || 0);
+  const srBadge = $("#stat-savings-rate");
+  if (srBadge) {
+    srBadge.textContent = pInc > 0 ? `${pRate}% saved` : "No income";
+    srBadge.className = `pill ${pSav < 0 ? "pill-danger" : "pill-shared"}`;
+  }
+  const cfGrid = $("#cashflow-grid");
+  if (cfGrid) {
+    const win = data.income_window;
+    const winHint = win ? ` title="Income window: ${esc(win.start)} to ${esc(win.end)}"` : "";
+    cfGrid.innerHTML = `
+      <div class="cf-item"${winHint}><div class="cf-label">Income</div><div class="cf-val pos">${money(pInc)}</div></div>
+      <div class="cf-item"><div class="cf-label">Net Spend</div><div class="cf-val">${money(pNet)}</div></div>
+      <div class="cf-item"><div class="cf-label">Refunds</div><div class="cf-val pos">${money(pRef)}</div></div>
+      <div class="cf-item"><div class="cf-label">Investments</div><div class="cf-val">${money(pInv)}</div></div>
+      <div class="cf-item"><div class="cf-label">Net Savings</div><div class="cf-val ${pSav < 0 ? "neg" : "pos"}">${pSav < 0 ? "−" : ""}${money(Math.abs(pSav))}</div></div>`;
+  }
+  const cfBar = $("#cashflow-bar");
+  if (cfBar) {
+    const base = Math.max(1, pInc, pNet + pInv);
+    const spW = (pNet / base) * 100;
+    const invW = (pInv / base) * 100;
+    const savW = Math.max(0, (pSav / base) * 100);
+    cfBar.innerHTML = `<div class="cf-seg-spend" style="width:${spW.toFixed(1)}%" title="Net Spend"></div><div class="cf-seg-inv" style="width:${invW.toFixed(1)}%" title="Investments"></div><div class="cf-seg-save" style="width:${savW.toFixed(1)}%" title="Savings"></div>`;
+  }
+
+  // Monthly trend SVG chart
+  const trendBox = $("#trend-chart-box");
+  if (trendBox) trendBox.innerHTML = buildTrendBarSvg(trendData.series || [], trendData.start_month);
+
+  // Budgets card
+  const budgetsList = $("#budgets-list");
+  if (budgetsList) {
+    const budgets = budgetData.budgets || [];
+    budgetsList.innerHTML = budgets.length
+      ? budgets
+          .map((b) => {
+            const txns = b.transactions || [];
+            const txnHtml = txns.length
+              ? txns
+                  .map(
+                    (t) => `<div class="kv-row budget-txn-row">
+                      <span><strong>${esc(t.merchant)}</strong> <span class="muted small">· ${esc(t.txn_date)}${t.txn_time ? ` ${esc(t.txn_time)}` : ""} · ${esc(t.account_name)}${t.account_identifier ? ` ••${esc(t.account_identifier)}` : ""}</span></span>
+                      <strong>${money(t.counted_amount, b.currency)}${Math.abs(Number(t.amount) - Number(t.counted_amount)) > 0.01 && t.currency === b.currency ? ` <span class="muted small">(of ${money(t.amount, t.currency)})</span>` : ""}</strong>
+                    </div>`
+                  )
+                  .join("")
+              : `<div class="muted small" style="padding:4px 0">No matching expenses this month.</div>`;
+            return `<details class="budget-row">
+              <summary class="budget-summary">
+                <div class="budget-head">
+                  <span><strong>${esc(b.category)}</strong> <span class="pill ${b.scope === "home" ? "pill-shared" : "pill-private"}">${esc(b.scope)}</span> <span class="muted small">· ${txns.length} txn${txns.length === 1 ? "" : "s"}</span></span>
+                  <span style="display:flex;align-items:center;gap:6px">
+                    <span class="small ${b.status === "over" ? "danger-txt" : ""}"><strong>${money(b.spent)}</strong> / ${money(b.monthly_limit)} (${b.pct}%)</span>
+                    <button type="button" class="btn btn-danger btn-sm" style="padding:2px 6px;font-size:0.7rem" data-del-budget="${b.id}">✕</button>
+                  </span>
+                </div>
+                <div class="bar-track" style="margin-top:4px"><div class="bar-fill budget-${b.status}" style="width:${Math.min(100, Math.max(2, b.pct))}%"></div></div>
+              </summary>
+              <div class="budget-txns">${txnHtml}</div>
+            </details>`;
+          })
+          .join("")
+      : `<p class="muted small" style="margin:0">No budgets set yet. Click <strong>+ Set Budget</strong> to track category caps.</p>`;
+    $$("[data-del-budget]", budgetsList).forEach((btn) => {
+      btn.onclick = async (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        await api(`/api/budgets/${btn.dataset.delBudget}`, { method: "DELETE" });
+        toast("Budget removed");
+        await renderOverview();
+      };
+    });
+  }
 
   const badge = $("#bills-badge");
   const alertCount = Number(data.bills.my_active_reminders || 0);
@@ -357,21 +1573,15 @@ async function renderOverview() {
   const openSplitsBtn = $("#btn-ov-open-splits");
   if (openSplitsBtn) openSplitsBtn.onclick = () => loadTab("splits");
 
-  // Categories
+  // Labeled category pie/donut chart only (bars removed)
   const cats = data.home.by_category || [];
-  if (!cats.length) {
-    $("#category-bars").innerHTML = `<p class="muted small">No shared home expenses recorded for ${esc(state.month)}.</p>`;
-  } else {
-    const maxVal = Math.max(...cats.map((c) => c.amount), 1);
-    $("#category-bars").innerHTML = cats
-      .map(
-        (c) => `
-        <div class="cat-row">
-          <div class="cat-meta"><span>${esc(c.category)}</span><strong>${money(c.amount)}</strong></div>
-          <div class="bar-track"><div class="bar-fill" style="width:${Math.max(4, Math.round((c.amount / maxVal) * 100))}%"></div></div>
-        </div>`
-      )
-      .join("");
+  const donutBox = $("#category-donut-box");
+  if (donutBox) {
+    if (!cats.length) {
+      donutBox.innerHTML = `<p class="muted small center" style="margin:0">No shared home expenses recorded for ${esc(state.month)}.</p>`;
+    } else {
+      donutBox.innerHTML = buildDonutSvg(cats);
+    }
   }
 
   // Per-account totals
@@ -618,6 +1828,7 @@ async function renderTransactions() {
   });
   if (isReviewFilter) qs.set("needs_review", "1");
   if (state.txnAccountId) qs.set("account_id", state.txnAccountId);
+  if (state.txnTag) qs.set("tag", state.txnTag);
   if (state.txnQuery) qs.set("q", state.txnQuery);
   const res = await api(`/api/transactions?${qs.toString()}`);
   const items = res.transactions || [];
@@ -757,6 +1968,19 @@ async function renderTransactions() {
         : "";
       const sign = t.direction === "credit" ? "+" : "−";
       const reviewPill = t.needs_review ? `<span class="pill pill-warn" title="${esc(t.review_reason || "Needs review")}">Needs Review</span>` : "";
+      const tagPills = String(t.tags || "")
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean)
+        .map((tg) => `<span class="pill pill-tag">${esc(tg)}</span>`)
+        .join(" ");
+      const anomalyPills = (t.anomalies || [])
+        .map((an) =>
+          an.type === "duplicate"
+            ? `<span class="pill pill-dup" title="Same account, date, and amount appears ${an.count} times">${esc(an.label)}</span>`
+            : `<span class="pill pill-gap" title="Expected balance ${money(an.expected, t.currency)} vs actual ${money(an.actual, t.currency)}">${esc(an.label)}</span>`
+        )
+        .join(" ");
       const canModify = isJoint || t.owner_user_id === state.user?.id;
       const typeForm = canModify
         ? `<form class="txn-type-form" data-type-form="${t.id}" style="display:inline-flex;gap:4px;align-items:center;flex-wrap:wrap">
@@ -781,6 +2005,9 @@ async function renderTransactions() {
       const editBtn = canModify
         ? `<button class="btn ${t.needs_review ? "btn-primary" : "btn-ghost"} btn-sm" data-edit-txn="${t.id}">${t.needs_review ? "Review" : "Edit"}</button>`
         : "";
+      const delBtn = canModify
+        ? `<button class="btn btn-danger btn-sm" data-del-txn="${t.id}">Delete</button>`
+        : "";
       const storyBtn = `<button class="btn btn-ghost btn-sm" data-add-story="${t.id}">+ Story</button>`;
       const splitActionBtn = canModify
         ? `<button class="btn ${t.split ? "btn-ghost" : "btn-primary"} btn-sm" data-open-split="${t.id}">${t.split ? "Edit Split" : "+ Split"}</button>`
@@ -801,7 +2028,7 @@ async function renderTransactions() {
       <div class="txn-item">
         <div class="txn-top">
           <div class="txn-main">
-            <div class="txn-title">${esc(t.merchant)} ${scopePill} ${typePill} ${reviewPill} ${splitPill} ${storyPills} ${locPill}</div>
+            <div class="txn-title">${esc(t.merchant)} ${scopePill} ${typePill} ${reviewPill} ${anomalyPills} ${tagPills} ${splitPill} ${storyPills} ${locPill}</div>
             <div class="txn-meta">${timeLabel ? `<strong class="txn-time">${esc(timeLabel)}</strong> · ` : ""}${cardLabel} · ${esc(t.category)}${t.description && t.description !== t.merchant ? ` · ${esc(t.description)}` : ""}</div>
             ${noteLine}
           </div>
@@ -818,6 +2045,7 @@ async function renderTransactions() {
           ${storyBtn}
           ${labelPlaceBtn}
           ${shareBtn}
+          ${delBtn}
         </div>
       </div>`;
     })
@@ -851,6 +2079,13 @@ async function renderTransactions() {
     btn.onclick = () => {
       const txn = items.find((x) => Number(x.id) === Number(btn.dataset.editTxn));
       if (txn) openEditTxnModal(txn);
+    };
+  });
+
+  $$("[data-del-txn]", box).forEach((btn) => {
+    btn.onclick = async () => {
+      const txn = items.find((x) => Number(x.id) === Number(btn.dataset.delTxn));
+      if (txn) await confirmDeleteTransaction(txn);
     };
   });
 
@@ -948,33 +2183,33 @@ async function renderSplits() {
     return;
   }
 
-  list.innerHTML = splits
-    .map((sp) => {
-      const partHtml = (sp.participants || [])
-        .map((p) => {
-          const hint =
-            sp.split_type === "custom_pct"
-              ? ` (${p.input_value}%)`
-              : sp.split_type === "shares"
-              ? ` (${p.input_value} sh)`
-              : "";
-          return `<span class="pill pill-private">${esc(p.display_name)}: ${money(p.owed_amount, sp.currency)}${hint}</span>`;
-        })
-        .join(" ");
-      const iOweRow = Number(sp.impact_from_user_id) === Number(state.user?.id);
-      const compactDelta = sp.is_settled
-        ? `<span class="split-row-delta muted">Settled</span>`
-        : Number(sp.impact_amount || 0) > 0.01
-        ? `<span class="split-row-delta ${iOweRow ? "owe" : "owed"}">${iOweRow ? "−" : "+"}${money(sp.impact_amount, sp.currency)}</span>`
-        : `<span class="split-row-delta warn">₹0</span>`;
-      const titleText = sp.note || sp.merchant;
-      const shortDate = (sp.txn_date || "").slice(5);
-      const carryTag = sp.carried_over ? ` · <span class="split-carry">carried</span>` : "";
-      const payerMismatch =
-        sp.owner_user_id && sp.paid_by_user_id && Number(sp.owner_user_id) !== Number(sp.paid_by_user_id)
-          ? ` · Acct: ${esc(sp.owner_name || "other")}`
-          : "";
-      return `
+  const realYm = currentRealMonth();
+  const buildSplitRow = (sp) => {
+    const partHtml = (sp.participants || [])
+      .map((p) => {
+        const hint =
+          sp.split_type === "custom_pct"
+            ? ` (${p.input_value}%)`
+            : sp.split_type === "shares"
+            ? ` (${p.input_value} sh)`
+            : "";
+        return `<span class="pill pill-private">${esc(p.display_name)}: ${money(p.owed_amount, sp.currency)}${hint}</span>`;
+      })
+      .join(" ");
+    const iOweRow = Number(sp.impact_from_user_id) === Number(state.user?.id);
+    const compactDelta = sp.is_settled
+      ? `<span class="split-row-delta muted">Settled</span>`
+      : Number(sp.impact_amount || 0) > 0.01
+      ? `<span class="split-row-delta ${iOweRow ? "owe" : "owed"}">${iOweRow ? "−" : "+"}${money(sp.impact_amount, sp.currency)}</span>`
+      : `<span class="split-row-delta warn">₹0</span>`;
+    const titleText = sp.note || sp.merchant;
+    const shortDate = (sp.txn_date || "").slice(5);
+    const carryTag = sp.carried_over ? ` · <span class="split-carry">carried</span>` : "";
+    const payerMismatch =
+      sp.owner_user_id && sp.paid_by_user_id && Number(sp.owner_user_id) !== Number(sp.paid_by_user_id)
+        ? ` · Acct: ${esc(sp.owner_name || "other")}`
+        : "";
+    return `
       <details class="split-row${sp.is_settled ? " is-settled" : ""}">
         <summary class="split-row-summary">
           <div class="split-row-left">
@@ -999,6 +2234,54 @@ async function renderSplits() {
                  </div>`
               : ""
           }
+        </div>
+      </details>`;
+  };
+
+  // Group splits by month; past months collapse by default with a monthly summary header
+  const groups = new Map();
+  for (const sp of splits) {
+    const ym = (sp.txn_date || "").slice(0, 7) || "unknown";
+    if (!groups.has(ym)) groups.set(ym, []);
+    groups.get(ym).push(sp);
+  }
+  const sortedMonths = Array.from(groups.keys()).sort((a, b) => b.localeCompare(a));
+
+  list.innerHTML = sortedMonths
+    .map((ym) => {
+      const mSplits = groups.get(ym);
+      const isPast = ym !== "unknown" && ym < realYm;
+      const openCnt = mSplits.filter((s) => !s.is_settled).length;
+      const vol = mSplits.reduce((acc, s) => acc + Number(s.total_amount || 0), 0);
+      const myNet = mSplits.reduce((acc, s) => {
+        if (s.is_settled) return acc;
+        const imp = Number(s.impact_amount || 0);
+        if (imp <= 0.01) return acc;
+        const iOwe = Number(s.impact_from_user_id) === Number(state.user?.id);
+        return acc + (iOwe ? -imp : imp);
+      }, 0);
+      const statusPill = openCnt === 0
+        ? `<span class="pill pill-shared">All Settled</span>`
+        : `<span class="pill pill-warn">${openCnt} open</span>`;
+      const netHtml = Math.abs(myNet) > 0.01
+        ? `<span class="split-row-delta ${myNet < 0 ? "owe" : "owed"}">${myNet < 0 ? "−" : "+"}${money(Math.abs(myNet))}</span>`
+        : `<span class="split-row-delta muted">Even</span>`;
+      const label = ym === "unknown" ? "Other" : formatMonthLabel(ym);
+      return `
+      <details class="card card-collapse split-month-group"${isPast ? "" : " open"}>
+        <summary class="collapse-head split-month-head">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <h3 style="margin:0">${esc(label)}</h3>
+            ${statusPill}
+            <span class="muted small">${mSplits.length} split${mSplits.length === 1 ? "" : "s"}</span>
+          </div>
+          <div class="split-row-right">
+            ${netHtml}
+            <span class="split-row-total">${money(vol)}</span>
+          </div>
+        </summary>
+        <div class="collapse-body splits-month-body">
+          ${mSplits.map(buildSplitRow).join("")}
         </div>
       </details>`;
     })
@@ -1404,14 +2687,14 @@ async function renderStories() {
     box.innerHTML = `<div class="card center muted">No stories yet. Click <strong>+ New Story</strong> (e.g. "Buy TV for parents") to group related debits &amp; reimbursements.</div>`;
     return;
   }
-  box.innerHTML = stories
-    .map((s) => {
-      const netCls = s.net >= 0 ? "credit" : "";
-      const netSign = s.net > 0 ? "+" : "";
-      const entries = (s.transactions || []).length
-        ? s.transactions
-            .map(
-              (t) => `
+  const realYm = currentRealMonth();
+  const buildStoryCard = (s) => {
+    const netCls = s.net >= 0 ? "credit" : "";
+    const netSign = s.net > 0 ? "+" : "";
+    const entries = (s.transactions || []).length
+      ? s.transactions
+          .map(
+            (t) => `
               <div class="kv-row" style="align-items:center;gap:8px">
                 <div>
                   <strong>${esc(t.merchant)}</strong>
@@ -1423,10 +2706,10 @@ async function renderStories() {
                   <button class="btn btn-ghost btn-sm" data-rm-story-txn="${s.id}:${t.id}" title="Remove from story">✕</button>
                 </div>
               </div>`
-            )
-            .join("")
-        : `<p class="muted small" style="margin:6px 0">No transactions linked yet. Click <strong>+ Add Transaction</strong> below or <strong>+ Story</strong> from the Transactions tab.</p>`;
-      return `
+          )
+          .join("")
+      : `<p class="muted small" style="margin:6px 0">No transactions linked yet. Click <strong>+ Add Transaction</strong> below or <strong>+ Story</strong> from the Transactions tab.</p>`;
+    return `
       <div class="card">
         <div class="card-head" style="flex-wrap:wrap">
           <div>
@@ -1456,6 +2739,53 @@ async function renderStories() {
         </div>
         <div>${entries}</div>
       </div>`;
+  };
+
+  // Group stories by latest transaction month (fallback to updated/created month)
+  const storyMonth = (s) => {
+    const dates = (s.transactions || []).map((t) => String(t.txn_date || "").slice(0, 7)).filter(Boolean).sort();
+    if (dates.length) return dates[dates.length - 1];
+    return String(s.updated_at || s.created_at || "").slice(0, 7) || "unknown";
+  };
+  const groups = new Map();
+  for (const s of stories) {
+    const ym = storyMonth(s);
+    if (!groups.has(ym)) groups.set(ym, []);
+    groups.get(ym).push(s);
+  }
+  const sortedMonths = Array.from(groups.keys()).sort((a, b) => b.localeCompare(a));
+
+  box.innerHTML = sortedMonths
+    .map((ym) => {
+      const mStories = groups.get(ym);
+      const isPast = ym !== "unknown" && ym < realYm;
+      const openCnt = mStories.filter((s) => s.status !== "settled").length;
+      const totalOut = mStories.reduce((acc, s) => acc + Number(s.total_debit || 0), 0);
+      const totalNet = mStories.reduce((acc, s) => acc + Number(s.net || 0), 0);
+      const statusPill = openCnt === 0
+        ? `<span class="pill pill-shared">All Settled</span>`
+        : `<span class="pill pill-warn">${openCnt} open</span>`;
+      const netHtml = Math.abs(totalNet) > 0.01
+        ? `<span class="split-row-delta ${totalNet < 0 ? "owe" : "owed"}">${totalNet < 0 ? "−" : "+"}${money(Math.abs(totalNet))}</span>`
+        : `<span class="split-row-delta muted">Even</span>`;
+      const label = ym === "unknown" ? "Other" : formatMonthLabel(ym);
+      return `
+      <details class="card card-collapse split-month-group"${isPast ? "" : " open"}>
+        <summary class="collapse-head split-month-head">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <h3 style="margin:0">${esc(label)}</h3>
+            ${statusPill}
+            <span class="muted small">${mStories.length} stor${mStories.length === 1 ? "y" : "ies"}</span>
+          </div>
+          <div class="split-row-right">
+            ${netHtml}
+            <span class="split-row-total">${money(totalOut)} out</span>
+          </div>
+        </summary>
+        <div class="collapse-body splits-month-body">
+          ${mStories.map(buildStoryCard).join("")}
+        </div>
+      </details>`;
     })
     .join("");
 
@@ -1915,54 +3245,126 @@ async function renderAccounts() {
   const data = await api(`/api/dashboard?month=${encodeURIComponent(state.month)}`);
   state.accounts = data.accounts || [];
   const userMap = Object.fromEntries(state.users.map((u) => [u.id, u.display_name || u.username]));
-  $("#accounts-grid").innerHTML = state.accounts
-    .map(
-      (a) => {
-        const ownerLabel = a.owner_type === "joint" ? "Joint" : (userMap[a.owner_user_id] || "Personal");
-        const healthCls =
-          a.payment_health === "green"
-            ? "payment-green"
-            : a.payment_health === "red"
-            ? "payment-red"
-            : a.payment_health === "amber"
-            ? "payment-amber"
-            : "";
-        const payRow =
-          a.account_type === "credit_card"
-            ? a.last_payment_date
-              ? `<div class="kv-row"><span>Last payment</span><span class="pill ${a.payment_health === "green" ? "pill-shared" : a.payment_health === "red" ? "pill-danger" : "pill-warn"}">${esc(a.last_payment_date)} (${a.days_since_payment === 0 ? "today" : `${a.days_since_payment}d ago`})</span></div>`
-              : a.payment_health && a.payment_health !== "none"
-              ? `<div class="kv-row"><span>Last payment</span><span class="pill ${a.payment_health === "red" ? "pill-danger" : "pill-warn"}">No payment recorded (${a.days_since_payment}d since spend)</span></div>`
-              : `<div class="kv-row"><span>Last payment</span><span class="muted small">No payment recorded</span></div>`
-            : "";
-        const balRow =
-          a.account_type === "credit_card"
-            ? `${a.credit_limit !== null && a.credit_limit !== undefined ? `<div class="kv-row"><span>Credit limit</span><strong>${money(a.credit_limit, a.currency)}</strong></div>` : ""}${a.current_balance !== null && a.current_balance !== undefined ? `<div class="kv-row"><span>Available limit / bal</span><strong>${money(a.current_balance, a.currency)}</strong></div>` : ""}`
-            : a.current_balance !== null && a.current_balance !== undefined
-            ? `<div class="kv-row"><span>Current balance</span><strong>${money(a.current_balance, a.currency)}${a.balance_updated_at ? ` <span class="muted small">(${esc(String(a.balance_updated_at).slice(0, 10))})</span>` : ""}</strong></div>`
-            : `<div class="kv-row"><span>Current balance</span><span class="muted small">Not set (helps LLM)</span></div>`;
-        return `
+
+  const renderCard = (a) => {
+    const ownerLabel = a.owner_type === "joint" ? "Joint" : (userMap[a.owner_user_id] || "Personal");
+    const isCard = a.account_type === "credit_card";
+    const isInv = a.account_type === "investment";
+    const healthCls =
+      a.payment_health === "green"
+        ? "payment-green"
+        : a.payment_health === "red"
+        ? "payment-red"
+        : a.payment_health === "amber"
+        ? "payment-amber"
+        : "";
+    const payRow = isCard
+      ? a.last_payment_date
+        ? `<div class="kv-row"><span>Last payment</span><span class="pill ${a.payment_health === "green" ? "pill-shared" : a.payment_health === "red" ? "pill-danger" : "pill-warn"}">${esc(a.last_payment_date)} (${a.days_since_payment === 0 ? "today" : `${a.days_since_payment}d ago`})</span></div>`
+        : a.payment_health && a.payment_health !== "none"
+        ? `<div class="kv-row"><span>Last payment</span><span class="pill ${a.payment_health === "red" ? "pill-danger" : "pill-warn"}">No payment recorded (${a.days_since_payment}d since spend)</span></div>`
+        : `<div class="kv-row"><span>Last payment</span><span class="muted small">No payment recorded</span></div>`
+      : "";
+    const balRow = isCard
+      ? `${a.credit_limit !== null && a.credit_limit !== undefined ? `<div class="kv-row"><span>Credit limit</span><strong>${money(a.credit_limit, a.currency)}</strong></div>` : ""}${a.current_balance !== null && a.current_balance !== undefined ? `<div class="kv-row"><span>Available limit / bal</span><strong>${money(a.current_balance, a.currency)}</strong></div>` : ""}`
+      : a.current_balance !== null && a.current_balance !== undefined
+      ? `<div class="kv-row"><span>Current balance</span><strong>${money(a.current_balance, a.currency)}${a.balance_updated_at ? ` <span class="muted small">(${esc(String(a.balance_updated_at).slice(0, 10))})</span>` : ""}</strong></div>`
+      : `<div class="kv-row"><span>Current balance</span><span class="muted small">Not set</span></div>`;
+
+    const metricsHtml = isCard
+      ? `<div class="kv-row"><span>Spends (${esc(state.month)})</span><strong>${money(a.spends, a.currency)}</strong></div>
+         ${balRow}
+         ${payRow}`
+      : isInv
+      ? `<div class="kv-row"><span>Investments (${esc(state.month)})</span><strong>${money(a.investments, a.currency)}</strong></div>
+         ${Number(a.spends || 0) > 0 ? `<div class="kv-row"><span>Spends</span><strong>${money(a.spends, a.currency)}</strong></div>` : ""}
+         ${Number(a.income || 0) > 0 ? `<div class="kv-row"><span>Income / Dividends</span><strong>${money(a.income, a.currency)}</strong></div>` : ""}
+         ${balRow}`
+      : `<div class="kv-row"><span>Spends (${esc(state.month)})</span><strong>${money(a.spends, a.currency)}</strong></div>
+         <div class="kv-row"><span>Income</span><strong>${money(a.income, a.currency)}</strong></div>
+         ${Number(a.investments || 0) > 0 ? `<div class="kv-row"><span>Investments</span><strong>${money(a.investments, a.currency)}</strong></div>` : ""}
+         ${balRow}`;
+
+    return `
       <div class="acct-card ${healthCls}">
         <div class="card-head" style="margin-bottom:6px">
           <h4>${esc(a.name)}</h4>
           <span class="pill ${a.owner_type === "joint" ? "pill-shared" : "pill-private"}">${esc(ownerLabel)}</span>
         </div>
-        <div class="muted small">${esc(a.institution || a.account_type)} · ${esc(a.account_type)}${a.identifier ? ` · <strong>••${esc(a.identifier)}</strong>` : " · no last-4 set"}</div>
-        <div style="margin-top:10px">
-          <div class="kv-row"><span>Spends (${esc(state.month)})</span><strong>${money(a.spends, a.currency)}</strong></div>
-          <div class="kv-row"><span>Investments</span><strong>${money(a.investments, a.currency)}</strong></div>
-          <div class="kv-row"><span>Income</span><strong>${money(a.income, a.currency)}</strong></div>
-          ${balRow}
-          ${payRow}
-        </div>
+        <div class="muted small">${esc(a.institution || a.account_type)}${a.identifier ? ` · <strong>••${esc(a.identifier)}</strong>` : " · no last-4 set"}</div>
+        <div style="margin-top:10px">${metricsHtml}</div>
         <div style="margin-top:10px;display:flex;justify-content:flex-end;gap:6px;flex-wrap:wrap">
-          ${a.account_type === "credit_card" ? `<button class="btn btn-primary btn-sm" data-mark-acct-paid="${a.id}">Mark Paid</button>` : ""}
+          ${isCard ? `<button class="btn btn-primary btn-sm" data-mark-acct-paid="${a.id}">Mark Paid</button>` : ""}
           <button class="btn btn-ghost btn-sm" data-edit-acct="${a.id}">Edit / Balance</button>
         </div>
       </div>`;
-      }
+  };
+
+  const banks = state.accounts.filter((a) => a.account_type === "bank");
+  const cards = state.accounts.filter((a) => a.account_type === "credit_card");
+  const invs = state.accounts.filter((a) => a.account_type === "investment");
+  const others = state.accounts.filter((a) => !["bank", "credit_card", "investment"].includes(a.account_type));
+
+  const sumBy = (list, fn) => list.reduce((s, a) => s + Number(fn(a) || 0), 0);
+  const singleCur = (list) => {
+    const cs = new Set(list.map((a) => (a.currency || state.currency || "INR").toUpperCase()));
+    return cs.size === 1 ? [...cs][0] : "";
+  };
+  const fmtTotal = (list, fn, label) => {
+    const cur = singleCur(list);
+    if (!cur || !list.length) return "";
+    return `${label} <strong>${money(sumBy(list, fn), cur)}</strong>`;
+  };
+
+  const cardOverdue = cards.filter((c) => c.payment_health === "red").length;
+  const cardAmber = cards.filter((c) => c.payment_health === "amber").length;
+  const cardMeta = [
+    fmtTotal(cards, (a) => a.spends, `${esc(state.month)} Spend:`),
+    cardOverdue ? `<span class="pill pill-danger">${cardOverdue} due</span>` : "",
+    cardAmber ? `<span class="pill pill-warn">${cardAmber} watch</span>` : "",
+  ].filter(Boolean).join(" · ");
+
+  const bankTracked = banks.filter((a) => a.current_balance !== null && a.current_balance !== undefined);
+  const bankMeta = [
+    fmtTotal(bankTracked, (a) => a.current_balance, "Balance:"),
+    fmtTotal(banks, (a) => a.spends, `${esc(state.month)} Spend:`),
+  ].filter(Boolean).join(" · ");
+
+  const invMeta = [
+    fmtTotal(invs, (a) => a.investments, `${esc(state.month)} Invested:`),
+  ].filter(Boolean).join(" · ");
+
+  const sections = [
+    { title: "Bank Accounts", items: banks, meta: bankMeta, empty: "No bank accounts yet." },
+    { title: "Credit Cards", items: cards, meta: cardMeta, empty: "No credit cards yet." },
+    { title: "Investment Accounts", items: invs, meta: invMeta, empty: "No investment accounts yet." },
+  ];
+  if (others.length) {
+    sections.push({
+      title: "Wallets & Other",
+      items: others,
+      meta: fmtTotal(others, (a) => a.spends, `${esc(state.month)} Spend:`),
+      empty: "",
+    });
+  }
+
+  $("#accounts-grid").innerHTML = sections
+    .map(
+      (sec) => `
+      <div class="acct-section">
+        <div class="acct-section-head">
+          <h4 class="acct-section-title">${esc(sec.title)} <span class="pill pill-private">${sec.items.length}</span></h4>
+          ${sec.meta ? `<div class="acct-section-meta">${sec.meta}</div>` : ""}
+        </div>
+        ${
+          sec.items.length
+            ? `<div class="accounts-grid">${sec.items.map(renderCard).join("")}</div>`
+            : `<div class="acct-empty">${esc(sec.empty)}</div>`
+        }
+      </div>`
     )
     .join("");
+
   $$("[data-mark-acct-paid]").forEach((btn) => {
     btn.onclick = () => openMarkCardPaidModal(Number(btn.dataset.markAcctPaid));
   });
@@ -2415,6 +3817,21 @@ function openExampleModal(ex = null) {
   };
 }
 
+async function confirmDeleteTransaction(txn, closeEditModal = false) {
+  const label = `${txn.merchant || "Transaction"} (${money(txn.amount, txn.currency)} on ${(txn.txn_date || "").slice(0, 10)})`;
+  if (!confirm(`Delete ${label}?\nThis cannot be undone.`)) return false;
+  try {
+    await api(`/api/transactions/${txn.id}`, { method: "DELETE" });
+    if (closeEditModal) closeModal();
+    toast("Transaction deleted");
+    await renderTransactions();
+    return true;
+  } catch (err) {
+    toast(err.message);
+    return false;
+  }
+}
+
 function openEditTxnModal(txn) {
   const typeOpts = Object.entries(TXN_TYPE_DEFAULTS)
     .map(
@@ -2447,9 +3864,10 @@ function openEditTxnModal(txn) {
          </label>
        </div>
        <p class="muted small" style="margin:-4px 0 0">Changing Type auto-fills a sensible default Direction &amp; Category, which you can override manually.</p>
-       <div class="grid-2">
+       <div class="grid-3">
          <label>Amount <input name="amount" type="number" step="0.01" min="0.01" value="${esc(txn.amount)}" required /></label>
          <label>Date <input name="txn_date" type="date" value="${esc((txn.txn_date || "").slice(0, 10))}" required /></label>
+         <label>Time <input name="txn_time" type="time" value="${esc((txn.txn_time || "").slice(0, 5))}" /></label>
        </div>
        <div class="grid-2">
          <label>Merchant / Counterparty <input name="merchant" value="${esc(txn.merchant || "")}" required /></label>
@@ -2457,14 +3875,36 @@ function openEditTxnModal(txn) {
        </div>
        <label>Description <input name="description" value="${esc(txn.description || "")}" /></label>
        <label>Note (optional) <input name="notes" value="${esc(txn.notes || "")}" placeholder="Personal note..." /></label>
+       <label>Tags (comma-separated) <input name="tags" value="${esc(txn.tags || "")}" placeholder="80C, Reimbursable, Work..." />
+         <div class="tag-chip-row">
+           ${["80C", "80D", "Work", "Reimbursable", "Warranty", "Tax"].map((tg) => `<button type="button" class="tag-chip" data-add-tag="${tg}">+${tg}</button>`).join("")}
+         </div>
+       </label>
+       <label style="flex-direction:row;align-items:center;gap:8px">
+         <input name="create_merchant_rule" type="checkbox" style="width:auto" /> Remember merchant rule (auto-categorize future &amp; existing)
+       </label>
        ${saveExRow}
        <div class="row-actions">
+         <button type="button" class="btn btn-danger" id="btn-modal-del-txn" style="margin-right:auto">Delete</button>
          <button type="button" class="btn btn-ghost" onclick="closeModal()">Cancel</button>
          <button type="submit" class="btn btn-primary">${txn.needs_review ? "Mark Reviewed & Save" : "Save Changes"}</button>
        </div>
      </form>`
   );
   const form = $("#edit-txn-form");
+  const modalDelBtn = $("#btn-modal-del-txn");
+  if (modalDelBtn) modalDelBtn.onclick = () => confirmDeleteTransaction(txn, true);
+  $$("[data-add-tag]", form).forEach((chip) => {
+    chip.onclick = () => {
+      const cur = String(form.tags.value || "")
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const tg = chip.dataset.addTag;
+      if (!cur.some((x) => x.toLowerCase() === tg.toLowerCase())) cur.push(tg);
+      form.tags.value = cur.join(", ");
+    };
+  });
   form.category_type.onchange = () => {
     const def = TXN_TYPE_DEFAULTS[form.category_type.value];
     if (!def) return;
@@ -2485,16 +3925,26 @@ function openEditTxnModal(txn) {
           category_type: String(fd.get("category_type") || "expense"),
           amount: Number(fd.get("amount")),
           txn_date: String(fd.get("txn_date") || ""),
+          txn_time: String(fd.get("txn_time") || "").trim(),
           merchant: String(fd.get("merchant") || "").trim(),
           category: String(fd.get("category") || "").trim(),
           description: String(fd.get("description") || "").trim(),
           notes: String(fd.get("notes") || "").trim(),
+          tags: String(fd.get("tags") || "").trim(),
+          create_merchant_rule: fd.get("create_merchant_rule") === "on",
+          apply_rule_existing: fd.get("create_merchant_rule") === "on",
           clear_review: true,
           save_as_example: fd.get("save_as_example") === "on",
         },
       });
       closeModal();
-      toast(res.saved_example ? "Saved transaction & sender example!" : "Transaction updated");
+      toast(
+        res.saved_example
+          ? "Saved transaction & sender example!"
+          : res.saved_rule
+          ? `Saved + auto-rule (${res.saved_rule.applied_count || 0} updated)`
+          : "Transaction updated"
+      );
       await renderTransactions();
     } catch (err) {
       toast(err.message);
@@ -2601,10 +4051,16 @@ async function renderSettings() {
   }
 
   $("#llm-status-box").innerHTML = state.openrouterConfigured
-    ? `OpenRouter fallback: <strong>Enabled</strong> · active model <code>${esc(state.openrouterModel)}</code> (changes apply immediately, no restart needed)`
-    : `OpenRouter fallback: <strong>Not configured</strong> (add <code>OPENROUTER_API_KEY</code> via <code>secrets.env</code> / <code>pass</code>; active model <code>${esc(state.openrouterModel)}</code>).`;
+    ? `LLM extractor: <strong>Enabled</strong> · active model <code>${esc(state.openrouterModel)}</code> (LLM-first by default; falls back to regex if unavailable)`
+    : `LLM extractor: <strong>Not configured</strong> (add <code>OPENROUTER_API_KEY</code> via <code>secrets.env</code> / <code>pass</code>; active model <code>${esc(state.openrouterModel)}</code>).`;
   const lf = $("#llm-form");
-  if (lf) lf.openrouter_model.value = state.openrouterModel || "";
+  if (lf) {
+    lf.openrouter_model.value = state.openrouterModel || "";
+    try {
+      const llmCfg = await api("/api/settings/llm");
+      if (lf.llm_default_extractor) lf.llm_default_extractor.checked = llmCfg.llm_default_extractor !== false;
+    } catch (_) {}
+  }
 
   const mbs = mbRes.mailboxes || [];
   const mbSel = $("#preview-mailbox-select");
@@ -2965,6 +4421,181 @@ function wireEvents() {
       renderTransactions();
     };
   });
+  const tagSel = $("#txn-tag-filter");
+  if (tagSel) {
+    tagSel.onchange = (e) => {
+      state.txnTag = e.target.value || "";
+      renderTransactions();
+    };
+  }
+  const btnExportCsv = $("#btn-export-csv");
+  if (btnExportCsv) {
+    btnExportCsv.onclick = () => {
+      const qs = new URLSearchParams({
+        scope: state.txnScope === "review" ? "all" : state.txnScope,
+        month: state.month,
+      });
+      if (state.txnAccountId) qs.set("account_id", state.txnAccountId);
+      if (state.txnTag) qs.set("tag", state.txnTag);
+      if (state.txnQuery) qs.set("q", state.txnQuery);
+      window.location.href = `/api/export/transactions.csv?${qs.toString()}`;
+    };
+  }
+  const trendScopeSel = $("#trend-scope-select");
+  if (trendScopeSel) {
+    trendScopeSel.value = state.trendScope || "all";
+    trendScopeSel.onchange = async (e) => {
+      state.trendScope = e.target.value || "all";
+      await renderOverview();
+    };
+  }
+  const trendSel = $("#trend-months-select");
+  if (trendSel) {
+    trendSel.onchange = (e) => {
+      state.trendMonths = Number(e.target.value || 6);
+      renderOverview();
+    };
+  }
+  const btnAddBudget = $("#btn-open-add-budget");
+  if (btnAddBudget) btnAddBudget.onclick = () => openBudgetModal();
+  const btnAddMrule = $("#btn-open-add-mrule");
+  if (btnAddMrule) btnAddMrule.onclick = () => openMerchantRuleModal();
+  const btnSnap = $("#btn-open-snapshot");
+  if (btnSnap) btnSnap.onclick = () => openSnapshotModal();
+  const btnIndSync = $("#btn-open-indmoney-sync");
+  if (btnIndSync) btnIndSync.onclick = () => openIndmoneySyncModal();
+  const btnMfPaste = $("#btn-open-mf-paste");
+  if (btnMfPaste) btnMfPaste.onclick = () => openMfPasteModal();
+  const btnAddFd = $("#btn-add-fd");
+  if (btnAddFd) btnAddFd.onclick = () => openDepositModal("fd");
+  const btnAddRd = $("#btn-add-rd");
+  if (btnAddRd) btnAddRd.onclick = () => openDepositModal("rd");
+  const btnPfTable = $("#btn-pf-view-table");
+  if (btnPfTable) {
+    btnPfTable.onclick = () => {
+      state.portfolioView = "table";
+      renderIndmoneyBox();
+    };
+  }
+  const btnPfGraph = $("#btn-pf-view-graph");
+  if (btnPfGraph) {
+    btnPfGraph.onclick = () => {
+      state.portfolioView = "graph";
+      renderIndmoneyBox();
+    };
+  }
+  const btnRefPrices = $("#btn-refresh-market-prices");
+  if (btnRefPrices) {
+    btnRefPrices.onclick = async () => {
+      const orig = btnRefPrices.textContent;
+      btnRefPrices.disabled = true;
+      btnRefPrices.textContent = "Updating...";
+      try {
+        const res = await api("/api/indmoney/refresh-prices", { method: "POST", body: {} });
+        toast(`Prices updated: ${res.updated} refreshed${res.failed ? `, ${res.failed} unmatched` : ""}`);
+        await renderInsights();
+      } catch (err) {
+        toast(err.message);
+      } finally {
+        btnRefPrices.disabled = false;
+        btnRefPrices.textContent = orig;
+      }
+    };
+  }
+  const fySel = $("#fy-select");
+  if (fySel) fySel.onchange = () => renderInsights();
+  const btnExportFy = $("#btn-export-fy-csv");
+  if (btnExportFy) {
+    btnExportFy.onclick = () => {
+      const fy = $("#fy-select")?.value || "";
+      if (fy) window.location.href = `/api/export/transactions.csv?fy=${encodeURIComponent(fy)}`;
+    };
+  }
+  const fxForm = $("#fx-rate-form");
+  if (fxForm) {
+    fxForm.onsubmit = async (e) => {
+      e.preventDefault();
+      const fd = new FormData(fxForm);
+      try {
+        await api("/api/fx-rates", {
+          method: "POST",
+          body: { currency: fd.get("currency"), rate_to_base: Number(fd.get("rate_to_base")) },
+        });
+        fxForm.reset();
+        toast("FX rate updated");
+        await renderInsights();
+      } catch (err) {
+        toast(err.message);
+      }
+    };
+  }
+  const bindRefreshFx = (btn, onDone) => {
+    if (!btn) return;
+    btn.onclick = async () => {
+      const orig = btn.textContent;
+      btn.disabled = true;
+      btn.textContent = "Updating...";
+      try {
+        const res = await api("/api/fx-rates/refresh", { method: "POST", body: {} });
+        toast(`Updated ${res.updated_count} FX rate(s) (${res.source || "live"})`);
+        if (onDone) await onDone();
+      } catch (err) {
+        toast(err.message);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = orig;
+      }
+    };
+  };
+  bindRefreshFx($("#btn-refresh-fx"), () => renderInsights());
+  bindRefreshFx($("#btn-txn-refresh-fx"), () => renderTransactions());
+  const csvForm = $("#csv-preview-form");
+  if (csvForm) {
+    csvForm.onsubmit = async (e) => {
+      e.preventDefault();
+      const file = $("#csv-file-input")?.files?.[0];
+      if (!file) return toast("Select a CSV file first");
+      const acctId = Number($("#csv-account-select").value);
+      const csvText = await file.text();
+      const box = $("#csv-preview-box");
+      try {
+        const res = await api("/api/statement/preview", {
+          method: "POST",
+          body: { account_id: acctId, csv_text: csvText },
+        });
+        const missing = (res.rows || []).filter((r) => r.status === "missing");
+        box.innerHTML = `<div class="muted small" style="margin-bottom:8px">Parsed <strong>${res.total_rows}</strong> row(s): <strong>${res.matched_count}</strong> already matched, <strong>${missing.length}</strong> missing.</div>` +
+          (missing.length
+            ? `<div class="stack-sm" style="max-height:220px;overflow:auto;margin-bottom:8px">${missing
+                .map(
+                  (m, idx) => `<label class="kv-row" style="align-items:center;cursor:pointer">
+                    <span><input type="checkbox" data-csv-idx="${idx}" checked style="width:auto;margin-right:6px" /><strong>${esc(m.txn_date)}</strong> · ${esc(m.merchant.slice(0, 42))}</span>
+                    <strong class="${m.direction === "credit" ? "credit" : ""}">${m.direction === "credit" ? "+" : "−"}${money(m.amount)}</strong>
+                  </label>`
+                )
+                .join("")}</div>
+              <button type="button" id="btn-commit-csv" class="btn btn-primary btn-sm">Import Selected Missing Rows</button>`
+            : `<p class="muted small">Everything is already reconciled!</p>`);
+        const commitBtn = $("#btn-commit-csv");
+        if (commitBtn) {
+          commitBtn.onclick = async () => {
+            const chosen = missing.filter((_, idx) => $(`[data-csv-idx="${idx}"]`, box)?.checked);
+            if (!chosen.length) return toast("No rows selected");
+            const out = await api("/api/statement/commit", {
+              method: "POST",
+              body: { account_id: acctId, rows: chosen },
+            });
+            toast(`Imported ${out.inserted} row(s), skipped ${out.skipped}`);
+            box.innerHTML = "";
+            $("#csv-file-input").value = "";
+            await renderInsights();
+          };
+        }
+      } catch (err) {
+        box.innerHTML = `<p class="small" style="color:var(--danger)">${esc(err.message)}</p>`;
+      }
+    };
+  }
   $$(".map-scope-pill").forEach((b) => {
     b.onclick = () => {
       state.mapScope = b.dataset.mapScope;
@@ -3031,13 +4662,17 @@ function wireEvents() {
     const opts = state.accounts
       .map((a) => `<option value="${a.id}">${esc(a.name)} (${a.owner_type})</option>`)
       .join("");
+    const nowD = new Date();
+    const localDate = `${nowD.getFullYear()}-${String(nowD.getMonth() + 1).padStart(2, "0")}-${String(nowD.getDate()).padStart(2, "0")}`;
+    const localTime = `${String(nowD.getHours()).padStart(2, "0")}:${String(nowD.getMinutes()).padStart(2, "0")}`;
     openModal(
-      "Add Transaction",
+      "New Entry",
       `<form id="add-txn-form" class="form-stack">
          <label>Account <select name="account_id" required>${opts}</select></label>
-         <div class="grid-2">
+         <div class="grid-3">
            <label>Amount <input name="amount" type="number" step="0.01" required /></label>
-           <label>Date <input name="txn_date" type="date" value="${new Date().toISOString().slice(0, 10)}" required /></label>
+           <label>Date <input name="txn_date" type="date" value="${localDate}" required /></label>
+           <label>Time <input name="txn_time" type="time" value="${localTime}" /></label>
          </div>
          <div class="grid-2">
            <label>Type
@@ -3086,6 +4721,7 @@ function wireEvents() {
           account_id: Number(fd.get("account_id")),
           amount: Number(fd.get("amount")),
           txn_date: fd.get("txn_date"),
+          txn_time: String(fd.get("txn_time") || "").trim(),
           category_type: fd.get("category_type"),
           direction: fd.get("direction"),
           merchant: fd.get("merchant"),
@@ -3094,7 +4730,7 @@ function wireEvents() {
         },
       });
       closeModal();
-      toast("Transaction saved");
+      toast("Entry saved");
       renderTransactions();
     };
   };
@@ -3383,12 +5019,16 @@ function wireEvents() {
   $("#llm-form").onsubmit = async (e) => {
     e.preventDefault();
     const fd = new FormData(e.target);
+    const useDefault = fd.get("llm_default_extractor") === "on";
     const res = await api("/api/settings/llm", {
       method: "POST",
-      body: { openrouter_model: String(fd.get("openrouter_model") || "").trim() },
+      body: {
+        openrouter_model: String(fd.get("openrouter_model") || "").trim(),
+        llm_default_extractor: useDefault,
+      },
     });
     state.openrouterModel = res.openrouter_model;
-    toast(`Model saved: ${res.openrouter_model}`);
+    toast(`Model saved: ${res.openrouter_model} (${res.llm_default_extractor ? "LLM-first" : "regex-first"})`);
     await renderSettings();
   };
   $("#btn-fetch-models").onclick = async () => {

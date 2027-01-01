@@ -5,7 +5,7 @@ import logging
 import mimetypes
 import re
 import secrets
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from http import cookies
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -15,6 +15,29 @@ from urllib.parse import parse_qs, urlparse
 from .analytics import get_dashboard_breakdown, get_dashboard_summary
 from .auth import create_session_token, hash_password, verify_password, verify_session_token
 from .billing import format_money, match_all_pending_bills, match_transaction_to_bills, run_daily_bill_reminders
+from .bookkeeping import (
+    PRESET_TAGS,
+    apply_merchant_rules_to_txn,
+    check_budget_alerts,
+    commit_statement_import,
+    delete_budget,
+    delete_merchant_rule,
+    detect_anomalies_for_user,
+    detect_recurring,
+    export_transactions_csv,
+    get_budgets_with_spend,
+    get_fx_rates,
+    get_fy_summary,
+    get_trends,
+    list_merchant_rules,
+    normalize_tags,
+    preview_statement_import,
+    refresh_fx_rates,
+    upsert_account_snapshot,
+    upsert_budget,
+    upsert_fx_rate,
+    upsert_merchant_rule,
+)
 from .config import Settings
 from .db import Database, utc_now
 from .demo import seed_demo_data
@@ -28,6 +51,16 @@ from .imap_sync import (
     sync_mailbox,
 )
 from .llm import fetch_openrouter_models
+from .deposits import create_deposit, delete_deposit, list_deposits, update_deposit
+from .indmoney import (
+    delete_holding,
+    extract_and_save_portfolio_text,
+    get_portfolio,
+    get_portfolio_history,
+    refresh_user_market_prices,
+    sync_indmoney_portfolio,
+    update_holding,
+)
 from .log_buffer import get_recent_logs, install_log_buffer
 from .parser import compute_bill_dedup_hash, compute_txn_dedup_hash
 from .splits import (
@@ -247,6 +280,7 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                     return
                 saved = ctx.db.get_setting("openrouter_model", "").strip()
                 fallback_on = ctx.db.get_setting("llm_fallback_enabled", "1").strip() not in ("0", "false", "no")
+                default_on = ctx.db.get_setting("llm_default_extractor", "1").strip() not in ("0", "false", "no")
                 self._send_json(
                     200,
                     {
@@ -255,6 +289,7 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                         "env_default_model": ctx.settings.openrouter_model,
                         "is_overridden": bool(saved),
                         "llm_fallback_enabled": fallback_on,
+                        "llm_default_extractor": default_on,
                     },
                 )
                 return
@@ -343,18 +378,22 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                     params.append(category_type)
                 if qs.get("needs_review") == "1":
                     where.append("COALESCE(e.needs_review, 0) = 1")
+                tag_f = (qs.get("tag") or "").strip().lower()
+                if tag_f:
+                    where.append("LOWER(COALESCE(t.tags, '')) LIKE ?")
+                    params.append(f"%{tag_f}%")
                 if qs.get("show_card_acks") != "1":
                     # Hide redundant credit-card payment acknowledgment row (bank outflow row already shows the payment once)
                     where.append("NOT (COALESCE(t.transfer_kind, '') = 'card_payment' AND t.direction = 'credit' AND t.category_type = 'self_transfer')")
                 if q:
                     where.append(
                         "(LOWER(t.merchant) LIKE ? OR LOWER(t.description) LIKE ? OR LOWER(t.category) LIKE ? "
-                        "OR LOWER(COALESCE(t.notes, '')) LIKE ? "
+                        "OR LOWER(COALESCE(t.notes, '')) LIKE ? OR LOWER(COALESCE(t.tags, '')) LIKE ? "
                         "OR CAST(t.amount AS TEXT) LIKE ? OR t.txn_date LIKE ? "
                         "OR LOWER(a.name) LIKE ? OR LOWER(a.identifier) LIKE ?)"
                     )
                     like = f"%{q}%"
-                    params.extend([like, like, like, like, like, like, like, like])
+                    params.extend([like, like, like, like, like, like, like, like, like])
 
                 sql = f"""
                     SELECT t.*, a.name AS account_name, a.identifier AS account_identifier,
@@ -394,6 +433,7 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                 items = []
                 txn_ids = [int(r["id"]) for r in rows]
                 split_map = get_splits_for_transactions(ctx.db, txn_ids, user["id"])
+                anomaly_map = detect_anomalies_for_user(ctx.db, user["id"], month=month)
                 from datetime import datetime as _dt
                 local_tz = get_local_tz()
                 for r in rows:
@@ -406,6 +446,7 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                     d["can_toggle_share"] = d["account_owner_type"] == "personal" and d["owner_user_id"] == user["id"]
                     d["stories"] = story_links.get(int(d["id"]), [])
                     d["split"] = split_map.get(int(d["id"]))
+                    d["anomalies"] = anomaly_map.get(int(d["id"]), [])
                     # Strict privacy: never expose partner's Timeline location even on shared/joint txns
                     if d.get("location_visit_user_id") is not None and int(d["location_visit_user_id"]) != int(user["id"]):
                         d["location_lat"] = None
@@ -430,7 +471,96 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                         """,
                         (user["id"],),
                     ).fetchone()
-                self._send_json(200, {"transactions": items, "needs_review_count": int(rev_row["cnt"] if rev_row else 0)})
+                self._send_json(
+                    200,
+                    {
+                        "transactions": items,
+                        "needs_review_count": int(rev_row["cnt"] if rev_row else 0),
+                        "anomaly_count": sum(1 for x in items if x.get("anomalies")),
+                        "preset_tags": list(PRESET_TAGS),
+                    },
+                )
+                return
+
+            if path == "/api/export/transactions.csv":
+                csv_data = export_transactions_csv(
+                    ctx.db,
+                    user["id"],
+                    scope=qs.get("scope", "all"),
+                    month=qs.get("month", ""),
+                    fy=qs.get("fy", ""),
+                    account_id=qs.get("account_id", ""),
+                    category_type=qs.get("category_type", ""),
+                    tag=qs.get("tag", ""),
+                    q=qs.get("q", ""),
+                )
+                body_bytes = csv_data.encode("utf-8")
+                fname = f"homeledger-{qs.get('fy') or qs.get('month') or 'all'}.csv"
+                self.send_response(200)
+                self.send_header("Content-Type", "text/csv; charset=utf-8")
+                self.send_header("Content-Disposition", f'attachment; filename="{fname}"')
+                self.send_header("Content-Length", str(len(body_bytes)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(body_bytes)
+                return
+
+            if path == "/api/merchant-rules":
+                self._send_json(200, {"rules": list_merchant_rules(ctx.db, user["id"])})
+                return
+
+            if path == "/api/budgets":
+                ym = qs.get("month") or date.today().isoformat()[:7]
+                self._send_json(200, get_budgets_with_spend(ctx.db, user["id"], ym, ctx.settings.default_currency))
+                return
+
+            if path == "/api/recurring":
+                self._send_json(200, detect_recurring(ctx.db, user["id"], ctx.settings.default_currency))
+                return
+
+            if path == "/api/trends":
+                ym = qs.get("month") or date.today().isoformat()[:7]
+                scope = qs.get("scope", "all")
+                if scope not in ("all", "home", "personal"):
+                    scope = "all"
+                try:
+                    n_months = int(qs.get("months") or 6)
+                except ValueError:
+                    n_months = 6
+                self._send_json(200, get_trends(ctx.db, user["id"], ym, n_months, ctx.settings.default_currency, scope=scope))
+                return
+
+            if path == "/api/fy-summary":
+                today_d = date.today()
+                default_fy = today_d.year if today_d.month >= 4 else today_d.year - 1
+                try:
+                    fy_year = int(qs.get("fy") or default_fy)
+                except ValueError:
+                    fy_year = default_fy
+                self._send_json(200, get_fy_summary(ctx.db, user["id"], fy_year, ctx.settings.default_currency))
+                return
+
+            if path == "/api/fx-rates":
+                self._send_json(
+                    200,
+                    {"base_currency": ctx.settings.default_currency, "rates": get_fx_rates(ctx.db, ctx.settings.default_currency)},
+                )
+                return
+
+            if path == "/api/indmoney/portfolio":
+                self._send_json(200, get_portfolio(ctx.db, user["id"], ctx.settings.default_currency))
+                return
+
+            if path == "/api/indmoney/history":
+                try:
+                    days = int(qs.get("days") or 30)
+                except ValueError:
+                    days = 30
+                self._send_json(200, get_portfolio_history(ctx.db, user["id"], days=days, base_currency=ctx.settings.default_currency))
+                return
+
+            if path == "/api/deposits":
+                self._send_json(200, list_deposits(ctx.db, user["id"], ctx.settings.default_currency))
                 return
 
             if path == "/api/splits":
@@ -775,7 +905,10 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                     effective = ctx.db.get_setting("openrouter_model", "").strip() or ctx.settings.openrouter_model
                 if body.get("llm_fallback_enabled") is not None:
                     ctx.db.set_setting("llm_fallback_enabled", "1" if body.get("llm_fallback_enabled") else "0")
+                if body.get("llm_default_extractor") is not None:
+                    ctx.db.set_setting("llm_default_extractor", "1" if body.get("llm_default_extractor") else "0")
                 fallback_on = ctx.db.get_setting("llm_fallback_enabled", "1").strip() not in ("0", "false", "no")
+                default_on = ctx.db.get_setting("llm_default_extractor", "1").strip() not in ("0", "false", "no")
                 self._send_json(
                     200,
                     {
@@ -783,6 +916,7 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                         "openrouter_model": effective,
                         "is_overridden": bool(ctx.db.get_setting("openrouter_model", "").strip()),
                         "llm_fallback_enabled": fallback_on,
+                        "llm_default_extractor": default_on,
                     },
                 )
                 return
@@ -930,7 +1064,17 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                 if not acct or (acct["owner_type"] == "personal" and acct["owner_user_id"] != user["id"]):
                     self._send_error(404, "Account not found")
                     return
-                txn_date = str(body.get("txn_date") or date.today().isoformat())
+                txn_date = str(body.get("txn_date") or date.today().isoformat()).strip()[:10]
+                raw_time = str(body.get("txn_time") or "").strip()
+                m_time = re.fullmatch(r"([01]?\d|2[0-3]):([0-5]\d)(?::[0-5]\d)?", raw_time)
+                txn_time = f"{int(m_time.group(1)):02d}:{int(m_time.group(2)):02d}" if m_time else ""
+                txn_ts = ""
+                if txn_date and txn_time:
+                    try:
+                        local_dt = datetime.fromisoformat(f"{txn_date}T{txn_time}:00").replace(tzinfo=get_local_tz())
+                        txn_ts = local_dt.astimezone(timezone.utc).isoformat(timespec="seconds")
+                    except ValueError:
+                        txn_ts = ""
                 cat_type = str(body.get("category_type") or "expense").strip().lower()
                 if cat_type not in VALID_TXN_TYPES:
                     cat_type = "expense"
@@ -952,14 +1096,16 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                 dedup_hash = compute_txn_dedup_hash(account_id, txn_date, amount, direction, merchant, ref or f"man-{secrets.token_hex(6)}")
                 with ctx.db.write() as conn:
                     tid = conn.execute(
-                        "INSERT INTO transactions(account_id, owner_user_id, txn_date, amount, currency, direction, "
+                        "INSERT INTO transactions(account_id, owner_user_id, txn_date, txn_time, txn_ts, amount, currency, direction, "
                         "category_type, category, merchant, description, reference_id, dedup_hash, is_shared, "
                         "shared_by_user_id, shared_at, split_mode, home_share_pct, source, parse_method, balance_delta, created_at, updated_at) "
-                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'manual', 'manual', ?, ?, ?)",
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'manual', 'manual', ?, ?, ?)",
                         (
                             account_id,
                             acct["owner_user_id"],
                             txn_date,
+                            txn_time,
+                            txn_ts,
                             amount,
                             acct["currency"],
                             direction,
@@ -995,7 +1141,16 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                             )
                 matched = match_transaction_to_bills(ctx.db, int(tid), ctx.settings)
                 transfer_hit = apply_counterparty_transfer_check(ctx.db, int(tid))
-                transfer_pairs = reconcile_internal_transfers(ctx.db)
+                transfer_pairs = reconcile_internal_transfers(db=ctx.db)
+                if body.get("tags") is not None:
+                    with ctx.db.write() as conn:
+                        conn.execute(
+                            "UPDATE transactions SET tags = ? WHERE id = ?",
+                            (normalize_tags(body.get("tags")), tid),
+                        )
+                else:
+                    apply_merchant_rules_to_txn(ctx.db, int(tid))
+                budget_alerts = check_budget_alerts(ctx.db, ctx.settings, month=txn_date[:7])
                 self._send_json(
                     201,
                     {
@@ -1004,6 +1159,7 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                         "matched_bills": matched,
                         "marked_transfer": bool(transfer_hit),
                         "transfer_pairs": transfer_pairs,
+                        "budget_alerts_sent": len(budget_alerts),
                     },
                 )
                 return
@@ -1121,6 +1277,158 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                         (note_txt, utc_now(), tid),
                     )
                 self._send_json(200, {"ok": True, "id": tid, "notes": note_txt})
+                return
+
+            if path == "/api/merchant-rules":
+                try:
+                    raw_sh = body.get("is_shared")
+                    is_sh = None if raw_sh in (None, "") else bool(raw_sh)
+                    res = upsert_merchant_rule(
+                        ctx.db,
+                        user["id"],
+                        pattern=str(body.get("pattern") or ""),
+                        category=str(body.get("category") or ""),
+                        category_type=str(body.get("category_type") or ""),
+                        is_shared=is_sh,
+                        shared_scope=bool(body.get("shared_scope", False)) and (user.get("role") == "admin"),
+                        apply_existing=bool(body.get("apply_existing", False)),
+                    )
+                    self._send_json(201, {"ok": True, "rule": res})
+                except ValueError as exc:
+                    self._send_error(400, str(exc))
+                return
+
+            if path == "/api/budgets":
+                try:
+                    res = upsert_budget(
+                        ctx.db,
+                        user["id"],
+                        scope=str(body.get("scope") or "home"),
+                        category=str(body.get("category") or ""),
+                        monthly_limit=float(body.get("monthly_limit") or 0),
+                        currency=str(body.get("currency") or ctx.settings.default_currency),
+                    )
+                    budget_alerts = check_budget_alerts(ctx.db, ctx.settings)
+                    self._send_json(201, {"ok": True, "budget": res, "budget_alerts_sent": len(budget_alerts)})
+                except (TypeError, ValueError) as exc:
+                    self._send_error(400, str(exc))
+                return
+
+            if path == "/api/account-snapshots":
+                try:
+                    res = upsert_account_snapshot(
+                        ctx.db,
+                        user["id"],
+                        account_id=int(body.get("account_id") or 0),
+                        month=str(body.get("month") or date.today().isoformat()[:7]),
+                        balance=float(body.get("balance")),
+                    )
+                    self._send_json(201, {"ok": True, "snapshot": res})
+                except LookupError as exc:
+                    self._send_error(404, str(exc))
+                except (TypeError, ValueError) as exc:
+                    self._send_error(400, str(exc))
+                return
+
+            if path == "/api/fx-rates":
+                if not self._require_admin(user):
+                    return
+                try:
+                    res = upsert_fx_rate(
+                        ctx.db,
+                        currency=str(body.get("currency") or ""),
+                        rate_to_base=float(body.get("rate_to_base") or 0),
+                    )
+                    self._send_json(200, {"ok": True, "rate": res})
+                except (TypeError, ValueError) as exc:
+                    self._send_error(400, str(exc))
+                return
+
+            if path == "/api/fx-rates/refresh":
+                if not self._require_admin(user):
+                    return
+                res = refresh_fx_rates(ctx.db, ctx.settings.default_currency)
+                self._send_json(200 if res.get("ok") else 502, res)
+                return
+
+            if path == "/api/indmoney/sync":
+                try:
+                    res = sync_indmoney_portfolio(
+                        ctx.db,
+                        user["id"],
+                        access_token=str(body.get("access_token") or ""),
+                        include_in=bool(body.get("include_in", True)),
+                        include_us=bool(body.get("include_us", True)),
+                        base_currency=ctx.settings.default_currency,
+                    )
+                    self._send_json(200 if res.get("ok") else 502, res)
+                except ValueError as exc:
+                    self._send_error(400, str(exc))
+                return
+
+            if path == "/api/indmoney/import-text":
+                try:
+                    res = extract_and_save_portfolio_text(
+                        ctx.db,
+                        user["id"],
+                        raw_text=str(body.get("text") or ""),
+                        settings=ctx.settings,
+                        source=str(body.get("source") or "mutual_funds"),
+                        base_currency=ctx.settings.default_currency,
+                    )
+                    self._send_json(200, res)
+                except ValueError as exc:
+                    self._send_error(400, str(exc))
+                except Exception as exc:
+                    self._send_error(502, str(exc))
+                return
+
+            if path == "/api/indmoney/refresh-prices":
+                res = refresh_user_market_prices(ctx.db, user["id"], ctx.settings.default_currency)
+                self._send_json(200, res)
+                return
+
+            if path == "/api/deposits":
+                try:
+                    item = create_deposit(ctx.db, user["id"], body, default_currency=ctx.settings.default_currency)
+                    self._send_json(201, {"ok": True, "deposit": item})
+                except ValueError as exc:
+                    self._send_error(400, str(exc))
+                return
+
+            if path == "/api/statement/preview":
+                try:
+                    res = preview_statement_import(
+                        ctx.db,
+                        user["id"],
+                        account_id=int(body.get("account_id") or 0),
+                        csv_text=str(body.get("csv_text") or ""),
+                    )
+                    self._send_json(200, {"ok": True, **res})
+                except LookupError as exc:
+                    self._send_error(404, str(exc))
+                except (TypeError, ValueError) as exc:
+                    self._send_error(400, str(exc))
+                return
+
+            if path == "/api/statement/commit":
+                rows_in = body.get("rows")
+                if not isinstance(rows_in, list):
+                    self._send_error(400, "rows list is required")
+                    return
+                try:
+                    res = commit_statement_import(
+                        ctx.db,
+                        user["id"],
+                        account_id=int(body.get("account_id") or 0),
+                        rows=rows_in,
+                    )
+                    check_budget_alerts(ctx.db, ctx.settings)
+                    self._send_json(200, res)
+                except LookupError as exc:
+                    self._send_error(404, str(exc))
+                except (TypeError, ValueError) as exc:
+                    self._send_error(400, str(exc))
                 return
 
             if path == "/api/transactions/reconcile-transfers":
@@ -1837,12 +2145,29 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                     self._send_error(400, "Amount must be positive")
                     return
                 new_date = str(body.get("txn_date", existing["txn_date"]) or existing["txn_date"]).strip()[:10]
+                if "txn_time" in body:
+                    raw_time = str(body.get("txn_time") or "").strip()
+                    m_time = re.fullmatch(r"([01]?\d|2[0-3]):([0-5]\d)(?::[0-5]\d)?", raw_time)
+                    new_time = f"{int(m_time.group(1)):02d}:{int(m_time.group(2)):02d}" if m_time else ""
+                else:
+                    new_time = str(existing["txn_time"] or "")
+                new_ts = str(existing["txn_ts"] or "")
+                if "txn_time" in body or new_date != str(existing["txn_date"] or "")[:10]:
+                    if new_date and new_time:
+                        try:
+                            local_dt = datetime.fromisoformat(f"{new_date}T{new_time}:00").replace(tzinfo=get_local_tz())
+                            new_ts = local_dt.astimezone(timezone.utc).isoformat(timespec="seconds")
+                        except ValueError:
+                            new_ts = ""
+                    else:
+                        new_ts = ""
                 new_cat = str(body.get("category", "")).strip() if "category" in body else str(existing["category"] or default_cat)
                 if not new_cat:
                     new_cat = default_cat
                 new_merchant = str(body.get("merchant", existing["merchant"]) or "Merchant NA").strip()[:80]
                 new_desc = str(body.get("description", existing["description"] or "")).strip()[:200]
                 new_notes = str(body.get("notes", existing["notes"] or "")).strip()[:500]
+                new_tags = normalize_tags(body.get("tags")) if "tags" in body else str(existing["tags"] or "")
                 to_uid_val = existing["settlement_to_user_id"]
                 if new_type == "settlement":
                     raw_to = body.get("settlement_to_user_id")
@@ -1860,8 +2185,8 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                 now = utc_now()
                 with ctx.db.write() as conn:
                     conn.execute(
-                        "UPDATE transactions SET txn_date = ?, amount = ?, direction = ?, category_type = ?, "
-                        "category = ?, merchant = ?, description = ?, notes = ?, "
+                        "UPDATE transactions SET txn_date = ?, txn_time = ?, txn_ts = ?, amount = ?, direction = ?, category_type = ?, "
+                        "category = ?, merchant = ?, description = ?, notes = ?, tags = ?, "
                         "transfer_pair_id = CASE WHEN ? IN ('self_transfer', 'settlement', 'borrowed') THEN transfer_pair_id ELSE NULL END, "
                         "transfer_kind = CASE WHEN ? = 'settlement' THEN 'settlement' WHEN ? = 'borrowed' THEN 'borrowed' "
                         "WHEN ? = 'self_transfer' THEN transfer_kind ELSE '' END, "
@@ -1869,7 +2194,7 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                         "is_shared = CASE WHEN ? IN ('settlement', 'borrowed') THEN 0 ELSE is_shared END, "
                         "updated_at = ? WHERE id = ?",
                         (
-                            new_date, new_amt, new_dir, new_type, new_cat[:40], new_merchant, new_desc, new_notes,
+                            new_date, new_time, new_ts, new_amt, new_dir, new_type, new_cat[:40], new_merchant, new_desc, new_notes, new_tags,
                             new_type, new_type, new_type, new_type, to_uid_val, new_type, now, tid,
                         ),
                     )
@@ -1878,6 +2203,19 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                             "UPDATE email_logs SET needs_review = 0, review_reason = '' WHERE id = ?",
                             (int(existing["raw_email_id"]),),
                         )
+                saved_rule = None
+                if body.get("create_merchant_rule") and new_merchant and new_merchant.lower() not in ("merchant na", "manual entry"):
+                    try:
+                        saved_rule = upsert_merchant_rule(
+                            ctx.db,
+                            user["id"],
+                            pattern=new_merchant,
+                            category=new_cat[:40],
+                            category_type=new_type,
+                            apply_existing=bool(body.get("apply_rule_existing", True)),
+                        )
+                    except Exception as exc:
+                        logger.warning("create_merchant_rule_failed txn=%s err=%s", tid, exc)
                 saved_example = None
                 if body.get("save_as_example") and existing["raw_email_id"] and (user.get("role") or "member") == "admin":
                     try:
@@ -1885,7 +2223,7 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                             "kind": "transaction",
                             "transaction": {
                                 "txn_date": new_date,
-                                "txn_time": str(existing["txn_time"] or ""),
+                                "txn_time": new_time,
                                 "amount": new_amt,
                                 "currency": str(existing["currency"] or ctx.settings.default_currency),
                                 "direction": new_dir,
@@ -1909,6 +2247,7 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                         saved_example = rev.get("saved_example")
                     except Exception as exc:
                         logger.warning("save_as_example_from_txn_failed txn=%s err=%s", tid, exc)
+                budget_alerts = check_budget_alerts(ctx.db, ctx.settings, month=new_date[:7])
                 self._send_json(
                     200,
                     {
@@ -1922,7 +2261,10 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                         "merchant": new_merchant,
                         "description": new_desc,
                         "notes": new_notes,
+                        "tags": new_tags,
+                        "saved_rule": saved_rule,
                         "saved_example": saved_example,
+                        "budget_alerts_sent": len(budget_alerts),
                     },
                 )
                 return
@@ -1979,6 +2321,38 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                 self._send_json(200, {"ok": True, "id": mid})
                 return
 
+            m_hold_put = re.fullmatch(r"/api/indmoney/holdings/(\d+)", path)
+            if m_hold_put:
+                try:
+                    item = update_holding(
+                        ctx.db,
+                        user["id"],
+                        int(m_hold_put.group(1)),
+                        body,
+                        base_currency=ctx.settings.default_currency,
+                    )
+                except ValueError as exc:
+                    self._send_error(400, str(exc))
+                    return
+                if not item:
+                    self._send_error(404, "Holding not found")
+                    return
+                self._send_json(200, {"ok": True, "holding": item})
+                return
+
+            m_dep_put = re.fullmatch(r"/api/deposits/(\d+)", path)
+            if m_dep_put:
+                try:
+                    item = update_deposit(ctx.db, user["id"], int(m_dep_put.group(1)), body)
+                except ValueError as exc:
+                    self._send_error(400, str(exc))
+                    return
+                if not item:
+                    self._send_error(404, "Deposit not found")
+                    return
+                self._send_json(200, {"ok": True, "deposit": item})
+                return
+
             self._send_error(404, "Not found")
 
         def do_DELETE(self) -> None:
@@ -2014,6 +2388,8 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                     self._send_error(404, "Transaction not found")
                     return
                 with ctx.db.write() as conn:
+                    conn.execute("UPDATE transactions SET transfer_pair_id = NULL WHERE transfer_pair_id = ?", (tid,))
+                    conn.execute("UPDATE email_logs SET linked_txn_id = NULL WHERE linked_txn_id = ?", (tid,))
                     conn.execute("DELETE FROM transactions WHERE id = ?", (tid,))
                 self._send_json(200, {"ok": True})
                 return
@@ -2082,6 +2458,42 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                 ok = delete_example(ctx.db, int(m_ex_del.group(1)))
                 if not ok:
                     self._send_error(404, "Example not found")
+                    return
+                self._send_json(200, {"ok": True})
+                return
+
+            m_mrule_del = re.fullmatch(r"/api/merchant-rules/(\d+)", path)
+            if m_mrule_del:
+                ok = delete_merchant_rule(ctx.db, user["id"], int(m_mrule_del.group(1)))
+                if not ok:
+                    self._send_error(404, "Merchant rule not found")
+                    return
+                self._send_json(200, {"ok": True})
+                return
+
+            m_hold_del = re.fullmatch(r"/api/indmoney/holdings/(\d+)", path)
+            if m_hold_del:
+                ok = delete_holding(ctx.db, user["id"], int(m_hold_del.group(1)), base_currency=ctx.settings.default_currency)
+                if not ok:
+                    self._send_error(404, "Holding not found")
+                    return
+                self._send_json(200, {"ok": True})
+                return
+
+            m_dep_del = re.fullmatch(r"/api/deposits/(\d+)", path)
+            if m_dep_del:
+                ok = delete_deposit(ctx.db, user["id"], int(m_dep_del.group(1)))
+                if not ok:
+                    self._send_error(404, "Deposit not found")
+                    return
+                self._send_json(200, {"ok": True})
+                return
+
+            m_budget_del = re.fullmatch(r"/api/budgets/(\d+)", path)
+            if m_budget_del:
+                ok = delete_budget(ctx.db, user["id"], int(m_budget_del.group(1)))
+                if not ok:
+                    self._send_error(404, "Budget not found")
                     return
                 self._send_json(200, {"ok": True})
                 return

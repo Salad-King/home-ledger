@@ -40,6 +40,14 @@ The Android wrapper (`android/`) targeting API 35 SHALL apply `WindowInsetsCompa
 - **WHEN** the user opens the Bills tab
 - **THEN** the card displays `No unread alerts.` and a collapsed `Show alert history (20)` toggle, with the `Mark all read` button hidden
 
+### Requirement: Overview Layout and Insights Hero Card
+The **Overview** tab SHALL display 5 top stat cards (including a clickable **Net Portfolio** box jumping to **Insights**) and a clean 2-column chart row containing **Monthly Trend** (properly scaled grouped bars with rounded Y-axis ticks and an `All (Combined)` / `Home / Shared` / `Personal` scope selector) and **Home Spending by Category** (labeled donut chart with exact amounts and percentages, without duplicate horizontal bar rows). The **Insights** tab SHALL lead with a large, full-width **Portfolio & Net Worth** hero card (4-column KPI row on desktop, allocation bar across IN/US/MF/FD/RD, and health ticker strip).
+
+#### Scenario: Clicking Net Portfolio box opens Insights
+- **GIVEN** an authenticated user is on **Overview**
+- **WHEN** the user clicks the **Net Portfolio** top stat card
+- **THEN** the UI switches to the **Insights** tab showing the full-width **Portfolio & Net Worth** hero card
+
 ### Requirement: Synchronized Asset Cache-Busting
 Whenever frontend files (`web/styles.css` or `web/app.js`) change, the query version `?v=N` in `web/index.html` and `CACHE_NAME` / `STATIC_ASSETS` in `web/sw.js` SHALL be incremented together so browsers and installed PWAs receive fresh assets.
 

@@ -62,3 +62,11 @@ The system SHALL expose `GET /api/dashboard/breakdown?metric=home|personal_spend
 - **GIVEN** an authenticated user clicks **Home Expenses (Shared)**, **My Personal Spends**, **Investments This Month**, or **Unpaid Bills (Total Due)**
 - **WHEN** the UI requests `GET /api/dashboard/breakdown`
 - **THEN** the modal lists every contributing item with its counted amount and a `total` matching the corresponding `GET /api/dashboard` metric
+
+### Requirement: Transaction Deletion with Privacy Isolation
+The system SHALL allow owners (or either user on joint rows) to delete a transaction via `DELETE /api/transactions/{id}` from both the transaction row actions and the Edit modal, clearing stale `transfer_pair_id` and `email_logs.linked_txn_id` references and returning HTTP `404` for unauthorized access to another user's private row.
+
+#### Scenario: Deleting another user's private transaction is rejected
+- **GIVEN** User 1 owns a private transaction
+- **WHEN** User 2 sends `DELETE /api/transactions/{id}`
+- **THEN** the server responds with HTTP `404` and leaves the transaction intact

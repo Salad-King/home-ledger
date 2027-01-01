@@ -12,7 +12,7 @@
   <link rel="icon" href="/icon.svg" type="image/svg+xml" />
   <link rel="apple-touch-icon" href="/icon.svg" />
   <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" crossorigin="" />
-  <link rel="stylesheet" href="/styles.css?v=41" />
+  <link rel="stylesheet" href="/styles.css?v=51" />
 </head>
 <body>
   <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
@@ -94,6 +94,7 @@
     <main class="main-content">
       <nav class="tab-nav" aria-label="Primary">
         <button data-tab="overview" class="tab-btn active">Overview</button>
+        <button data-tab="insights" class="tab-btn">Insights</button>
         <button data-tab="transactions" class="tab-btn">Transactions</button>
         <button data-tab="splits" class="tab-btn">Splits</button>
         <button data-tab="stories" class="tab-btn">Stories</button>
@@ -129,22 +130,62 @@
             <div id="stat-bills-due" class="stat-value">₹0.00</div>
             <div id="stat-bills-sub" class="stat-sub">0 pending bills</div>
           </button>
+          <button type="button" id="stat-portfolio-btn" class="stat-card stat-card-btn" title="Click to view full Portfolio &amp; Net Worth in Insights">
+            <div class="stat-label">Net Portfolio</div>
+            <div id="stat-net-portfolio" class="stat-value">₹0.00</div>
+            <div id="stat-net-portfolio-sub" class="stat-sub">Stocks, MF &amp; FD/RD</div>
+          </button>
+        </div>
+
+        <div class="card" id="cashflow-card">
+          <div class="card-head">
+            <h3>Monthly Cashflow &amp; Savings</h3>
+            <span id="stat-savings-rate" class="pill pill-shared">0% saved</span>
+          </div>
+          <div id="cashflow-grid" class="cashflow-grid"></div>
+          <div id="cashflow-bar" class="cashflow-bar"></div>
         </div>
 
         <div class="split-grid">
           <div class="card">
             <div class="card-head">
-              <h3>Home Expense Summary</h3>
-              <span class="pill pill-shared">Both Visible</span>
+              <h3>Monthly Trend</h3>
+              <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
+                <select id="trend-scope-select" class="month-input" title="Transaction scope to show">
+                  <option value="all">All (Combined)</option>
+                  <option value="home">Home / Shared</option>
+                  <option value="personal">Personal</option>
+                </select>
+                <select id="trend-months-select" class="month-input" title="Months to show">
+                  <option value="6">Last 6M</option>
+                  <option value="12">Last 12M</option>
+                </select>
+              </div>
             </div>
-            <div id="settlement-box"></div>
+            <div id="trend-chart-box" class="chart-box"></div>
           </div>
           <div class="card">
             <div class="card-head">
               <h3>Home Spending by Category</h3>
             </div>
-            <div id="category-bars"></div>
+            <div id="category-donut-box" class="donut-wrap"></div>
           </div>
+        </div>
+
+        <div class="card" id="budgets-card">
+          <div class="card-head">
+            <h3>Monthly Budgets</h3>
+            <button type="button" id="btn-open-add-budget" class="btn btn-primary btn-sm">+ Set Budget</button>
+          </div>
+          <div id="budgets-list" class="stack-sm"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h3>Home Expense Summary</h3>
+            <span class="pill pill-shared">Both Visible</span>
+          </div>
+          <div id="settlement-box"></div>
         </div>
 
         <div class="card">
@@ -194,13 +235,153 @@
             <select id="txn-account-filter" class="month-input" title="Filter by card or account">
               <option value="">All cards / accounts</option>
             </select>
-            <input id="txn-search" class="search-input" placeholder="Search merchant, category..." />
+            <select id="txn-tag-filter" class="month-input" title="Filter by tag">
+              <option value="">All tags</option>
+              <option value="80C">80C</option>
+              <option value="80D">80D</option>
+              <option value="Work">Work</option>
+              <option value="Reimbursable">Reimbursable</option>
+              <option value="Warranty">Warranty</option>
+              <option value="Tax">Tax</option>
+            </select>
+            <input id="txn-search" class="search-input" placeholder="Search merchant, tag, category..." />
+            <button id="btn-export-csv" class="btn btn-ghost btn-sm" title="Export filtered transactions as CSV">Export CSV</button>
+            <button id="btn-txn-refresh-fx" class="btn btn-ghost btn-sm" title="Refresh live FX conversion rates">Refresh FX</button>
             <button id="btn-reconcile-transfers" class="btn btn-ghost btn-sm" title="Detect transfers between accounts">Find Transfers</button>
-            <button id="btn-open-add-txn" class="btn btn-primary btn-sm">+ Add Expense</button>
+            <button id="btn-open-add-txn" class="btn btn-primary btn-sm">+ New Entry</button>
           </div>
         </div>
 
         <div id="txn-list" class="txn-list"></div>
+      </section>
+
+      <!-- Insights & Bookkeeping -->
+      <section id="tab-insights" class="tab-panel">
+        <div class="card portfolio-hero-card">
+          <div class="card-head">
+            <div>
+              <h3 style="margin:0;display:inline-flex;align-items:center;gap:8px;flex-wrap:wrap">
+                Portfolio &amp; Net Worth
+                <span id="ins-pf-health-pill" class="pill pill-private">No data</span>
+              </h3>
+              <div id="ins-pf-sub" class="muted small">Net portfolio size, net worth &amp; holding health</div>
+            </div>
+          </div>
+          <div id="ins-pf-summary-body" class="pf-summary-body"></div>
+        </div>
+
+        <div class="split-grid">
+          <div class="card">
+            <div class="card-head">
+              <h3>Net Worth &amp; Balance History</h3>
+              <button type="button" id="btn-open-snapshot" class="btn btn-ghost btn-sm">+ Balance Snapshot</button>
+            </div>
+            <div id="networth-chart-box" class="chart-box"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h3>Financial Year (Apr–Mar) &amp; Tax Tags</h3>
+              <div style="display:flex;gap:6px;align-items:center">
+                <select id="fy-select" class="month-input" title="Financial Year"></select>
+                <button type="button" id="btn-export-fy-csv" class="btn btn-ghost btn-sm">Export FY</button>
+              </div>
+            </div>
+            <div id="fy-summary-box" class="stack-sm"></div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h3 style="margin:0">Portfolio (Indian, US, Mutual Funds &amp; Crypto)</h3>
+              <span class="muted small">Auto-refreshes market prices every hour (Yahoo Finance + AMFI NAV)</span>
+            </div>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">
+              <div class="pill-group" role="group" aria-label="Portfolio view">
+                <button type="button" id="btn-pf-view-table" class="filter-pill active">Table</button>
+                <button type="button" id="btn-pf-view-graph" class="filter-pill">Graph</button>
+              </div>
+              <button type="button" id="btn-refresh-market-prices" class="btn btn-ghost btn-sm">Refresh Prices</button>
+              <button type="button" id="btn-open-mf-paste" class="btn btn-primary btn-sm">Paste Portfolio</button>
+              <button type="button" id="btn-open-indmoney-sync" class="btn btn-ghost btn-sm">API Sync</button>
+            </div>
+          </div>
+          <div id="indmoney-portfolio-box"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h3 style="margin:0">Fixed &amp; Recurring Deposits (FD / RD)</h3>
+              <span class="muted small">Auto-calculates accrued interest &amp; maturity value (compounded quarterly by default)</span>
+            </div>
+            <div style="display:flex;gap:6px;flex-wrap:wrap">
+              <button type="button" id="btn-add-fd" class="btn btn-primary btn-sm">+ Add FD</button>
+              <button type="button" id="btn-add-rd" class="btn btn-ghost btn-sm">+ Add RD</button>
+            </div>
+          </div>
+          <div id="deposits-box"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h3>Recurring Expenses &amp; Subscriptions</h3>
+            <span id="recurring-summary" class="muted small"></span>
+          </div>
+          <div id="recurring-list" class="stack-sm"></div>
+        </div>
+
+        <div class="split-grid">
+          <div class="card">
+            <div class="card-head">
+              <h3>Merchant Auto-Rules</h3>
+              <button type="button" id="btn-open-add-mrule" class="btn btn-primary btn-sm">+ Add Rule</button>
+            </div>
+            <p class="muted small" style="margin-top:0">Auto-categorize future imports (and retroactively update matching transactions) by merchant substring.</p>
+            <div id="merchant-rules-list" class="stack-sm"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h3>Bank Statement CSV Import</h3>
+              <span class="muted small">Reconcile missing rows</span>
+            </div>
+            <form id="csv-preview-form" class="form-stack">
+              <div class="grid-2">
+                <label>Account <select name="account_id" id="csv-account-select" required></select></label>
+                <label>Statement CSV <input type="file" id="csv-file-input" accept=".csv,text/csv" required /></label>
+              </div>
+              <div class="row-actions">
+                <button type="submit" class="btn btn-primary btn-sm">Preview Diff</button>
+              </div>
+            </form>
+            <div id="csv-preview-box" style="margin-top:10px"></div>
+          </div>
+        </div>
+
+        <details class="card card-collapse" id="fx-rates-details">
+          <summary class="collapse-head">
+            <h3>FX Conversion Rates (Multi-Currency)</h3>
+            <span id="fx-base-badge" class="pill pill-shared"></span>
+          </summary>
+          <div class="collapse-body">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:10px">
+              <p class="muted small" style="margin:0">Auto-refreshed hourly from <code>open.er-api.com</code> (Yahoo Finance fallback). Used to normalize foreign-currency accounts &amp; US stocks.</p>
+              <button type="button" id="btn-refresh-fx" class="btn btn-ghost btn-sm">Refresh FX</button>
+            </div>
+            <div id="fx-rates-list" class="stack-sm" style="margin-bottom:10px"></div>
+            <form id="fx-rate-form" class="form-stack">
+              <div class="grid-3">
+                <label>Currency <input name="currency" placeholder="SGD" required maxlength="6" /></label>
+                <label>Rate to Base <input name="rate_to_base" type="number" step="0.0001" min="0.0001" placeholder="63.0" required /></label>
+                <div style="display:flex;align-items:flex-end">
+                  <button type="submit" class="btn btn-primary btn-sm">Save Rate</button>
+                </div>
+              </div>
+            </form>
+          </div>
+        </details>
       </section>
 
       <!-- Map -->
@@ -319,7 +500,7 @@
           <h3>Accounts &amp; Visibility</h3>
           <button id="btn-open-add-acct" class="btn btn-primary btn-sm">+ Add Account</button>
         </div>
-        <div id="accounts-grid" class="accounts-grid"></div>
+        <div id="accounts-grid" class="acct-sections"></div>
       </section>
 
       <!-- Sync & Settings -->
@@ -394,10 +575,10 @@
               <button type="submit" class="btn btn-primary btn-sm">Save Alert Settings</button>
             </form>
             <details class="details-box">
-              <summary>Fallback LLM Model (local NuExtract3 or OpenRouter)</summary>
+              <summary>LLM Extractor Model (local NuExtract3 or OpenRouter)</summary>
               <div id="llm-status-box" class="small muted" style="margin:8px 0"></div>
               <form id="llm-form" class="form-stack">
-                <label>Fallback Model Name
+                <label>Extractor Model Name
                   <input name="openrouter_model" list="openrouter-model-list" placeholder="NuExtract3" autocomplete="off" />
                   <datalist id="openrouter-model-list">
                     <option value="NuExtract3">NuExtract3 (local llama.cpp extraction)</option>
@@ -408,6 +589,10 @@
                     <option value="openai/gpt-4o-mini">openai/gpt-4o-mini ($0.15/$0.60 per 1M)</option>
                     <option value="z-ai/glm-5.3:free">z-ai/glm-5.3:free (free, rate-limited)</option>
                   </datalist>
+                </label>
+                <label style="flex-direction:row;align-items:center;gap:8px">
+                  <input name="llm_default_extractor" type="checkbox" checked style="width:auto" />
+                  Use LLM as default extractor (falls back to regex if unavailable)
                 </label>
                 <div class="row-actions">
                   <button type="button" id="btn-fetch-models" class="btn btn-ghost btn-sm">Fetch Live Models</button>
@@ -625,6 +810,6 @@
   </div>
 
   <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin=""></script>
-  <script src="/app.js?v=42"></script>
+  <script src="/app.js?v=69"></script>
 </body>
 </html>

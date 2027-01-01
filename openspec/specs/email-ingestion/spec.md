@@ -26,13 +26,14 @@ The system SHALL honor `EMAIL_START_DATE` (default `2026-12-01`) via IMAP `SINCE
 - **WHEN** the command completes
 - **THEN** `transactions`, `bills`, `alerts`, `bill_payments`, and `email_logs` are cleared, `last_uid` resets to `0`, and `users`, `accounts`, `mailboxes`, `regex_rules`, and `openrouter_model` are preserved
 
-### Requirement: Regex-First Parsing with Local NuExtract3 / OpenRouter Fallback
-The system SHALL evaluate emails in order: (1) enabled learned `regex_rules` (managed by `hearthledger/rules.py`), (2) built-in regex patterns in `parser.py`, and (3) LLM fallback when `llm_fallback_enabled` is `'1'` and `OPENROUTER_API_KEY` is configured. When the active model contains `nuextract` (default `NuExtract3` via local `llama.cpp`), the system SHALL format prompts using `# Template:` / `# Examples:` / `# Context:`, pass `chat_template_kwargs: {"enable_thinking": false}`, read `reasoning_content` fallback, and skip Python regex synthesis.
+### Requirement: LLM-First Default Extraction with Regex Fallback
+When `llm_default_extractor` is enabled (default `"1"`), `llm_fallback_enabled` is enabled, and `OPENROUTER_API_KEY` is configured, the system SHALL invoke the configured extractor LLM (`NuExtract3` by default via local `llama.cpp`, or OpenRouter) first for incoming emails, and automatically fall back to enabled `regex_rules` and built-in `parser.py` patterns when the LLM errors or returns `unknown`. When `llm_default_extractor` is disabled, the system SHALL run regex-first and fall back to LLM. When the active model contains `nuextract`, the system SHALL format prompts using `# Template:` / `# Examples:` / `# Context:`, pass `chat_template_kwargs: {"enable_thinking": false}`, read `reasoning_content` fallback, and skip Python regex synthesis.
 
-#### Scenario: NuExtract3 fallback uses native template extraction
-- **GIVEN** `OPENROUTER_MODEL` is `NuExtract3` and an email misses regex rules
-- **WHEN** `parse_email_with_openrouter` invokes the local `llama.cpp` server
-- **THEN** the payload uses `NUEXTRACT_TEMPLATE`, disables thinking mode, and skips regex rule synthesis
+#### Scenario: NuExtract3 runs as default extractor before regex
+- **GIVEN** `llm_default_extractor` is unset (defaults to `"1"`) and `OPENROUTER_MODEL` is `NuExtract3`
+- **WHEN** an email matching a built-in regex pattern is processed
+- **THEN** `parse_email_with_openrouter` runs first and records `parse_method = "llm"`
+- **AND** if the LLM call fails or returns `unknown`, the system falls back cleanly to regex (`parse_method = "regex"` or `"learned_regex"`)
 
 ### Requirement: Generic Credit Classification vs. Income
 The parser and LLM fallback SHALL classify credit emails as `category_type = "credit"` (`category = "Credit"`) by default rather than `"income"`. Only credits matching explicit income signals (`salary`, `payroll`, `dividend`, `stipend`, `pension`, `bonus`, `interest credited`, `freelance`, `wages`) SHALL default to `category_type = "income"`. Balance-delta flips from `debit` to `credit` SHALL also set `category_type = "credit"`.

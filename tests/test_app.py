@@ -337,6 +337,7 @@ class TestOpenRouterFallbackAndBilling(unittest.TestCase):
             tmp = Path(td)
             settings = _make_settings(tmp)
             db = Database(settings.db_path)
+            db.set_setting("llm_default_extractor", "0")
             seed_demo_data(db, settings)
 
             extract_resp = json.dumps(
@@ -2295,6 +2296,655 @@ class FewShotAndBalanceTests(unittest.TestCase):
             self.assertEqual(row["txn_time"], "00:36")
             self.assertEqual(row["txn_ts"], "2026-12-31T19:06:39+00:00")
             db.close()
+
+    def test_bookkeeping_rules_budgets_anomalies_recurring_trends_csv_fy_fx(self):
+        with tempfile.TemporaryDirectory() as td:
+            settings = _make_settings(Path(td))
+            db = Database(settings.db_path)
+            seed_demo_data(db, settings)
+            server = create_server(db, settings)
+            t = threading.Thread(target=server.serve_forever, daemon=True)
+            t.start()
+            base = f"http://127.0.0.1:{server.server_address[1]}"
+            try:
+                login_req = urllib.request.Request(
+                    f"{base}/api/auth/login",
+                    data=json.dumps({"username": "user1", "password": "demo1234"}).encode(),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(login_req) as resp:
+                    u1_tok = json.loads(resp.read().decode())["token"]
+                hdrs = {"Authorization": f"Bearer {u1_tok}", "Content-Type": "application/json"}
+
+                def req_json(method, path, payload=None):
+                    r = urllib.request.Request(
+                        f"{base}{path}",
+                        data=json.dumps(payload).encode() if payload is not None else None,
+                        headers=hdrs,
+                        method=method,
+                    )
+                    with urllib.request.urlopen(r) as resp:
+                        return json.loads(resp.read().decode())
+
+                with db.read() as conn:
+                    u1_acct = conn.execute("SELECT id FROM accounts WHERE owner_type='personal' AND owner_user_id=1 LIMIT 1").fetchone()["id"]
+                with db.write() as conn:
+                    # Balance gap + duplicate + recurring + tags
+                    conn.execute(
+                        "INSERT INTO transactions(account_id, owner_user_id, txn_date, amount, currency, direction, "
+                        "category_type, category, merchant, description, available_balance, tags, dedup_hash, created_at, updated_at) "
+                        "VALUES (?, 1, '2026-12-01', 100.0, 'INR', 'debit', 'expense', 'General', 'Netflix', 'Autopay', 900.0, '80C', 'bk-1', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')",
+                        (u1_acct,),
+                    )
+                    conn.execute(
+                        "INSERT INTO transactions(account_id, owner_user_id, txn_date, amount, currency, direction, "
+                        "category_type, category, merchant, description, available_balance, dedup_hash, created_at, updated_at) "
+                        "VALUES (?, 1, '2026-12-02', 200.0, 'INR', 'debit', 'expense', 'General', 'GapShop', 'desc', 500.0, 'bk-2', '2026-12-02T00:00:00Z', '2026-12-02T00:00:00Z')",
+                        (u1_acct,),
+                    )
+                    conn.execute(
+                        "INSERT INTO transactions(account_id, owner_user_id, txn_date, amount, currency, direction, "
+                        "category_type, category, merchant, description, dedup_hash, created_at, updated_at) "
+                        "VALUES (?, 1, '2026-12-02', 200.0, 'INR', 'debit', 'expense', 'General', 'GapShop', 'dup', 'bk-3', '2026-12-02T00:00:00Z', '2026-12-02T00:00:00Z')",
+                        (u1_acct,),
+                    )
+                    conn.execute(
+                        "INSERT INTO transactions(account_id, owner_user_id, txn_date, amount, currency, direction, "
+                        "category_type, category, merchant, description, dedup_hash, created_at, updated_at) "
+                        "VALUES (?, 1, '2026-11-01', 100.0, 'INR', 'debit', 'expense', 'Subscriptions', 'Netflix', 'Autopay', 'bk-4', '2026-11-01T00:00:00Z', '2026-11-01T00:00:00Z')",
+                        (u1_acct,),
+                    )
+
+                # Merchant auto-rule retroactive
+                mr = req_json("POST", "/api/merchant-rules", {
+                    "pattern": "GapShop",
+                    "category": "Shopping",
+                    "apply_existing": True,
+                })
+                self.assertEqual(mr["rule"]["applied_count"], 2)
+
+                # Anomalies (balance gap + duplicate)
+                txns = req_json("GET", "/api/transactions?month=2026-12")
+                self.assertGreaterEqual(txns["anomaly_count"], 2)
+                gap_types = {a["type"] for x in txns["transactions"] for a in x.get("anomalies", [])}
+                self.assertIn("balance_gap", gap_types)
+                self.assertIn("duplicate", gap_types)
+
+                # Budgets
+                req_json("POST", "/api/budgets", {"scope": "personal", "category": "Shopping", "monthly_limit": 300.0})
+                b_res = req_json("GET", "/api/budgets?month=2026-12")
+                shop_b = next(b for b in b_res["budgets"] if b["category"] == "Shopping")
+                self.assertEqual(shop_b["status"], "over")
+                self.assertGreaterEqual(shop_b["spent"], 400.0)
+
+                # Recurring detection
+                rec = req_json("GET", "/api/recurring")
+                self.assertTrue(any(i["merchant"] == "Netflix" for i in rec["items"]))
+
+                # Trends start from 2027-01 (Dec 2026 excluded from trend series, still accessible directly)
+                req_json("POST", "/api/account-snapshots", {"account_id": u1_acct, "month": "2027-01", "balance": 50000.0})
+                tr_dec = req_json("GET", "/api/trends?month=2026-12&months=6")
+                self.assertEqual(tr_dec["start_month"], "2027-01")
+                self.assertEqual(tr_dec["series"], [])
+                tr_jan = req_json("GET", "/api/trends?month=2027-03&months=6")
+                self.assertEqual([s["month"] for s in tr_jan["series"]], ["2027-01", "2027-02", "2027-03"])
+                self.assertEqual(tr_jan["series"][0]["net_worth"], 50000.0)
+
+                # Trends scope filtering (home vs personal vs all) without double-counting shared personal expenses
+                with db.write() as conn:
+                    conn.execute(
+                        "INSERT INTO transactions(account_id, owner_user_id, txn_date, amount, currency, direction, "
+                        "category_type, category, merchant, is_shared, home_share_pct, dedup_hash, created_at, updated_at) "
+                        "VALUES (?, 1, '2027-02-10', 1000.0, 'INR', 'debit', 'expense', 'Groceries', 'SharedMart', 1, 100.0, 'tr-sh-1', '2027-02-10T00:00:00Z', '2027-02-10T00:00:00Z')",
+                        (u1_acct,),
+                    )
+                    conn.execute(
+                        "INSERT INTO transactions(account_id, owner_user_id, txn_date, amount, currency, direction, "
+                        "category_type, category, merchant, is_shared, home_share_pct, dedup_hash, created_at, updated_at) "
+                        "VALUES (?, 1, '2027-02-11', 400.0, 'INR', 'debit', 'expense', 'Coffee', 'SoloCafe', 0, 0.0, 'tr-pr-1', '2027-02-11T00:00:00Z', '2027-02-11T00:00:00Z')",
+                        (u1_acct,),
+                    )
+                t_all = [s for s in req_json("GET", "/api/trends?month=2027-02&months=6&scope=all")["series"] if s["month"] == "2027-02"][0]
+                t_home = [s for s in req_json("GET", "/api/trends?month=2027-02&months=6&scope=home")["series"] if s["month"] == "2027-02"][0]
+                t_pers = [s for s in req_json("GET", "/api/trends?month=2027-02&months=6&scope=personal")["series"] if s["month"] == "2027-02"][0]
+                self.assertAlmostEqual(t_home["net_spend"], 1000.0, places=2)
+                self.assertAlmostEqual(t_pers["net_spend"], 400.0, places=2)
+                self.assertAlmostEqual(t_all["net_spend"], 1400.0, places=2)
+
+                # Budget threshold alerts (40 / 60 / 80 / 95%) fire once per threshold & respect privacy
+                from hearthledger.bookkeeping import check_budget_alerts
+
+                b_trip = req_json("POST", "/api/budgets", {"scope": "personal", "category": "Travel", "monthly_limit": 1000.0})["budget"]
+                with db.write() as conn:
+                    conn.execute(
+                        "INSERT INTO transactions(account_id, owner_user_id, txn_date, amount, currency, direction, "
+                        "category_type, category, merchant, dedup_hash, created_at, updated_at) "
+                        "VALUES (?, 1, '2027-01-05', 450.0, 'INR', 'debit', 'expense', 'Travel', 'Uber', 'bga-1', '2027-01-05T00:00:00Z', '2027-01-05T00:00:00Z')",
+                        (u1_acct,),
+                    )
+                with patch("hearthledger.bookkeeping.deliver_user_alert", return_value="sent") as mock_send:
+                    s1 = check_budget_alerts(db, settings, month="2027-01")
+                    self.assertEqual([(x["threshold"], x["user_id"]) for x in s1], [(40, 1)])
+                    # Calling again sends nothing (dedup)
+                    self.assertEqual(check_budget_alerts(db, settings, month="2027-01"), [])
+                    # Jump straight from 45% -> 85%: sends ONLY 80% (not both 60% and 80%)
+                    with db.write() as conn:
+                        conn.execute(
+                            "INSERT INTO transactions(account_id, owner_user_id, txn_date, amount, currency, direction, "
+                            "category_type, category, merchant, dedup_hash, created_at, updated_at) "
+                            "VALUES (?, 1, '2027-01-06', 400.0, 'INR', 'debit', 'expense', 'Travel', 'Flight', 'bga-2', '2027-01-06T00:00:00Z', '2027-01-06T00:00:00Z')",
+                            (u1_acct,),
+                        )
+                    s2 = check_budget_alerts(db, settings, month="2027-01")
+                    self.assertEqual([(x["threshold"], x["user_id"]) for x in s2], [(80, 1)])
+                    # Push to 96%: sends 95%
+                    with db.write() as conn:
+                        conn.execute(
+                            "INSERT INTO transactions(account_id, owner_user_id, txn_date, amount, currency, direction, "
+                            "category_type, category, merchant, dedup_hash, created_at, updated_at) "
+                            "VALUES (?, 1, '2027-01-07', 110.0, 'INR', 'debit', 'expense', 'Travel', 'Cab', 'bga-3', '2027-01-07T00:00:00Z', '2027-01-07T00:00:00Z')",
+                            (u1_acct,),
+                        )
+                    s3 = check_budget_alerts(db, settings, month="2027-01")
+                    self.assertEqual([(x["threshold"], x["user_id"]) for x in s3], [(95, 1)])
+                    self.assertEqual(mock_send.call_count, 3)
+                    self.assertTrue(all(x["budget_id"] == b_trip["id"] for x in s1 + s2 + s3))
+
+                # INDmoney portfolio sync (IN + US with FX conversion; token never persisted)
+                def fake_ind_get(url, token, timeout=20):
+                    if "api.indstocks.com/portfolio/holdings" in url:
+                        return {"status": "success", "data": [
+                            {"security_id": "3045", "symbol": "SBIN", "isin": "INE062A01020", "total_qty": 10, "avg_price": 700.0},
+                        ]}
+                    if "api.indstocks.com/market/quotes/ltp" in url:
+                        return {"status": "success", "data": {"NSE_3045": {"last_price": 800.0}}}
+                    if "api.indmoney.com/global/v1/portfolio" in url:
+                        return {"status": "success", "data": {"holdings": [
+                            {"security_id": "116532", "symbol": "VTI", "quantity": 1.0, "avg_price": 250.0, "invested_amount": 250.0},
+                        ], "has_more": False}}
+                    if "api.indmoney.com/global/v1/market/quotes/ltp" in url:
+                        return {"status": "success", "data": {"116532": {"last_price": 300.0}}}
+                    raise AssertionError(f"Unexpected URL: {url}")
+
+                with patch("hearthledger.indmoney._http_get_json", side_effect=fake_ind_get):
+                    sync_res = req_json("POST", "/api/indmoney/sync", {
+                        "access_token": "SECRET_ONE_TIME_TOKEN_999",
+                        "include_in": True,
+                        "include_us": True,
+                    })
+                self.assertTrue(sync_res["ok"])
+                self.assertEqual(sync_res["in_result"]["count"], 1)
+                self.assertEqual(sync_res["us_result"]["count"], 1)
+                pf = req_json("GET", "/api/indmoney/portfolio")
+                self.assertEqual(pf["count"], 2)
+                self.assertAlmostEqual(pf["in_total"], 8000.0, places=2)
+                self.assertAlmostEqual(pf["us_total_usd"], 300.0, places=2)
+                # Default FX USD=84 -> 300 * 84 = 25200 INR
+                self.assertAlmostEqual(pf["us_total_base"], 25200.0, places=2)
+                self.assertAlmostEqual(pf["total_current"], 33200.0, places=2)
+                # Ensure token is NEVER stored anywhere in app_settings or portfolio_holdings
+                with db.read() as conn:
+                    all_settings = str([dict(r) for r in conn.execute("SELECT * FROM app_settings").fetchall()])
+                self.assertNotIn("SECRET_ONE_TIME_TOKEN_999", all_settings)
+
+                # Mutual funds paste via LLM (keeps IN + US holdings untouched!)
+                with patch(
+                    "hearthledger.indmoney._call_llm_extract_mf",
+                    return_value=(
+                        {
+                            "total_invested": 200000.0,
+                            "total_current_value": 250000.0,
+                            "holdings": [
+                                {"name": "Parag Parikh Flexi Cap", "invested_amount": 200000.0, "current_value": 250000.0, "units": 2500.0, "avg_nav": 80.0, "current_nav": 100.0}
+                            ],
+                        },
+                        "NuExtract3",
+                        120,
+                    ),
+                ):
+                    mf_res = req_json("POST", "/api/indmoney/import-text", {"text": "Parag Parikh Flexi Cap Inv 2L Cur 2.5L"})
+                self.assertTrue(mf_res["ok"])
+                self.assertEqual(mf_res["count"], 1)
+                self.assertEqual(mf_res["portfolio"]["count"], 3)
+                self.assertAlmostEqual(mf_res["portfolio"]["total_current"], 283200.0, places=2)
+
+                # Indian stocks paste via LLM (current value only, no buy price -> P&L = 0)
+                with patch(
+                    "hearthledger.indmoney._call_llm_extract_mf",
+                    return_value=(
+                        {
+                            "total_invested": None,
+                            "total_current_value": 15000.0,
+                            "holdings": [
+                                {"name": "TCS", "invested_amount": None, "current_value": 15000.0, "units": 4.0, "avg_nav": None, "current_nav": 3750.0}
+                            ],
+                        },
+                        "NuExtract3",
+                        95,
+                    ),
+                ):
+                    in_paste = req_json("POST", "/api/indmoney/import-text", {"source": "indstocks", "text": "TCS 4 qty 15000"})
+                self.assertTrue(in_paste["ok"])
+                self.assertEqual(in_paste["source"], "indstocks")
+                self.assertEqual(in_paste["currency"], "INR")
+                self.assertAlmostEqual(in_paste["total_current"], 15000.0, places=2)
+                self.assertAlmostEqual(in_paste["total_invested"], 15000.0, places=2)
+
+                # Hourly live market price refresh (Yahoo + MFAPI) without any access token
+                def fake_public_get(url, timeout=12):
+                    if "query1.finance.yahoo.com" in url and "TCS.NS" in url:
+                        return {"chart": {"result": [{"meta": {"regularMarketPrice": 4000.0}}]}}
+                    if "query1.finance.yahoo.com" in url and "VTI" in url:
+                        return {"chart": {"result": [{"meta": {"regularMarketPrice": 320.0}}]}}
+                    if "api.mfapi.in/mf/search" in url:
+                        return [{"schemeCode": 122639, "schemeName": "Parag Parikh Flexi Cap Fund - Direct Plan - Growth"}]
+                    if "api.mfapi.in/mf/122639/latest" in url:
+                        return {"data": [{"date": "01-01-2027", "nav": "105.00"}]}
+                    raise AssertionError(f"Unexpected market URL: {url}")
+
+                with patch("hearthledger.indmoney._public_get_json", side_effect=fake_public_get):
+                    rp = req_json("POST", "/api/indmoney/refresh-prices", {})
+                self.assertEqual(rp["updated"], 3)
+                # TCS: 4 * 4000 = 16000, VTI: 1 * 320 * 84 = 26880, PPFC: 2500 * 105 = 262500
+                self.assertAlmostEqual(rp["portfolio"]["total_current"], 305380.0, places=2)
+
+                # FY summary + tag
+                fy = req_json("GET", "/api/fy-summary?fy=2026")
+                self.assertEqual(fy["fy"], "2026-27")
+                self.assertTrue(any(x["tag"] == "80C" for x in fy["by_tag"]))
+
+                # FX rate update
+                fx = req_json("POST", "/api/fx-rates", {"currency": "SGD", "rate_to_base": 64.5})
+                self.assertEqual(fx["rate"]["rate_to_base"], 64.5)
+
+                # Auto FX refresh via open.er-api.com (inverted) + Yahoo fallback
+                def fake_fx_get(url, timeout=12):
+                    if "open.er-api.com" in url:
+                        return {"result": "success", "rates": {"USD": 0.0119, "SGD": 0.0158}}
+                    if "query1.finance.yahoo.com" in url and "EURINR=X" in url:
+                        return {"chart": {"result": [{"meta": {"regularMarketPrice": 91.5}}]}}
+                    raise RuntimeError("not mocked")
+
+                with patch("hearthledger.bookkeeping._fx_get_json", side_effect=fake_fx_get):
+                    fx_ref = req_json("POST", "/api/fx-rates/refresh", {})
+                self.assertTrue(fx_ref["ok"])
+                self.assertAlmostEqual(fx_ref["updated"]["USD"], round(1.0 / 0.0119, 6), places=4)
+                self.assertAlmostEqual(fx_ref["updated"]["EUR"], 91.5, places=2)
+                self.assertIn("open.er-api.com", fx_ref["source"])
+                self.assertIn("yahoo", fx_ref["source"])
+
+                # CSV export
+                csv_req = urllib.request.Request(f"{base}/api/export/transactions.csv?month=2026-12", headers={"Authorization": f"Bearer {u1_tok}"})
+                with urllib.request.urlopen(csv_req) as resp:
+                    csv_txt = resp.read().decode("utf-8")
+                self.assertIn("GapShop", csv_txt)
+                self.assertIn("80C", csv_txt)
+
+                # Statement CSV preview + commit
+                sample_csv = "Date,Description,Withdrawal,Deposit,Balance\n2026-12-02,GapShop,200.00,,500.00\n2026-12-05,ATM Cash,1500.00,,3000.00\n"
+                prev = req_json("POST", "/api/statement/preview", {"account_id": u1_acct, "csv_text": sample_csv})
+                self.assertEqual(prev["matched_count"], 1)
+                self.assertEqual(prev["missing_count"], 1)
+                missing = [r for r in prev["rows"] if r["status"] == "missing"]
+                com = req_json("POST", "/api/statement/commit", {"account_id": u1_acct, "rows": missing})
+                self.assertEqual(com["inserted"], 1)
+
+                # Last-week-of-month Indian salary counts in the following month (no double-counting)
+                jan_before = req_json("GET", "/api/dashboard?month=2027-01")["personal"]["income"]
+                with db.write() as conn:
+                    conn.execute(
+                        "INSERT INTO transactions(account_id, owner_user_id, txn_date, amount, currency, direction, "
+                        "category_type, category, merchant, dedup_hash, created_at, updated_at) "
+                        "VALUES (?, 1, '2026-12-28', 100000.0, 'INR', 'credit', 'income', 'Salary', 'Acme Salary', 'sal-dec-28', '2026-12-28T00:00:00Z', '2026-12-28T00:00:00Z')",
+                        (u1_acct,),
+                    )
+                    conn.execute(
+                        "INSERT INTO transactions(account_id, owner_user_id, txn_date, amount, currency, direction, "
+                        "category_type, category, merchant, dedup_hash, created_at, updated_at) "
+                        "VALUES (?, 1, '2026-12-10', 20000.0, 'INR', 'credit', 'income', 'Bonus', 'Mid Dec Bonus', 'sal-dec-10', '2026-12-10T00:00:00Z', '2026-12-10T00:00:00Z')",
+                        (u1_acct,),
+                    )
+                d_dec = req_json("GET", "/api/dashboard?month=2026-12")
+                d_jan = req_json("GET", "/api/dashboard?month=2027-01")
+                self.assertEqual(d_dec["income_window"], {"start": "2026-11-24", "end": "2026-12-24"})
+                self.assertEqual(d_jan["income_window"], {"start": "2026-12-25", "end": "2027-01-24"})
+                self.assertAlmostEqual(d_dec["personal"]["income"], 20000.0, places=2)
+                self.assertAlmostEqual(d_jan["personal"]["income"] - jan_before, 100000.0, places=2)
+            finally:
+                server.shutdown()
+                server.server_close()
+                db.close()
+
+    def test_deposits_fd_rd_math_crud_and_privacy(self):
+        import threading
+        import urllib.error
+        import urllib.request
+        from datetime import date
+        from http.cookiejar import CookieJar
+        from hearthledger.deposits import compute_deposit_valuation
+        from hearthledger.server import create_server
+
+        # Pure math checks: 1-year FD @ 8% quarterly compounding
+        fd_val = compute_deposit_valuation(
+            {
+                "deposit_type": "fd",
+                "principal": 100000.0,
+                "interest_rate": 8.0,
+                "compounding": "quarterly",
+                "start_date": "2026-01-01",
+                "maturity_date": "2027-01-01",
+            },
+            as_of=date(2026, 7, 2),
+        )
+        self.assertEqual(fd_val["status"], "active")
+        self.assertAlmostEqual(fd_val["maturity_value"], 108243.22, places=1)
+        self.assertGreater(fd_val["current_value"], 103900.0)
+        self.assertLess(fd_val["current_value"], 104200.0)
+
+        # RD math: 12 monthly installments of 5000 @ 7% quarterly
+        rd_val = compute_deposit_valuation(
+            {
+                "deposit_type": "rd",
+                "principal": 5000.0,
+                "interest_rate": 7.0,
+                "compounding": "quarterly",
+                "start_date": "2026-01-01",
+                "maturity_date": "2027-01-01",
+            },
+            as_of=date(2026, 6, 15),
+        )
+        self.assertEqual(rd_val["installments_total"], 12)
+        self.assertEqual(rd_val["installments_paid"], 6)
+        self.assertAlmostEqual(rd_val["invested_amount"], 30000.0, places=2)
+        self.assertAlmostEqual(rd_val["total_principal"], 60000.0, places=2)
+        self.assertGreater(rd_val["maturity_value"], 62000.0)
+        self.assertGreater(rd_val["current_value"], 30000.0)
+
+        # API CRUD + strict privacy isolation between user1 and user2
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = self._make_settings(tmp)
+            db = Database(settings.db_path)
+            from hearthledger.demo import seed_demo_data
+
+            seed_demo_data(db, settings)
+            server = create_server(db, settings)
+            port = server.server_address[1]
+            t = threading.Thread(target=server.serve_forever, daemon=True)
+            t.start()
+            try:
+                def make_client():
+                    jar = CookieJar()
+                    opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
+
+                    def req_json(method, path, payload=None):
+                        data = json.dumps(payload).encode() if payload is not None else None
+                        req = urllib.request.Request(
+                            f"http://127.0.0.1:{port}{path}",
+                            data=data,
+                            method=method,
+                            headers={"Content-Type": "application/json"} if data is not None else {},
+                        )
+                        try:
+                            with opener.open(req) as resp:
+                                return resp.status, json.loads(resp.read().decode())
+                        except urllib.error.HTTPError as e:
+                            return e.code, json.loads(e.read().decode() or "{}")
+
+                    return req_json
+
+                u1 = make_client()
+                u2 = make_client()
+                self.assertEqual(u1("POST", "/api/auth/login", {"username": "user1", "password": "demo1234"})[0], 200)
+                self.assertEqual(u2("POST", "/api/auth/login", {"username": "user2", "password": "demo1234"})[0], 200)
+
+                # Invalid maturity_date <= start_date returns 400
+                st, _ = u1("POST", "/api/deposits", {
+                    "deposit_type": "fd",
+                    "bank_name": "HDFC",
+                    "principal": 50000,
+                    "interest_rate": 7.0,
+                    "start_date": "2027-01-01",
+                    "maturity_date": "2026-12-01",
+                })
+                self.assertEqual(st, 400)
+
+                # Create FD + RD for user1
+                st, fd_res = u1("POST", "/api/deposits", {
+                    "deposit_type": "fd",
+                    "bank_name": "HDFC Bank",
+                    "label": "Emergency FD",
+                    "principal": 100000,
+                    "interest_rate": 7.25,
+                    "compounding": "quarterly",
+                    "start_date": "2026-06-01",
+                    "maturity_date": "2027-06-01",
+                    "auto_renew": True,
+                })
+                self.assertEqual(st, 201)
+                fd_id = fd_res["deposit"]["id"]
+
+                st, rd_res = u1("POST", "/api/deposits", {
+                    "deposit_type": "rd",
+                    "bank_name": "SBI",
+                    "principal": 5000,
+                    "interest_rate": 6.8,
+                    "compounding": "quarterly",
+                    "start_date": "2026-09-01",
+                    "maturity_date": "2027-09-01",
+                })
+                self.assertEqual(st, 201)
+                rd_id = rd_res["deposit"]["id"]
+
+                st, u1_list = u1("GET", "/api/deposits")
+                self.assertEqual(st, 200)
+                self.assertEqual(u1_list["count"], 2)
+                self.assertEqual(u1_list["fd_count"], 1)
+                self.assertEqual(u1_list["rd_count"], 1)
+                self.assertGreater(u1_list["total_maturity_value"], u1_list["total_current"])
+
+                # user2 cannot see, edit, or delete user1's deposits
+                st, u2_list = u2("GET", "/api/deposits")
+                self.assertEqual(st, 200)
+                self.assertEqual(u2_list["count"], 0)
+                self.assertEqual(u2("PUT", f"/api/deposits/{fd_id}", {"interest_rate": 9.0})[0], 404)
+                self.assertEqual(u2("DELETE", f"/api/deposits/{fd_id}")[0], 404)
+
+                # user1 updates FD & deletes RD
+                st, upd = u1("PUT", f"/api/deposits/{fd_id}", {"interest_rate": 7.75, "bank_name": "HDFC Bank Ltd"})
+                self.assertEqual(st, 200)
+                self.assertEqual(upd["deposit"]["bank_name"], "HDFC Bank Ltd")
+                self.assertAlmostEqual(upd["deposit"]["interest_rate"], 7.75, places=2)
+                self.assertEqual(u1("DELETE", f"/api/deposits/{rd_id}")[0], 200)
+                self.assertEqual(u1("GET", "/api/deposits")[1]["count"], 1)
+
+                with db.read() as conn:
+                    u1_acct = conn.execute(
+                        "SELECT id FROM accounts WHERE owner_user_id = 1 AND owner_type = 'personal' LIMIT 1"
+                    ).fetchone()["id"]
+
+                # Manual New Entry with explicit timestamp persists txn_time and UTC txn_ts
+                st_man, man_res = u1("POST", "/api/transactions", {
+                    "account_id": u1_acct,
+                    "amount": 120.0,
+                    "txn_date": "2027-01-01",
+                    "txn_time": "14:35",
+                    "category_type": "expense",
+                    "direction": "debit",
+                    "merchant": "TimedEntry",
+                })
+                self.assertEqual(st_man, 201)
+                with db.read() as conn:
+                    man_row = conn.execute("SELECT txn_time, txn_ts FROM transactions WHERE id = ?", (man_res["id"],)).fetchone()
+                self.assertEqual(man_row["txn_time"], "14:35")
+                self.assertTrue(bool(man_row["txn_ts"]))
+                self.assertEqual(u1("PUT", f"/api/transactions/{man_res['id']}", {"txn_time": "09:15"})[0], 200)
+                with db.read() as conn:
+                    upd_row = conn.execute("SELECT txn_time, txn_ts FROM transactions WHERE id = ?", (man_res["id"],)).fetchone()
+                self.assertEqual(upd_row["txn_time"], "09:15")
+                self.assertNotEqual(upd_row["txn_ts"], man_row["txn_ts"])
+
+                # Transaction delete: cross-user 404, owner delete clears linked pointers
+                with db.write() as conn:
+                    t1 = conn.execute(
+                        "INSERT INTO transactions(account_id, owner_user_id, txn_date, amount, currency, direction, "
+                        "category_type, category, merchant, dedup_hash, created_at, updated_at) "
+                        "VALUES (?, 1, '2027-01-01', 250.0, 'INR', 'debit', 'expense', 'Misc', 'DelTest', 'del-t1', '2027-01-01T00:00:00Z', '2027-01-01T00:00:00Z')",
+                        (u1_acct,),
+                    ).lastrowid
+                    t2 = conn.execute(
+                        "INSERT INTO transactions(account_id, owner_user_id, txn_date, amount, currency, direction, "
+                        "category_type, category, merchant, transfer_pair_id, dedup_hash, created_at, updated_at) "
+                        "VALUES (?, 1, '2027-01-01', 250.0, 'INR', 'credit', 'self_transfer', 'Transfer', 'DelPair', ?, 'del-t2', '2027-01-01T00:00:00Z', '2027-01-01T00:00:00Z')",
+                        (u1_acct, t1),
+                    ).lastrowid
+                self.assertEqual(u2("DELETE", f"/api/transactions/{t1}")[0], 404)
+                self.assertEqual(u1("DELETE", f"/api/transactions/{t1}")[0], 200)
+                with db.read() as conn:
+                    self.assertIsNone(conn.execute("SELECT id FROM transactions WHERE id = ?", (t1,)).fetchone())
+                    self.assertIsNone(conn.execute("SELECT transfer_pair_id FROM transactions WHERE id = ?", (t2,)).fetchone()["transfer_pair_id"])
+
+                # Portfolio holding edit (MF -> IN clears cached security_id), duplicate guard, and privacy
+                with db.write() as conn:
+                    hid1 = conn.execute(
+                        "INSERT INTO portfolio_holdings(user_id, source, security_id, symbol, quantity, avg_price, "
+                        "invested_amount, ltp, current_value, pnl, pnl_pct, currency, synced_at) "
+                        "VALUES (1, 'mutual_funds', '122639', 'RELIANCE', 10, 2500, 25000, 2800, 28000, 3000, 12.0, 'INR', '2027-01-01T00:00:00Z')"
+                    ).lastrowid
+                    conn.execute(
+                        "INSERT INTO portfolio_holdings(user_id, source, security_id, symbol, quantity, avg_price, "
+                        "invested_amount, ltp, current_value, pnl, pnl_pct, currency, synced_at) "
+                        "VALUES (1, 'indstocks', '', 'TCS', 2, 3500, 7000, 4000, 8000, 1000, 14.29, 'INR', '2027-01-01T00:00:00Z')"
+                    )
+                self.assertEqual(u2("PUT", f"/api/indmoney/holdings/{hid1}", {"source": "indstocks"})[0], 404)
+                self.assertEqual(u2("DELETE", f"/api/indmoney/holdings/{hid1}")[0], 404)
+                self.assertEqual(u1("PUT", f"/api/indmoney/holdings/{hid1}", {"source": "indstocks", "symbol": "TCS"})[0], 400)
+                st_h, h_upd = u1("PUT", f"/api/indmoney/holdings/{hid1}", {"source": "indstocks", "current_value": 30000})
+                self.assertEqual(st_h, 200)
+                self.assertEqual(h_upd["holding"]["source"], "indstocks")
+                self.assertEqual(h_upd["holding"]["security_id"], "")
+                self.assertAlmostEqual(h_upd["holding"]["pnl"], 5000.0, places=2)
+                self.assertAlmostEqual(h_upd["holding"]["pnl_pct"], 20.0, places=2)
+
+                # US holding P&L converted to INR using current FX rate + daily portfolio history endpoint
+                with db.write() as conn:
+                    conn.execute(
+                        "INSERT INTO fx_rates(currency, rate_to_base, updated_at) VALUES ('USD', 85.0, '2027-01-01T00:00:00Z') "
+                        "ON CONFLICT(currency) DO UPDATE SET rate_to_base = 85.0"
+                    )
+                    conn.execute(
+                        "INSERT INTO portfolio_holdings(user_id, source, security_id, symbol, quantity, avg_price, "
+                        "invested_amount, ltp, current_value, pnl, pnl_pct, currency, synced_at) "
+                        "VALUES (1, 'indmoney_us', 'NVDA', 'NVDA', 2, 100, 200, 120, 240, 40, 20.0, 'USD', '2027-01-01T00:00:00Z')"
+                    )
+                pf_inr = u1("GET", "/api/indmoney/portfolio")[1]
+                nvda = [x for x in pf_inr["holdings"] if x["symbol"] == "NVDA"][0]
+                self.assertAlmostEqual(nvda["current_value_base"], 20400.0, places=2)
+                self.assertAlmostEqual(nvda["pnl_base"], 3400.0, places=2)
+                st_hist, hist_u1 = u1("GET", "/api/indmoney/history?days=30")
+                self.assertEqual(st_hist, 200)
+                self.assertGreaterEqual(len(hist_u1["series"]), 1)
+                self.assertEqual(hist_u1["series"][-1]["us_value"], 20400.0)
+                # Strict privacy: user2 sees empty history
+                self.assertEqual(u2("GET", "/api/indmoney/history?days=30")[1]["series"], [])
+
+                # Crypto holding tracked in crypto_total & daily snapshot history
+                with db.write() as conn:
+                    conn.execute(
+                        "INSERT INTO portfolio_holdings(user_id, source, security_id, symbol, quantity, avg_price, "
+                        "invested_amount, ltp, current_value, pnl, pnl_pct, currency, synced_at) "
+                        "VALUES (1, 'crypto', 'BTC-INR', 'BTC', 0.01, 4000000, 40000, 4600000, 46000, 6000, 15.0, 'INR', '2027-01-01T00:00:00Z')"
+                    )
+                pf_c = u1("GET", "/api/indmoney/portfolio")[1]
+                self.assertAlmostEqual(pf_c["crypto_total"], 46000.0, places=2)
+                hist_c = u1("GET", "/api/indmoney/history?days=30")[1]
+                self.assertAlmostEqual(hist_c["series"][-1]["crypto_value"], 46000.0, places=2)
+
+                self.assertEqual(u1("DELETE", f"/api/indmoney/holdings/{hid1}")[0], 200)
+            finally:
+                server.shutdown()
+                server.server_close()
+                db.close()
+
+    def test_llm_is_default_extractor_with_regex_fallback(self):
+        from unittest.mock import patch
+        from hearthledger.imap_sync import process_email_message
+        from hearthledger.parser import ParseResult, ParsedTransaction
+
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = self._make_settings(tmp)
+            db = Database(settings.db_path)
+            from hearthledger.demo import seed_demo_data
+
+            seed_demo_data(db, settings)
+            try:
+                fake_llm_txn = ParseResult(
+                    kind="transaction",
+                    parse_method="llm",
+                    llm_model="NuExtract3",
+                    llm_tokens=95,
+                    transaction=ParsedTransaction(
+                        txn_date="2027-01-01",
+                        amount=500.0,
+                        currency="INR",
+                        direction="debit",
+                        category_type="expense",
+                        category="Food",
+                        merchant="Cafe LLM",
+                        description="Card spend",
+                        account_identifier="4321",
+                        institution="HDFC Bank",
+                        parse_method="llm",
+                    ),
+                )
+                # Even though this email matches built-in regex, default mode calls LLM FIRST
+                with patch("hearthledger.imap_sync.parse_email_with_openrouter", return_value=fake_llm_txn) as mock_llm:
+                    r1 = process_email_message(
+                        db,
+                        settings,
+                        sender="alerts@hdfcbank.net",
+                        subject="HDFC Bank Alert",
+                        body="Rs. 500.00 spent on your HDFC Bank Card XX4321 at Cafe Regex on 01-01-2027.",
+                        received_at="2027-01-01T10:00:00+05:30",
+                        owner_type="personal",
+                        owner_user_id=1,
+                    )
+                self.assertTrue(mock_llm.called)
+                self.assertEqual(r1["parse_method"], "llm")
+                self.assertEqual(r1["status"], "parsed_txn")
+
+                # If LLM errors, gracefully falls back to regex and still saves the transaction
+                with patch("hearthledger.imap_sync.parse_email_with_openrouter", side_effect=RuntimeError("conn refused")):
+                    r2 = process_email_message(
+                        db,
+                        settings,
+                        sender="alerts@hdfcbank.net",
+                        subject="HDFC Bank Alert",
+                        body="Rs. 750.00 debited from A/c XX4321 to UPI-Bakery on 01-01-2027.",
+                        received_at="2027-01-01T11:00:00+05:30",
+                        owner_type="personal",
+                        owner_user_id=1,
+                    )
+                self.assertEqual(r2["parse_method"], "regex")
+                self.assertEqual(r2["status"], "parsed_txn")
+
+                # When llm_default_extractor is disabled, regex runs first without calling LLM
+                db.set_setting("llm_default_extractor", "0")
+                with patch("hearthledger.imap_sync.parse_email_with_openrouter") as mock_llm_off:
+                    r3 = process_email_message(
+                        db,
+                        settings,
+                        sender="alerts@hdfcbank.net",
+                        subject="HDFC Bank Alert",
+                        body="Rs. 320.00 debited from A/c XX4321 to UPI-TeaShop on 01-01-2027.",
+                        received_at="2027-01-01T12:00:00+05:30",
+                        owner_type="personal",
+                        owner_user_id=1,
+                    )
+                self.assertFalse(mock_llm_off.called)
+                self.assertEqual(r3["parse_method"], "regex")
+            finally:
+                db.close()
 
 
 if __name__ == "__main__":

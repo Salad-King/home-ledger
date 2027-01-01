@@ -51,3 +51,11 @@ The web UI SHALL load **Overview** as the default active tab (`tab: "overview"`)
 - **WHEN** initial bootstrap finishes
 - **THEN** the **Overview** tab is active by default without an embedded map widget
 - **AND** the dedicated **Map** page sits as the last tab with a **Full Screen** toggle
+
+### Requirement: Monthly Grouping and Collapsed Past Months
+The **Splits** tab SHALL group split rows by `YYYY-MM` month. Current and future months SHALL render expanded by default, while completed past months (`< current real month`) SHALL auto-collapse inside a `<details>` block with a monthly summary header (settled/open count, net delta, and volume).
+
+#### Scenario: Past month auto-collapses with summary
+- **GIVEN** splits exist in both `2026-12` and `2027-01` when the current month is `2027-01`
+- **WHEN** the user opens **Splits**
+- **THEN** `2027-01` is expanded and `2026-12` is collapsed showing its summary header

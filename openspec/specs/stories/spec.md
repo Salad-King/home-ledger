@@ -36,3 +36,11 @@ The UI modal for linking a transaction to a story SHALL provide a live debounced
 - **GIVEN** a user opens **Link Transaction to Story**
 - **WHEN** the user types `75000`
 - **THEN** only matching transactions are displayed for selection
+
+### Requirement: Monthly Grouping and Collapsed Past Months
+The **Stories** tab SHALL group stories by month, keeping current and future months expanded while auto-collapsing completed past months (`< current real month`) inside `<details>` blocks with a monthly summary header.
+
+#### Scenario: Completed month stories auto-collapse
+- **GIVEN** stories exist in a completed past month and the current month
+- **WHEN** the user opens **Stories**
+- **THEN** the past month group starts collapsed with its summary header while the current month group stays expanded

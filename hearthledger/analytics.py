@@ -1,9 +1,28 @@
 from __future__ import annotations
 
-from datetime import date, datetime
+import calendar
+from datetime import date, datetime, timedelta
 from typing import Any
 
 from .db import Database
+
+INCOME_SHIFT_DAYS = 7
+
+
+def income_date_window(ym: str, shift_days: int = INCOME_SHIFT_DAYS) -> tuple[str, str]:
+    """Return inclusive (start_iso, end_iso) for income assigned to month `ym`.
+
+    Indian payroll typically credits salary in the last week of the previous
+    month, so the last `shift_days` (default 7) of `M-1` count toward `M`, and
+    the last `shift_days` of `M` roll forward to `M+1` (zero gaps, zero overlaps).
+    """
+    y, m = int(ym[:4]), int(ym[5:7])
+    prev_y, prev_m = (y - 1, 12) if m == 1 else (y, m - 1)
+    prev_last = date(prev_y, prev_m, calendar.monthrange(prev_y, prev_m)[1])
+    cur_last = date(y, m, calendar.monthrange(y, m)[1])
+    start = prev_last - timedelta(days=shift_days - 1)
+    end = cur_last - timedelta(days=shift_days)
+    return start.isoformat(), end.isoformat()
 
 
 def current_month() -> str:
@@ -22,6 +41,7 @@ def get_dashboard_summary(db: Database, user_id: int, month: str | None = None) 
     """
     ym = month or current_month()
     month_like = f"{ym}%"
+    inc_start, inc_end = income_date_window(ym)
 
     with db.read() as conn:
         users = {
@@ -62,7 +82,6 @@ def get_dashboard_summary(db: Database, user_id: int, month: str | None = None) 
                 SELECT
                     COALESCE(SUM(CASE WHEN category_type = 'expense' AND direction = 'debit' THEN amount ELSE 0 END), 0) AS spends,
                     COALESCE(SUM(CASE WHEN category_type = 'investment' AND direction = 'debit' THEN amount ELSE 0 END), 0) AS investments,
-                    COALESCE(SUM(CASE WHEN category_type = 'income' AND direction = 'credit' THEN amount ELSE 0 END), 0) AS income,
                     COALESCE(SUM(CASE WHEN category_type = 'bill_payment' AND direction = 'debit' THEN amount ELSE 0 END), 0) AS bill_payments,
                     COALESCE(SUM(CASE WHEN category_type = 'self_transfer' AND direction = 'debit' THEN amount ELSE 0 END), 0) AS transfers_out,
                     COALESCE(SUM(CASE WHEN is_shared = 1 AND category_type = 'expense' AND direction = 'debit'
@@ -73,6 +92,17 @@ def get_dashboard_summary(db: Database, user_id: int, month: str | None = None) 
                 """,
                 (acct["id"], month_like),
             ).fetchone()
+            acct_income = float(
+                conn.execute(
+                    f"""
+                    SELECT COALESCE(SUM(amount), 0) AS inc
+                    FROM transactions
+                    WHERE account_id = ? AND category_type = 'income' AND direction = 'credit'
+                      AND txn_date >= ? AND txn_date <= ?{excl_clause}
+                    """,
+                    (acct["id"], inc_start, inc_end),
+                ).fetchone()["inc"]
+            )
             last_payment_date = None
             days_since_payment = None
             payment_health = "none"
@@ -149,7 +179,7 @@ def get_dashboard_summary(db: Database, user_id: int, month: str | None = None) 
                     "balance_updated_at": acct["balance_updated_at"] or "",
                     "spends": round(float(agg["spends"]), 2),
                     "investments": round(float(agg["investments"]), 2),
-                    "income": round(float(agg["income"]), 2),
+                    "income": round(acct_income, 2),
                     "bill_payments": round(float(agg["bill_payments"]), 2),
                     "transfers_out": round(float(agg["transfers_out"]), 2),
                     "shared_home_spend": round(float(agg["shared_home_spend"]), 2),
@@ -169,8 +199,9 @@ def get_dashboard_summary(db: Database, user_id: int, month: str | None = None) 
             f"""
             SELECT
                 COALESCE(SUM(CASE WHEN t.category_type = 'expense' AND t.direction = 'debit' THEN t.amount ELSE 0 END), 0) AS spends,
+                COALESCE(SUM(CASE WHEN t.category_type = 'refunded' AND t.direction = 'credit' THEN t.amount ELSE 0 END), 0) AS refunds,
+                COALESCE(SUM(CASE WHEN t.category_type = 'credit' AND t.direction = 'credit' THEN t.amount ELSE 0 END), 0) AS other_credits,
                 COALESCE(SUM(CASE WHEN t.category_type = 'investment' AND t.direction = 'debit' THEN t.amount ELSE 0 END), 0) AS investments,
-                COALESCE(SUM(CASE WHEN t.category_type = 'income' AND t.direction = 'credit' THEN t.amount ELSE 0 END), 0) AS income,
                 COALESCE(SUM(CASE WHEN t.is_shared = 1 AND t.category_type IN ('expense', 'bill_payment') AND t.direction = 'debit'
                     THEN COALESCE(t.home_share_amount, t.amount * (t.home_share_pct / 100.0)) ELSE 0 END), 0) AS shared_to_home
             FROM transactions t
@@ -179,6 +210,19 @@ def get_dashboard_summary(db: Database, user_id: int, month: str | None = None) 
             """,
             (user_id, month_like),
         ).fetchone()
+        personal_income_val = float(
+            conn.execute(
+                f"""
+                SELECT COALESCE(SUM(t.amount), 0) AS inc
+                FROM transactions t
+                JOIN accounts a ON a.id = t.account_id
+                WHERE a.owner_type = 'personal' AND a.owner_user_id = ?
+                  AND t.category_type = 'income' AND t.direction = 'credit'
+                  AND t.txn_date >= ? AND t.txn_date <= ?{t_excl}
+                """,
+                (user_id, inc_start, inc_end),
+            ).fetchone()["inc"]
+        )
 
         # Home / Shared totals (ALL joint account spends + ANY personal txn marked is_shared = 1)
         shared_txns = conn.execute(
@@ -346,16 +390,45 @@ def get_dashboard_summary(db: Database, user_id: int, month: str | None = None) 
             for k, v in sorted(category_totals.items(), key=lambda kv: kv[1], reverse=True)
         ]
 
+        home_refunds = float(
+            conn.execute(
+                f"""
+                SELECT COALESCE(SUM(t.amount), 0) AS ref
+                FROM transactions t JOIN accounts a ON a.id = t.account_id
+                WHERE (a.owner_type = 'joint' OR t.is_shared = 1)
+                  AND t.category_type = 'refunded' AND t.direction = 'credit'
+                  AND t.txn_date LIKE ?{t_excl}
+                """,
+                (month_like,),
+            ).fetchone()["ref"]
+        )
+        p_spends = float(personal_agg["spends"])
+        p_refunds = float(personal_agg["refunds"])
+        p_other_cred = float(personal_agg["other_credits"])
+        p_inv = float(personal_agg["investments"])
+        p_inc = personal_income_val
+        p_net_spend = max(0.0, p_spends - p_refunds)
+        p_savings = p_inc - p_net_spend - p_inv
+        p_savings_rate = round((p_savings / p_inc) * 100.0, 1) if p_inc > 0 else 0.0
+
         return {
             "month": ym,
+            "income_window": {"start": inc_start, "end": inc_end},
             "personal": {
-                "spends": round(float(personal_agg["spends"]), 2),
-                "investments": round(float(personal_agg["investments"]), 2),
-                "income": round(float(personal_agg["income"]), 2),
+                "spends": round(p_spends, 2),
+                "refunds": round(p_refunds, 2),
+                "other_credits": round(p_other_cred, 2),
+                "net_spend": round(p_net_spend, 2),
+                "investments": round(p_inv, 2),
+                "income": round(p_inc, 2),
+                "savings": round(p_savings, 2),
+                "savings_rate_pct": p_savings_rate,
                 "shared_to_home": round(float(personal_agg["shared_to_home"]), 2),
             },
             "home": {
                 "total_expenses": round(total_home_expenses, 2),
+                "refunds": round(home_refunds, 2),
+                "net_expenses": round(max(0.0, total_home_expenses - home_refunds), 2),
                 "joint_spend": round(joint_spend, 2),
                 "personal_covered": round(total_personal_covered, 2),
                 "joint_investments": round(joint_investments, 2),
@@ -384,6 +457,7 @@ def get_dashboard_breakdown(
     """Return the exact individual transactions/bills that sum to a Dashboard stat card."""
     ym = month or current_month()
     month_like = f"{ym}%"
+    inc_start, inc_end = income_date_window(ym)
     key = (metric or "").strip().lower()
     if key not in ("home", "personal_spends", "investments", "bills"):
         raise ValueError(f"Unsupported metric: {metric}")

@@ -35,7 +35,7 @@ CRITICAL RULE FOR "bill":
 - If the email only mentions a minimum due and no total due, return {"kind": "skip", "reason": "missing_total_due"}.
 
 CRITICAL RULE FOR TRANSFERS & DIRECTION:
-- If money is moving between the user's own accounts, to/from a joint account, or between family/household members, ALWAYS set "category_type": "self_transfer" and "category": "Transfer" (NEVER "expense" or "income").
+- If money is moving explicitly between the user's own accounts (e.g. says "own account" or "self transfer"), set "category_type": "self_transfer" and "category": "Transfer". Do NOT mark UPI/P2A, IMPS, NEFT, or transfers to another person/name as "self_transfer" — use "expense" (debit) or "credit" (credit) unless the email explicitly states it is your own account.
 - If an email says "funds transfer request ... from Account ... credited to the beneficiary account", money LEFT your account -> "direction": "debit", "category_type": "expense" (NOT "credit" and NOT "self_transfer" unless explicitly to your own account).
 - If Processing context provides a Previous balance AND the email contains an available balance:
   * available_balance < previous_balance => MUST be "direction": "debit".
@@ -78,7 +78,10 @@ JSON schema:
 
 NUEXTRACT_SYSTEM_PROMPT = (
     "You are NuExtract, an information extraction tool created by NuMind. "
-    "For financial emails: use category_type \"income\" ONLY for salary, payroll, dividend, or interest; "
+    "For financial emails: "
+    "use category_type \"expense\" (category \"General\") for debits including UPI/P2M, UPI/P2A, IMPS, or NEFT transfers to another person or merchant; "
+    "use \"self_transfer\" ONLY if the email explicitly says transfer to your own account/self; "
+    "use \"income\" ONLY for salary, payroll, dividend, or interest; "
     "use \"credit\" or \"refunded\" for refunds, reversals, reimbursements, or generic credits."
 )
 
@@ -428,7 +431,7 @@ Rules:
 - For "bill": ALWAYS capture TOTAL amount due in "total_amount_due" — NEVER minimum due!
 
 CRITICAL RULE FOR TRANSFERS:
-- If money is moving between the user's own accounts, to/from a joint account, or between family/household members, ALWAYS set "category_type": "self_transfer" and "category": "Transfer" (NEVER "expense" or "income").
+- If money is moving explicitly between the user's own accounts (e.g. says "own account" or "self transfer"), set "category_type": "self_transfer" and "category": "Transfer". Do NOT mark UPI/P2A, IMPS, NEFT, or transfers to another person/name as "self_transfer" — use "expense" (debit) or "credit" (credit) unless the email explicitly states it is your own account.
 - If an email says "funds transfer request ... from Account ... credited to the beneficiary account", money LEFT your account -> "direction": "debit", "category_type": "expense" (NOT "credit", NOT "self_transfer" unless explicitly between own accounts).
 - Follow any reference few-shot example(s) and Processing context (Previous balance vs available balance) provided.
 

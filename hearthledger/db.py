@@ -339,6 +339,118 @@ CREATE TABLE IF NOT EXISTS llm_examples (
 );
 
 CREATE INDEX IF NOT EXISTS idx_llm_examples_sender ON llm_examples(sender_email);
+
+CREATE TABLE IF NOT EXISTS merchant_rules (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    pattern TEXT NOT NULL,
+    category TEXT DEFAULT '',
+    category_type TEXT DEFAULT '',
+    is_shared INTEGER,
+    owner_user_id INTEGER,
+    hits INTEGER NOT NULL DEFAULT 0,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY (owner_user_id) REFERENCES users(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS budgets (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    owner_user_id INTEGER,
+    scope TEXT NOT NULL DEFAULT 'home',
+    category TEXT NOT NULL,
+    monthly_limit REAL NOT NULL,
+    currency TEXT NOT NULL DEFAULT 'INR',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE(scope, owner_user_id, category),
+    FOREIGN KEY (owner_user_id) REFERENCES users(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS account_snapshots (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    account_id INTEGER NOT NULL,
+    month TEXT NOT NULL,
+    balance REAL NOT NULL,
+    currency TEXT NOT NULL DEFAULT 'INR',
+    source TEXT NOT NULL DEFAULT 'auto',
+    updated_at TEXT NOT NULL,
+    UNIQUE(account_id, month),
+    FOREIGN KEY (account_id) REFERENCES accounts(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS fx_rates (
+    currency TEXT PRIMARY KEY,
+    rate_to_base REAL NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS budget_alerts_sent (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    budget_id INTEGER NOT NULL,
+    user_id INTEGER NOT NULL,
+    month TEXT NOT NULL,
+    threshold INTEGER NOT NULL,
+    sent_at TEXT NOT NULL,
+    UNIQUE(budget_id, user_id, month, threshold),
+    FOREIGN KEY (budget_id) REFERENCES budgets(id) ON DELETE CASCADE,
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS portfolio_holdings (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL,
+    source TEXT NOT NULL DEFAULT 'indstocks',
+    security_id TEXT DEFAULT '',
+    symbol TEXT NOT NULL,
+    isin TEXT DEFAULT '',
+    quantity REAL NOT NULL DEFAULT 0,
+    avg_price REAL NOT NULL DEFAULT 0,
+    invested_amount REAL NOT NULL DEFAULT 0,
+    ltp REAL,
+    current_value REAL NOT NULL DEFAULT 0,
+    pnl REAL NOT NULL DEFAULT 0,
+    pnl_pct REAL NOT NULL DEFAULT 0,
+    currency TEXT NOT NULL DEFAULT 'INR',
+    synced_at TEXT NOT NULL,
+    UNIQUE(user_id, source, symbol),
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS deposits (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL,
+    deposit_type TEXT NOT NULL,
+    bank_name TEXT NOT NULL,
+    label TEXT DEFAULT '',
+    principal REAL NOT NULL,
+    interest_rate REAL NOT NULL DEFAULT 0,
+    compounding TEXT NOT NULL DEFAULT 'quarterly',
+    start_date TEXT NOT NULL,
+    maturity_date TEXT NOT NULL,
+    currency TEXT NOT NULL DEFAULT 'INR',
+    auto_renew INTEGER NOT NULL DEFAULT 0,
+    notes TEXT DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS portfolio_daily_snapshots (
+    user_id INTEGER NOT NULL,
+    snap_date TEXT NOT NULL,
+    in_value_base REAL NOT NULL DEFAULT 0,
+    us_value_base REAL NOT NULL DEFAULT 0,
+    mf_value_base REAL NOT NULL DEFAULT 0,
+    crypto_value_base REAL NOT NULL DEFAULT 0,
+    total_invested_base REAL NOT NULL DEFAULT 0,
+    total_value_base REAL NOT NULL DEFAULT 0,
+    total_pnl_base REAL NOT NULL DEFAULT 0,
+    currency TEXT NOT NULL DEFAULT 'INR',
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (user_id, snap_date),
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+);
 """
 
 
@@ -407,6 +519,7 @@ class Database:
             self._ensure_column(conn, "transactions", "available_balance", "REAL")
             self._ensure_column(conn, "transactions", "txn_ts", "TEXT DEFAULT ''")
             self._ensure_column(conn, "transactions", "balance_delta", "REAL")
+            self._ensure_column(conn, "transactions", "tags", "TEXT DEFAULT ''")
             self._ensure_column(conn, "splits", "is_settled", "INTEGER NOT NULL DEFAULT 0")
             self._ensure_column(conn, "splits", "settled_at", "TEXT")
             self._ensure_column(conn, "accounts", "current_balance", "REAL")
@@ -418,6 +531,7 @@ class Database:
             self._ensure_column(conn, "email_logs", "example_matched_id", "INTEGER")
             self._ensure_column(conn, "email_logs", "linked_txn_id", "INTEGER")
             self._ensure_column(conn, "email_logs", "linked_bill_id", "INTEGER")
+            self._ensure_column(conn, "portfolio_daily_snapshots", "crypto_value_base", "REAL NOT NULL DEFAULT 0")
             conn.execute(
                 "UPDATE transactions SET merchant = 'Merchant NA' WHERE LOWER(TRIM(merchant)) IN ('unknown', 'unkown')"
             )
