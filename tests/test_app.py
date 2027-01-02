@@ -3717,18 +3717,23 @@ class GamificationTests(unittest.TestCase):
         from hearthledger.gamification import compute_level
 
         cases = [
-            (0, 1, "Ledger Rookie"),
-            (100, 2, "Pulse Starter"),
-            (400, 3, "Smart Saver"),
-            (1600, 5, "Budget Tactician"),
-            (8100, 10, "Wealth Architect"),
-            (19600, 15, "Household CFO"),
+            (0, 1, "Ledger Rookie", 0, 100, 0.0),
+            (50, 1, "Ledger Rookie", 0, 100, 50.0),
+            (100, 2, "Pulse Starter", 100, 400, 0.0),
+            (250, 2, "Pulse Starter", 100, 400, 50.0),
+            (400, 3, "Smart Saver", 400, 900, 0.0),
+            (1600, 5, "Budget Tactician", 1600, 2500, 0.0),
+            (8100, 10, "Wealth Architect", 8100, 10000, 0.0),
+            (19600, 15, "Household CFO", 19600, 22500, 0.0),
         ]
-        for xp, expected_level, expected_title in cases:
+        for xp, expected_level, expected_title, floor_xp, next_xp, pct in cases:
             info = compute_level(xp)
             self.assertEqual(info["level"], expected_level, f"xp={xp}")
             self.assertEqual(info["title"], expected_title, f"xp={xp}")
             self.assertEqual(info["total_xp"], xp)
+            self.assertEqual(info["level_floor_xp"], floor_xp, f"xp={xp}")
+            self.assertEqual(info["next_level_xp"], next_xp, f"xp={xp}")
+            self.assertEqual(info["progress_pct"], pct, f"xp={xp}")
 
     def test_checkin_idempotent_streak_and_reset(self):
         from hearthledger.gamification import claim_daily_checkin
@@ -3802,6 +3807,14 @@ class GamificationTests(unittest.TestCase):
                             (joint_id, u1_id),
                         ).lastrowid
                     )
+
+                # Missing/deleted bill_id fails closed (0 XP, streak unchanged)
+                d_missing = record_action(
+                    db, u1_id, "bill_paid", entity_id=999999,
+                    bill_due_date="2027-01-10", paid_date="2027-01-08", today=date(2027, 1, 8),
+                )
+                self.assertEqual(d_missing["xp_gained"], 0)
+                self.assertEqual(get_gamification_snapshot(db, u1_id, today=date(2027, 1, 8))["streaks"]["ontime_bills"], 0)
 
                 # Partial bill must not award XP or increment streak
                 dp = record_action(
@@ -3931,6 +3944,13 @@ class GamificationTests(unittest.TestCase):
 
                 # Delete and recreate same metric in same month -> no duplicate 75 XP
                 self.assertTrue(delete_home_challenge(db, int(c1["id"])))
+                # Non-finite target_value (NaN / Inf) must raise ValueError
+                for bad_val in (float("nan"), float("inf"), float("-inf")):
+                    with self.assertRaises(ValueError):
+                        upsert_home_challenge(
+                            db, u1_id,
+                            {"month": "2027-01", "title": "Bad Target", "metric": "shared_bills_paid", "target_value": bad_val},
+                        )
                 upsert_home_challenge(
                     db, u1_id,
                     {"month": "2027-01", "title": "Pay 1 Shared Bill Again", "metric": "shared_bills_paid", "target_value": 1},

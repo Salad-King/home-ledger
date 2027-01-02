@@ -399,7 +399,7 @@ def record_action(
             if entity_id is None:
                 return _empty_delta()
             bill_row = conn.execute("SELECT status, due_date FROM bills WHERE id = ?", (int(entity_id),)).fetchone()
-            if bill_row is not None and bill_row["status"] != "paid":
+            if bill_row is None or bill_row["status"] != "paid":
                 return _empty_delta()
             effective_due = (bill_due_date or (bill_row["due_date"] if bill_row else "") or "").strip()[:10]
             effective_paid = (paid_date or d_iso).strip()[:10]
@@ -457,6 +457,9 @@ def record_action(
 
         elif act == "split_settled":
             if entity_id is None:
+                return _empty_delta()
+            split_row = conn.execute("SELECT is_settled FROM splits WHERE id = ?", (int(entity_id),)).fetchone()
+            if split_row is None or int(split_row["is_settled"] or 0) != 1:
                 return _empty_delta()
             ev = _award_event(
                 conn,
@@ -621,8 +624,8 @@ def upsert_home_challenge(db: Database, user_id: int, payload: dict[str, Any]) -
         target_value = float(payload.get("target_value"))
     except (TypeError, ValueError) as exc:
         raise ValueError("target_value must be a positive number") from exc
-    if target_value <= 0:
-        raise ValueError("target_value must be greater than zero")
+    if not math.isfinite(target_value) or target_value <= 0:
+        raise ValueError("target_value must be a finite number greater than zero")
 
     now = utc_now()
     challenge_id = payload.get("id")
