@@ -777,6 +777,462 @@ function handleGamificationDelta(delta, originEl = null) {
   }
 }
 
+/* ==========================================================================
+   Gamification UI — Pulse Stage, Shared Home Challenges & Trophy Drawer
+   ========================================================================== */
+const MOMENTUM_RING_CIRC = 2 * Math.PI * 36;
+const CHALLENGE_METRIC_LABELS = {
+  home_spend_cap: "Home Spend Cap",
+  shared_bills_paid: "Shared Bills Paid",
+  shared_txn_target: "Shared Transactions",
+};
+const CHALLENGE_STATUS_META = {
+  on_track: { label: "On track", pill: "pill-shared", bar: "" },
+  over: { label: "Over cap", pill: "pill-danger", bar: "is-over" },
+  in_progress: { label: "In progress", pill: "pill-inv", bar: "" },
+  completed: { label: "Completed", pill: "pill-gold", bar: "is-done" },
+  missed: { label: "Missed", pill: "pill-private", bar: "is-warn" },
+};
+let _trophyReturnFocusEl = null;
+let _challengeReturnFocusEl = null;
+let _loadGamiSeq = 0;
+
+function questIconName(key) {
+  const map = {
+    daily_pulse: "pulse",
+    clear_review: "inbox",
+    bill_crusher: "bill",
+    balance_check: "wallet",
+    budget_guardian: "shield",
+    split_settler: "split",
+  };
+  return map[key] || "spark";
+}
+
+function formatGamiEventTime(iso) {
+  if (!iso) return "";
+  try {
+    const dt = new Date(iso);
+    if (Number.isNaN(dt.getTime())) return String(iso).slice(0, 10);
+    return dt.toLocaleDateString("en-IN", { day: "numeric", month: "short" });
+  } catch {
+    return String(iso).slice(0, 10);
+  }
+}
+
+function setRingOffset(el, progressPct) {
+  if (!el) return;
+  const pct = Math.max(0, Math.min(100, Number(progressPct || 0)));
+  el.setAttribute("stroke-dasharray", MOMENTUM_RING_CIRC.toFixed(2));
+  el.setAttribute("stroke-dashoffset", (MOMENTUM_RING_CIRC * (1 - pct / 100)).toFixed(2));
+}
+
+function renderQuestRowHtml(q) {
+  const isDone = !!q.completed;
+  const isOver = q.status === "over";
+  const xpText = isDone ? "Done" : `+${Number(q.xp || 0)} XP`;
+  const icon = isDone ? iconSvg("check") : iconSvg(questIconName(q.key));
+  const actionTab = esc(q.action_tab || "overview");
+  const titleText = esc(q.title || "Quest");
+  const descText = esc(q.description || "");
+  return `<button type="button" class="quest-row${isDone ? " is-done" : ""}" data-quest-tab="${actionTab}" data-quest-key="${esc(q.key || "")}">
+    <span class="quest-icon">${icon}</span>
+    <span class="quest-body">
+      <div class="quest-title">${titleText}</div>
+      <div class="quest-meta">${isOver ? `<span style="color:var(--danger);font-weight:700">Alert:</span> ` : ""}${descText}</div>
+    </span>
+    <span class="quest-xp">${esc(xpText)}</span>
+  </button>`;
+}
+
+function bindQuestRowClicks(container) {
+  if (!container) return;
+  $$(".quest-row[data-quest-tab]", container).forEach((btn) => {
+    btn.onclick = () => {
+      const targetTab = btn.dataset.questTab || "overview";
+      if (btn.dataset.questKey === "daily_pulse") {
+        const claimBtn = $("#btn-claim-pulse");
+        if (claimBtn && !claimBtn.disabled) {
+          closeTrophyDrawer();
+          if (state.tab !== "overview") {
+            loadTab("overview").then(() => {
+              const b = $("#btn-claim-pulse");
+              if (b && !b.disabled) b.focus();
+            });
+          } else {
+            claimBtn.focus();
+          }
+          return;
+        }
+      }
+      closeTrophyDrawer();
+      if (targetTab !== state.tab) {
+        loadTab(targetTab);
+      } else if (btn.dataset.questKey === "budget_guardian") {
+        const bc = $("#budgets-card");
+        if (bc && typeof bc.scrollIntoView === "function") {
+          bc.scrollIntoView({ behavior: isReducedMotion() ? "auto" : "smooth", block: "start" });
+        }
+      }
+    };
+  });
+}
+
+function renderPulseMomentum(data) {
+  if (!data || !data.level) return;
+  const lvl = data.level;
+  const streaks = data.streaks || {};
+  const checkinStreak = Number(streaks.checkin ?? data.state?.checkin_streak ?? 0);
+  const lastCheckin = String(data.state?.last_checkin_date || "");
+  const todayIso = String(data.today || "");
+  const claimedToday = !!(todayIso && lastCheckin === todayIso);
+
+  setRingOffset($("#momentum-ring"), lvl.progress_pct);
+  const numEl = $("#momentum-level-num");
+  const titleEl = $("#momentum-level-title");
+  const xpEl = $("#momentum-xp-text");
+  const streakChip = $("#momentum-streak-chip");
+  if (numEl) numEl.textContent = String(lvl.level || 1);
+  if (titleEl) titleEl.textContent = String(lvl.title || "Ledger Rookie");
+  if (xpEl) {
+    xpEl.textContent = `${Number(lvl.total_xp || 0).toLocaleString("en-IN")} / ${Number(lvl.next_level_xp || 100).toLocaleString("en-IN")} XP`;
+  }
+  if (streakChip) {
+    streakChip.innerHTML = `${iconSvg("flame")}<span>${esc(`${checkinStreak}d streak`)}</span>`;
+  }
+
+  const claimBtn = $("#btn-claim-pulse");
+  if (claimBtn) {
+    if (claimedToday) {
+      claimBtn.disabled = true;
+      claimBtn.classList.add("is-claimed");
+      claimBtn.classList.remove("btn-magnetic");
+      claimBtn.style.transform = "";
+      claimBtn.innerHTML = `${iconSvg("checkCircle")}<span>Claimed today</span>`;
+    } else {
+      claimBtn.disabled = false;
+      claimBtn.classList.remove("is-claimed");
+      claimBtn.classList.add("btn-magnetic");
+      claimBtn.innerHTML = `${iconSvg("pulse")}<span>Claim Daily Pulse (+10 XP)</span>`;
+    }
+  }
+
+  const questBox = $("#momentum-quests");
+  if (questBox) {
+    const allQuests = Array.isArray(data.quests) ? data.quests : [];
+    const activeFirst = [
+      ...allQuests.filter((q) => !q.completed),
+      ...allQuests.filter((q) => q.completed),
+    ].slice(0, 3);
+    questBox.innerHTML = activeFirst.length
+      ? activeFirst.map(renderQuestRowHtml).join("")
+      : `<div class="muted small center" style="padding:8px 0">All caught up for now.</div>`;
+    bindQuestRowClicks(questBox);
+  }
+  initMagneticButtons();
+}
+
+function renderHomeChallenges(data) {
+  const box = $("#home-challenges-list");
+  if (!box) return;
+  const challenges = Array.isArray(data?.challenges) ? data.challenges : [];
+  if (!challenges.length) {
+    box.innerHTML = `<div class="challenge-empty">
+      <span>No shared Home challenge for <strong>${esc(formatMonthLabel(state.month))}</strong> yet. Set a co-op spend cap, bills goal, or shared transaction target.</span>
+      <button type="button" class="btn btn-ghost btn-sm" id="btn-empty-add-challenge">${iconSvg("plus")}<span>Create Goal</span></button>
+    </div>`;
+    const emptyBtn = $("#btn-empty-add-challenge");
+    if (emptyBtn) emptyBtn.onclick = () => openChallengeModal(null, emptyBtn);
+    return;
+  }
+
+  box.innerHTML = challenges
+    .map((ch) => {
+      const metric = String(ch.metric || "home_spend_cap");
+      const metricLabel = CHALLENGE_METRIC_LABELS[metric] || metric;
+      const stMeta = CHALLENGE_STATUS_META[ch.status] || CHALLENGE_STATUS_META.in_progress;
+      const pct = Math.max(0, Math.min(100, Number(ch.progress_pct || 0)));
+      const curDisp = metric === "home_spend_cap" ? money(ch.current_value) : String(Math.round(Number(ch.current_value || 0)));
+      const tgtDisp = metric === "home_spend_cap" ? money(ch.target_value) : String(Math.round(Number(ch.target_value || 0)));
+      const barCls = stMeta.bar || (metric === "home_spend_cap" && pct >= 85 ? "is-warn" : "");
+      return `<div class="challenge-item">
+        <div class="challenge-head">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0">
+            <span class="challenge-title">${esc(ch.title || "Home Challenge")}</span>
+            <span class="pill ${stMeta.pill}">${esc(stMeta.label)}</span>
+          </div>
+          <div style="display:flex;align-items:center;gap:8px">
+            <span class="challenge-metrics">${esc(curDisp)} / ${esc(tgtDisp)}</span>
+            <button type="button" class="btn btn-ghost btn-sm" data-edit-challenge="${esc(ch.id)}" aria-label="Edit ${esc(ch.title || "challenge")}">${iconSvg("edit")}<span>Edit</span></button>
+          </div>
+        </div>
+        <div class="challenge-bar">
+          <div class="challenge-bar-fill ${barCls}" style="width:${pct.toFixed(1)}%"></div>
+        </div>
+        <div class="challenge-foot">
+          <span>${esc(metricLabel)} · ${esc(ch.month || state.month)}</span>
+          <span>+${Number(ch.reward_xp || 75)} XP each</span>
+        </div>
+      </div>`;
+    })
+    .join("");
+
+  $$("[data-edit-challenge]", box).forEach((btn) => {
+    btn.onclick = () => {
+      const found = challenges.find((c) => String(c.id) === String(btn.dataset.editChallenge));
+      if (found) openChallengeModal(found, btn);
+    };
+  });
+}
+
+function renderTrophyDrawer(data) {
+  if (!data || !data.level) return;
+  const lvl = data.level;
+  const streaks = data.streaks || {};
+  const badges = Array.isArray(data.badges) ? data.badges : [];
+  const events = Array.isArray(data.recent_events) ? data.recent_events : [];
+  const quests = Array.isArray(data.quests) ? data.quests : [];
+  const prefs = data.preferences || { motion_mode: "full", sound_enabled: false };
+
+  setRingOffset($("#trophy-ring"), lvl.progress_pct);
+  const tLvl = $("#trophy-level-num");
+  const tTitle = $("#trophy-level-title");
+  const tXp = $("#trophy-xp-text");
+  const tFill = $("#trophy-xp-fill");
+  const tNext = $("#trophy-next-level");
+  if (tLvl) tLvl.textContent = String(lvl.level || 1);
+  if (tTitle) tTitle.textContent = String(lvl.title || "Ledger Rookie");
+  if (tXp) {
+    tXp.textContent = `${Number(lvl.total_xp || 0).toLocaleString("en-IN")} / ${Number(lvl.next_level_xp || 100).toLocaleString("en-IN")} XP`;
+  }
+  if (tFill) tFill.style.width = `${Math.max(0, Math.min(100, Number(lvl.progress_pct || 0)))}%`;
+  if (tNext) {
+    const rem = Math.max(0, Number(lvl.next_level_xp || 100) - Number(lvl.total_xp || 0));
+    tNext.textContent = `${rem.toLocaleString("en-IN")} XP to Level ${Number(lvl.level || 1) + 1}`;
+  }
+
+  const streakGrid = $("#trophy-streaks-grid");
+  if (streakGrid) {
+    const cards = [
+      { label: "Check-In Streak", val: `${Number(streaks.checkin || 0)}d`, sub: `Best ${Number(streaks.longest_checkin || 0)}d` },
+      { label: "Review Zero Streak", val: `${Number(streaks.review_zero || 0)}d`, sub: "Consecutive zero days" },
+      { label: "On-Time Bills", val: `${Number(streaks.ontime_bills || 0)}`, sub: `Best ${Number(streaks.longest_bills || 0)}` },
+      { label: "Under-Budget Months", val: `${Number(streaks.under_budget || 0)}`, sub: `Best ${Number(streaks.longest_under_budget || 0)}` },
+    ];
+    streakGrid.innerHTML = cards
+      .map(
+        (c) => `<div class="trophy-streak-tile">
+          <div class="trophy-streak-val">${esc(c.val)}</div>
+          <div class="trophy-streak-label">${esc(c.label)}</div>
+          <div class="muted" style="font-size:0.68rem;margin-top:2px">${esc(c.sub)}</div>
+        </div>`
+      )
+      .join("");
+  }
+
+  const qBox = $("#trophy-quests-list");
+  if (qBox) {
+    qBox.innerHTML = quests.length
+      ? quests.map(renderQuestRowHtml).join("")
+      : `<div class="muted small">No active quests right now.</div>`;
+    bindQuestRowClicks(qBox);
+  }
+
+  const unlockedCount = badges.filter((b) => b.unlocked).length;
+  const bCount = $("#trophy-badge-count");
+  if (bCount) bCount.textContent = `${unlockedCount} / ${badges.length || 14}`;
+  const bGrid = $("#trophy-badge-grid");
+  if (bGrid) {
+    bGrid.innerHTML = badges
+      .map((b) => {
+        const unlocked = !!b.unlocked;
+        const dateStr = unlocked && b.unlocked_at ? formatGamiEventTime(b.unlocked_at) : "";
+        return `<div class="badge-tile ${unlocked ? "is-unlocked" : "is-locked"}">
+          <div class="badge-medallion">${badgeSvg(b.key, unlocked)}</div>
+          <div class="badge-meta">
+            <div class="badge-name">${esc(b.title || b.key)}</div>
+            <div class="badge-desc">${esc(b.description || "")}</div>
+            ${dateStr ? `<div class="badge-date">Unlocked ${esc(dateStr)}</div>` : ""}
+          </div>
+        </div>`;
+      })
+      .join("");
+  }
+
+  const evList = $("#trophy-events-list");
+  if (evList) {
+    evList.innerHTML = events.length
+      ? events
+          .map(
+            (ev) => `<div class="xp-feed-row">
+              <div style="min-width:0">
+                <div class="xp-feed-label">${esc(ev.label || ev.event_type || "XP Earned")}</div>
+                <div class="xp-feed-time">${esc(formatGamiEventTime(ev.created_at))}</div>
+              </div>
+              <span class="xp-feed-delta">+${Number(ev.xp || 0)} XP</span>
+            </div>`
+          )
+          .join("")
+      : `<div class="muted small">Claim your Daily Pulse or pay a bill to earn XP.</div>`;
+  }
+
+  const motionMode = prefs.motion_mode === "reduced" ? "reduced" : "full";
+  const soundOn = !!prefs.sound_enabled;
+  const mFull = $("#pref-motion-full");
+  const mRed = $("#pref-motion-reduced");
+  const sOff = $("#pref-sound-off");
+  const sOn = $("#pref-sound-on");
+  if (mFull) mFull.classList.toggle("active", motionMode === "full");
+  if (mRed) mRed.classList.toggle("active", motionMode === "reduced");
+  if (sOff) sOff.classList.toggle("active", !soundOn);
+  if (sOn) sOn.classList.toggle("active", soundOn);
+}
+
+function isTrophyDrawerOpen() {
+  const drawer = $("#trophy-drawer");
+  return !!(drawer && drawer.classList.contains("is-open"));
+}
+
+async function openTrophyDrawer(triggerEl = null) {
+  const drawer = $("#trophy-drawer");
+  const backdrop = $("#trophy-backdrop");
+  if (!drawer || !backdrop) return;
+  _trophyReturnFocusEl = triggerEl || document.activeElement || $("#btn-xp-pill");
+  backdrop.classList.add("is-open");
+  backdrop.setAttribute("aria-hidden", "false");
+  drawer.classList.add("is-open");
+  drawer.setAttribute("aria-hidden", "false");
+  const pillBtn = $("#btn-xp-pill");
+  if (pillBtn) pillBtn.setAttribute("aria-expanded", "true");
+  if (state.gamification) {
+    renderTrophyDrawer(state.gamification);
+  }
+  const closeBtn = $("#btn-close-trophies");
+  if (closeBtn) closeBtn.focus();
+  await loadGamification(state.month);
+}
+
+function closeTrophyDrawer() {
+  const drawer = $("#trophy-drawer");
+  const backdrop = $("#trophy-backdrop");
+  if (!drawer || !backdrop || !drawer.classList.contains("is-open")) return;
+  backdrop.classList.remove("is-open");
+  backdrop.setAttribute("aria-hidden", "true");
+  drawer.classList.remove("is-open");
+  drawer.setAttribute("aria-hidden", "true");
+  const pillBtn = $("#btn-xp-pill");
+  if (pillBtn) pillBtn.setAttribute("aria-expanded", "false");
+  const returnEl = _trophyReturnFocusEl;
+  _trophyReturnFocusEl = null;
+  if (returnEl && typeof returnEl.focus === "function") {
+    try {
+      returnEl.focus();
+    } catch {}
+  }
+}
+
+async function loadGamification(month = state.month) {
+  if (!state.user) return null;
+  const seq = ++_loadGamiSeq;
+  try {
+    const data = await api(`/api/gamification?month=${encodeURIComponent(month || state.month)}`);
+    if (seq !== _loadGamiSeq) return data;
+    state.gamification = data;
+    applyMotionPreference(data.preferences?.motion_mode || "full");
+    _syncTopbarXpFromState();
+    renderPulseMomentum(data);
+    renderHomeChallenges(data);
+    if (isTrophyDrawerOpen()) renderTrophyDrawer(data);
+    return data;
+  } catch {
+    return null;
+  }
+}
+
+async function saveGamificationPreference(patch, originEl = null) {
+  try {
+    const res = await api("/api/gamification/preferences", {
+      method: "POST",
+      body: patch,
+    });
+    const prefs = res.preferences || patch;
+    if (!state.gamification) state.gamification = { preferences: {} };
+    state.gamification.preferences = { ...(state.gamification.preferences || {}), ...prefs };
+    applyMotionPreference(state.gamification.preferences.motion_mode || "full");
+    if (isTrophyDrawerOpen()) renderTrophyDrawer(state.gamification);
+    if (prefs.sound_enabled) {
+      const ctx = _getAudioContext();
+      if (ctx && ctx.state === "suspended") ctx.resume().catch(() => {});
+      playChime("xp");
+    }
+    triggerHaptic(8);
+    toast(
+      "motion_mode" in patch
+        ? `Motion set to ${prefs.motion_mode === "reduced" ? "Reduced" : "Full"}`
+        : `Celebration sounds ${prefs.sound_enabled ? "enabled" : "muted"}`
+    );
+    if (originEl && typeof originEl.blur === "function") {
+      // keep focus accessible without stealing
+    }
+  } catch (err) {
+    toast(err.message);
+  }
+}
+
+function openChallengeModal(ch = null, triggerEl = null) {
+  const modal = $("#challenge-modal");
+  const form = $("#challenge-form");
+  const titleEl = $("#challenge-modal-title");
+  const delBtn = $("#btn-delete-challenge");
+  const errEl = $("#challenge-form-error");
+  if (!modal || !form) return;
+  _challengeReturnFocusEl = triggerEl || document.activeElement || $("#btn-add-challenge");
+  if (errEl) {
+    errEl.textContent = "";
+    errEl.classList.add("hidden");
+  }
+  if (ch && ch.id) {
+    titleEl.textContent = "Edit Shared Home Challenge";
+    form.elements.id.value = String(ch.id);
+    form.elements.month.value = String(ch.month || state.month);
+    form.elements.title.value = String(ch.title || "");
+    form.elements.metric.value = String(ch.metric || "home_spend_cap");
+    form.elements.target_value.value = String(ch.target_value ?? "");
+    if (delBtn) delBtn.classList.remove("hidden");
+  } else {
+    titleEl.textContent = "New Shared Home Challenge";
+    form.reset();
+    form.elements.id.value = "";
+    form.elements.month.value = state.month;
+    form.elements.metric.value = "home_spend_cap";
+    if (delBtn) delBtn.classList.add("hidden");
+  }
+  modal.classList.remove("hidden");
+  setTimeout(() => {
+    try {
+      form.elements.title.focus();
+    } catch {}
+  }, 40);
+}
+
+function closeChallengeModal() {
+  const modal = $("#challenge-modal");
+  if (!modal || modal.classList.contains("hidden")) return;
+  modal.classList.add("hidden");
+  const errEl = $("#challenge-form-error");
+  if (errEl) {
+    errEl.textContent = "";
+    errEl.classList.add("hidden");
+  }
+  const returnEl = _challengeReturnFocusEl;
+  _challengeReturnFocusEl = null;
+  if (returnEl && typeof returnEl.focus === "function") {
+    try {
+      returnEl.focus();
+    } catch {}
+  }
+}
+
 const MONTH_NAMES_SHORT = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 let monthPopoverYear = new Date().getFullYear();
 
@@ -940,11 +1396,16 @@ async function checkAuth() {
     if (!isAdmin && state.tab === "settings") state.tab = "overview";
     await loadCoreData();
     await loadTab(state.tab);
+    if (state.tab !== "overview") loadGamification(state.month);
     requestAnimationFrame(() => updateTabIndicator());
     refreshBillsBadge();
     return;
   }
 
+  state.gamification = null;
+  closeTrophyDrawer();
+  closeChallengeModal();
+  applyMotionPreference("full");
   $("#app-shell").classList.add("hidden");
   $("#auth-view").classList.remove("hidden");
   if (st.needs_setup) {
@@ -1270,7 +1731,7 @@ function buildDonutSvg(cats) {
       const frac = Number(sl.amount || 0) / total;
       const len = frac * circ;
       const color = CHART_PALETTE[idx % CHART_PALETTE.length];
-      const svg = `<circle cx="${cx}" cy="${cy}" r="${r}" fill="none" stroke="${color}" stroke-width="22" stroke-dasharray="${len.toFixed(2)} ${circ.toFixed(2)}" stroke-dashoffset="${(-offset).toFixed(2)}" transform="rotate(-90 ${cx} ${cy})"><title>${esc(sl.category)}: ${esc(money(sl.amount))} (${(frac * 100).toFixed(1)}%)</title></circle>`;
+      const svg = `<circle class="donut-arc" cx="${cx}" cy="${cy}" r="${r}" fill="none" stroke="${color}" stroke-width="22" stroke-dasharray="${len.toFixed(2)} ${circ.toFixed(2)}" stroke-dashoffset="${(-offset).toFixed(2)}" data-final-offset="${(-offset).toFixed(2)}" data-circ="${circ.toFixed(2)}" transform="rotate(-90 ${cx} ${cy})"><title>${esc(sl.category)}: ${esc(money(sl.amount))} (${(frac * 100).toFixed(1)}%)</title></circle>`;
       offset += len;
       return svg;
     })
@@ -1569,7 +2030,7 @@ function openSnapshotModal() {
     e.preventDefault();
     const fd = new FormData(e.target);
     try {
-      await api("/api/account-snapshots", {
+      const res = await api("/api/account-snapshots", {
         method: "POST",
         body: {
           account_id: Number(fd.get("account_id")),
@@ -1579,7 +2040,9 @@ function openSnapshotModal() {
       });
       closeModal();
       toast("Balance snapshot saved");
+      handleGamificationDelta(res.gamification, $("#btn-open-snapshot"));
       await renderInsights();
+      loadGamification(state.month);
     } catch (err) {
       toast(err.message);
     }
@@ -2246,6 +2709,7 @@ async function renderInsights() {
 }
 
 async function renderOverview() {
+  const gamiPromise = loadGamification(state.month);
   const [data, trendData, budgetData, pfData, depData] = await Promise.all([
     api(`/api/dashboard?month=${encodeURIComponent(state.month)}`),
     api(`/api/trends?month=${encodeURIComponent(state.month)}&months=${state.trendMonths || 6}&scope=${encodeURIComponent(state.trendScope || "all")}`),
@@ -2261,7 +2725,7 @@ async function renderOverview() {
   const depTotal = Number(depData?.total_current || 0);
   const pfStatEl = $("#stat-net-portfolio");
   const pfStatSubEl = $("#stat-net-portfolio-sub");
-  if (pfStatEl) pfStatEl.textContent = pfCount || depCount ? money(pfTotal + depTotal) : money(0);
+  if (pfStatEl) animateCounter(pfStatEl, pfCount || depCount ? pfTotal + depTotal : 0, (v) => money(v));
   if (pfStatSubEl) {
     if (!pfCount && !depCount) {
       pfStatSubEl.textContent = "Tap to add in Insights";
@@ -2276,17 +2740,35 @@ async function renderOverview() {
   if (pfStatBtn) pfStatBtn.onclick = () => loadTab("insights");
   const homeNet = Number(data.home.net_expenses ?? data.home.total_expenses);
   const homeRef = Number(data.home.refunds || 0);
-  $("#stat-home-total").textContent = money(homeNet);
+  animateCounter($("#stat-home-total"), homeNet, (v) => money(v));
   $("#stat-home-sub").textContent = `Joint ${money(data.home.joint_spend)} + personal ${money(data.home.personal_covered)}${homeRef > 0 ? ` − ref ${money(homeRef)}` : ""}`;
+  const deltaEl = $("#stat-home-delta");
+  if (deltaEl) {
+    const prevKey = shiftMonth(state.month, -1);
+    const prevPoint = (trendData.series || []).find((pt) => pt.month === prevKey);
+    const prevHome = Number(prevPoint?.home_net_spend || 0);
+    if (prevPoint && prevHome > 0) {
+      const diffPct = ((homeNet - prevHome) / prevHome) * 100;
+      const sign = diffPct > 0 ? "+" : "";
+      deltaEl.textContent = `${sign}${diffPct.toFixed(0)}% vs ${formatMonthLabel(prevKey).split(" ")[0]}`;
+      deltaEl.className = `pulse-delta-chip ${diffPct > 0 ? "is-up" : "is-down"}`;
+    } else {
+      deltaEl.className = "pulse-delta-chip hidden";
+      deltaEl.textContent = "";
+    }
+  }
   const pNet = Number(data.personal.net_spend ?? data.personal.spends);
   const pRef = Number(data.personal.refunds || 0);
-  $("#stat-personal-spend").textContent = money(pNet);
+  animateCounter($("#stat-personal-spend"), pNet, (v) => money(v));
   $("#stat-personal-shared").textContent = `${money(data.personal.shared_to_home)} Home${pRef > 0 ? ` · −${money(pRef)} ref` : ""}`;
   const totalInv = Number(data.personal.investments || 0) + Number(data.home.joint_investments || 0);
-  $("#stat-investments").textContent = money(totalInv);
+  animateCounter($("#stat-investments"), totalInv, (v) => money(v));
   $("#stat-inv-sub").textContent = `Mine ${money(data.personal.investments)} · Joint ${money(data.home.joint_investments)}`;
-  $("#stat-bills-due").textContent = money(data.bills.total_remaining);
+  const billsRem = Number(data.bills.total_remaining || 0);
+  animateCounter($("#stat-bills-due"), billsRem, (v) => money(v));
   $("#stat-bills-sub").textContent = `${data.bills.pending_count} pending · ${data.bills.my_active_reminders} assigned to me`;
+  const billsTile = $("#stat-bills-tile");
+  if (billsTile) billsTile.classList.toggle("is-danger", billsRem > 0);
 
   // Cashflow & Savings summary card
   const pInc = Number(data.personal.income || 0);
@@ -2311,11 +2793,12 @@ async function renderOverview() {
   }
   const cfBar = $("#cashflow-bar");
   if (cfBar) {
+    cfBar.classList.add("liquid-bar");
     const base = Math.max(1, pInc, pNet + pInv);
     const spW = (pNet / base) * 100;
     const invW = (pInv / base) * 100;
     const savW = Math.max(0, (pSav / base) * 100);
-    cfBar.innerHTML = `<div class="cf-seg-spend" style="width:${spW.toFixed(1)}%" title="Net Spend"></div><div class="cf-seg-inv" style="width:${invW.toFixed(1)}%" title="Investments"></div><div class="cf-seg-save" style="width:${savW.toFixed(1)}%" title="Savings"></div>`;
+    cfBar.innerHTML = `<div class="cf-seg-spend liquid-seg-spend" style="width:${spW.toFixed(1)}%" title="Net Spend"></div><div class="cf-seg-inv liquid-seg-inv" style="width:${invW.toFixed(1)}%" title="Investments"></div><div class="cf-seg-save liquid-seg-save" style="width:${savW.toFixed(1)}%" title="Savings"></div>`;
   }
 
   // Monthly trend SVG chart
@@ -2357,7 +2840,7 @@ async function renderOverview() {
                   </span>
                 </div>
                 ${catTagsHtml}
-                <div class="bar-track" style="margin-top:4px"><div class="bar-fill budget-${b.status}" style="width:${Math.min(100, Math.max(2, b.pct))}%"></div></div>
+                <div class="bar-track" style="margin-top:4px"><div class="budget-fill ${Number(b.pct || 0) >= 80 ? "heat-high" : Number(b.pct || 0) >= 60 ? "heat-mid" : "heat-low"}" style="width:${Math.min(100, Math.max(2, b.pct))}%"></div></div>
               </summary>
               <div class="budget-txns">${txnHtml}</div>
             </details>`;
@@ -2445,6 +2928,22 @@ async function renderOverview() {
       donutBox.innerHTML = `<p class="muted small center" style="margin:0">No shared home expenses recorded for ${esc(state.month)}.</p>`;
     } else {
       donutBox.innerHTML = buildDonutSvg(cats);
+      if (!isReducedMotion()) {
+        const arcs = $$(".donut-arc", donutBox);
+        arcs.forEach((arc) => {
+          const circ = arc.dataset.circ || "314";
+          arc.style.transition = "none";
+          arc.setAttribute("stroke-dashoffset", circ);
+        });
+        requestAnimationFrame(() => {
+          requestAnimationFrame(() => {
+            arcs.forEach((arc, i) => {
+              arc.style.transition = `stroke-dashoffset 560ms var(--ease-expo) ${i * 45}ms`;
+              arc.setAttribute("stroke-dashoffset", arc.dataset.finalOffset || "0");
+            });
+          });
+        });
+      }
     }
   }
 
@@ -2485,6 +2984,9 @@ async function renderOverview() {
   }
 
   // Overview stays uncluttered — full interactive map lives on the dedicated Map tab.
+  await gamiPromise;
+  initScrollReveals();
+  initMagneticButtons();
 }
 
 async function openDashboardBreakdownModal(metric) {
@@ -3156,12 +3658,14 @@ async function renderSplits() {
   $$("[data-settle-split-row]", list).forEach((btn) => {
     btn.onclick = async () => {
       const nextSettled = btn.dataset.nextSettled === "1";
-      await api(`/api/transactions/${btn.dataset.settleSplitRow}/split/settle`, {
+      const res = await api(`/api/transactions/${btn.dataset.settleSplitRow}/split/settle`, {
         method: "POST",
         body: { is_settled: nextSettled },
       });
       toast(nextSettled ? "Marked split settled" : "Reopened split");
+      if (nextSettled) handleGamificationDelta(res.gamification, btn);
       await renderSplits();
+      loadGamification(state.month);
     };
   });
 
@@ -4076,8 +4580,9 @@ async function renderBills() {
     });
     $$("[data-bill-pay]", box).forEach((btn) => {
       btn.onclick = async () => {
-        await api(`/api/bills/${btn.dataset.billPay}/mark-paid`, { method: "POST", body: {} });
+        const res = await api(`/api/bills/${btn.dataset.billPay}/mark-paid`, { method: "POST", body: {} });
         toast("Bill marked paid in full — daily alerts stopped");
+        handleGamificationDelta(res.gamification, btn);
         await renderBills();
         await renderOverview();
       };
@@ -4428,13 +4933,15 @@ function openMarkCardPaidModal(acctId) {
       return;
     }
     try {
-      await api(`/api/accounts/${acctId}/mark-paid`, {
+      const res = await api(`/api/accounts/${acctId}/mark-paid`, {
         method: "POST",
         body: { paid_date: paidDate, amount },
       });
       closeModal();
       toast(`${a.name} marked paid (${money(amount, a.currency || state.currency)})`);
+      handleGamificationDelta(res.gamification, $(`[data-mark-acct-paid="${acctId}"]`) || $("#accounts-grid"));
       await renderAccounts();
+      loadGamification(state.month);
     } catch (err) {
       toast(err.message);
     }
@@ -4974,6 +5481,10 @@ function openEditTxnModal(txn) {
           ? `Saved + auto-rule (${res.saved_rule.applied_count || 0} updated)`
           : "Transaction updated"
       );
+      if (res.gamification) {
+        handleGamificationDelta(res.gamification, $(`.filter-pill[data-scope="review"]`) || $("#txn-list"));
+        loadGamification(state.month);
+      }
       await renderTransactions();
     } catch (err) {
       toast(err.message);
@@ -5444,8 +5955,118 @@ function wireEvents() {
     if (!e.target.closest(".month-nav")) closeMonthPopover();
   });
   document.addEventListener("keydown", (e) => {
-    if (e.key === "Escape") closeMonthPopover();
+    if (e.key === "Escape") {
+      closeMonthPopover();
+      closeTrophyDrawer();
+      closeChallengeModal();
+      if (!$("#modal-backdrop").classList.contains("hidden")) closeModal();
+    }
   });
+  const btnXpPill = $("#btn-xp-pill");
+  if (btnXpPill) btnXpPill.onclick = () => openTrophyDrawer(btnXpPill);
+  const btnOpenTrophies = $("#btn-open-trophies");
+  if (btnOpenTrophies) btnOpenTrophies.onclick = () => openTrophyDrawer(btnOpenTrophies);
+  const btnCloseTrophies = $("#btn-close-trophies");
+  if (btnCloseTrophies) btnCloseTrophies.onclick = () => closeTrophyDrawer();
+  const trophyBackdrop = $("#trophy-backdrop");
+  if (trophyBackdrop) trophyBackdrop.onclick = () => closeTrophyDrawer();
+
+  const btnClaimPulse = $("#btn-claim-pulse");
+  if (btnClaimPulse) {
+    btnClaimPulse.onclick = async () => {
+      if (btnClaimPulse.disabled) return;
+      btnClaimPulse.disabled = true;
+      try {
+        const res = await api("/api/gamification/checkin", { method: "POST", body: {} });
+        if (res.gamification) {
+          state.gamification = res.gamification;
+          applyMotionPreference(res.gamification.preferences?.motion_mode || "full");
+          _syncTopbarXpFromState();
+          renderPulseMomentum(res.gamification);
+          renderHomeChallenges(res.gamification);
+          if (isTrophyDrawerOpen()) renderTrophyDrawer(res.gamification);
+        }
+        if (res.already_checked_in) {
+          toast("Daily pulse already claimed today");
+        } else {
+          handleGamificationDelta(res.delta, btnClaimPulse);
+          toast(`Daily pulse claimed (+${Number(res.delta?.xp_gained || 10)} XP)`);
+        }
+      } catch (err) {
+        btnClaimPulse.disabled = false;
+        toast(err.message);
+      }
+    };
+  }
+
+  const btnAddChallenge = $("#btn-add-challenge");
+  if (btnAddChallenge) btnAddChallenge.onclick = () => openChallengeModal(null, btnAddChallenge);
+  const btnChallengeClose = $("#challenge-modal-close");
+  if (btnChallengeClose) btnChallengeClose.onclick = () => closeChallengeModal();
+  const btnChallengeCancel = $("#btn-cancel-challenge");
+  if (btnChallengeCancel) btnChallengeCancel.onclick = () => closeChallengeModal();
+  const challengeModal = $("#challenge-modal");
+  if (challengeModal) {
+    challengeModal.onclick = (e) => {
+      if (e.target.id === "challenge-modal") closeChallengeModal();
+    };
+  }
+  const challengeForm = $("#challenge-form");
+  if (challengeForm) {
+    challengeForm.onsubmit = async (e) => {
+      e.preventDefault();
+      const errEl = $("#challenge-form-error");
+      if (errEl) {
+        errEl.textContent = "";
+        errEl.classList.add("hidden");
+      }
+      const fd = new FormData(challengeForm);
+      const idRaw = String(fd.get("id") || "").trim();
+      const payload = {
+        month: String(fd.get("month") || "").trim(),
+        title: String(fd.get("title") || "").trim(),
+        metric: String(fd.get("metric") || "home_spend_cap").trim(),
+        target_value: Number(fd.get("target_value")),
+      };
+      if (idRaw) payload.id = Number(idRaw);
+      try {
+        await api("/api/gamification/challenges", { method: "POST", body: payload });
+        closeChallengeModal();
+        toast(idRaw ? "Challenge updated" : "Shared Home challenge created");
+        await loadGamification(state.month);
+      } catch (err) {
+        if (errEl) {
+          errEl.textContent = err.message || "Could not save challenge";
+          errEl.classList.remove("hidden");
+        }
+        toast(err.message || "Could not save challenge");
+      }
+    };
+  }
+  const btnDeleteChallenge = $("#btn-delete-challenge");
+  if (btnDeleteChallenge) {
+    btnDeleteChallenge.onclick = async () => {
+      const idRaw = $("#challenge-form")?.elements?.id?.value;
+      if (!idRaw) return;
+      try {
+        await api(`/api/gamification/challenges/${encodeURIComponent(idRaw)}`, { method: "DELETE" });
+        closeChallengeModal();
+        toast("Challenge deleted");
+        await loadGamification(state.month);
+      } catch (err) {
+        toast(err.message);
+      }
+    };
+  }
+
+  const prefMotionFull = $("#pref-motion-full");
+  const prefMotionRed = $("#pref-motion-reduced");
+  if (prefMotionFull) prefMotionFull.onclick = () => saveGamificationPreference({ motion_mode: "full" }, prefMotionFull);
+  if (prefMotionRed) prefMotionRed.onclick = () => saveGamificationPreference({ motion_mode: "reduced" }, prefMotionRed);
+  const prefSoundOff = $("#pref-sound-off");
+  const prefSoundOn = $("#pref-sound-on");
+  if (prefSoundOff) prefSoundOff.onclick = () => saveGamificationPreference({ sound_enabled: false }, prefSoundOff);
+  if (prefSoundOn) prefSoundOn.onclick = () => saveGamificationPreference({ sound_enabled: true }, prefSoundOn);
   $("#btn-logout").onclick = async () => {
     await api("/api/auth/logout", { method: "POST" });
     state.user = null;
@@ -5591,7 +6212,9 @@ function wireEvents() {
       try {
         const res = await api("/api/indmoney/refresh-prices", { method: "POST", body: {} });
         toast(`Prices updated: ${res.updated} refreshed${res.failed ? `, ${res.failed} unmatched` : ""}`);
+        handleGamificationDelta(res.gamification, btnRefPrices);
         await renderInsights();
+        loadGamification(state.month);
       } catch (err) {
         toast(err.message);
       } finally {
@@ -5636,7 +6259,9 @@ function wireEvents() {
       try {
         const res = await api("/api/fx-rates/refresh", { method: "POST", body: {} });
         toast(`Updated ${res.updated_count} FX rate(s) (${res.source || "live"})`);
+        handleGamificationDelta(res.gamification, btn);
         if (onDone) await onDone();
+        loadGamification(state.month);
       } catch (err) {
         toast(err.message);
       } finally {

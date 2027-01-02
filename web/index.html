@@ -19,6 +19,8 @@
   <link rel="stylesheet" href="/styles.css?v=55" />
 </head>
 <body>
+  <canvas id="fx-canvas" class="fx-canvas" aria-hidden="true"></canvas>
+  <div id="badge-pop-banner" class="badge-pop-banner hidden" role="status" aria-live="polite"></div>
   <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
 
   <!-- Auth / Initial Setup View -->
@@ -89,7 +91,21 @@
           <button type="button" id="btn-month-today" class="month-nav-today" title="Jump to current month" disabled>Today</button>
           <div id="month-popover" class="month-popover hidden" role="dialog" aria-label="Select month"></div>
         </div>
-        <button id="btn-sync-top" class="btn btn-ghost btn-sm" title="Sync mailboxes now">Sync</button>
+        <button type="button" id="btn-xp-pill" class="xp-pill" title="Open Trophies &amp; Quests" aria-haspopup="dialog" aria-controls="trophy-drawer" aria-expanded="false">
+          <span id="xp-pill-lvl" class="xp-pill-lvl">1</span>
+          <span class="xp-pill-meta">
+            <span id="xp-pill-xp">0 XP</span>
+            <span class="xp-pill-bar"><span id="xp-pill-fill" class="xp-pill-fill" style="width:0%"></span></span>
+          </span>
+          <span class="xp-pill-streak">
+            <svg viewBox="0 0 24 24" width="12" height="12" fill="none" aria-hidden="true" focusable="false"><path d="M12 2.5c1.2 3.2 4.8 5.2 4.8 9.2a4.8 4.8 0 1 1-9.6 0c0-1.6.7-3 1.8-4.2.2 1.2.9 2.1 2 2.4-.5-2.6.2-5 1-7.4Z" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></svg>
+            <span id="xp-pill-streak">0d</span>
+          </span>
+        </button>
+        <button type="button" id="btn-sync-top" class="btn btn-ghost btn-sm btn-sync" title="Sync mailboxes now">
+          <svg class="sync-icon" viewBox="0 0 24 24" width="14" height="14" fill="none" aria-hidden="true" focusable="false"><path d="M20 12a8 8 0 1 1-2.3-5.6" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><polyline points="20 4 20 8.5 15.5 8.5" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          <span class="btn-label">Sync</span>
+        </button>
         <span id="user-pill" class="user-pill"></span>
         <button id="btn-logout" class="btn btn-ghost btn-sm">Sign out</button>
       </div>
@@ -97,6 +113,7 @@
 
     <main class="main-content">
       <nav class="tab-nav" aria-label="Primary">
+        <div class="tab-indicator" aria-hidden="true"></div>
         <button data-tab="overview" class="tab-btn active">Overview</button>
         <button data-tab="insights" class="tab-btn">Insights</button>
         <button data-tab="transactions" class="tab-btn">Transactions</button>
@@ -113,44 +130,80 @@
         <div id="alert-banner" class="alert-banner hidden"></div>
         <div id="cc-health-banner" class="alert-banner hidden"></div>
 
-        <div class="stats-grid">
-          <button type="button" class="stat-card accent stat-card-btn" data-breakdown="home" title="Click to view transactions making up this total">
-            <div class="stat-label">Home Expenses (Shared)</div>
-            <div id="stat-home-total" class="stat-value">₹0.00</div>
-            <div id="stat-home-sub" class="stat-sub">Joint + shared personal</div>
-          </button>
-          <button type="button" class="stat-card stat-card-btn" data-breakdown="personal_spends" title="Click to view transactions making up this total">
-            <div class="stat-label">My Personal Spends</div>
-            <div id="stat-personal-spend" class="stat-value">₹0.00</div>
-            <div id="stat-personal-shared" class="stat-sub">Private unless marked Home</div>
-          </button>
-          <button type="button" class="stat-card stat-card-btn" data-breakdown="investments" title="Click to view investments making up this total">
-            <div class="stat-label">Investments This Month</div>
-            <div id="stat-investments" class="stat-value">₹0.00</div>
-            <div id="stat-inv-sub" class="stat-sub">Personal + Joint SIPs</div>
-          </button>
-          <button type="button" class="stat-card stat-card-btn" data-breakdown="bills" title="Click to view unpaid bills making up this total">
-            <div class="stat-label">Unpaid Bills (Total Due)</div>
-            <div id="stat-bills-due" class="stat-value">₹0.00</div>
-            <div id="stat-bills-sub" class="stat-sub">0 pending bills</div>
-          </button>
-          <button type="button" id="stat-portfolio-btn" class="stat-card stat-card-btn" title="Click to view full Portfolio &amp; Net Worth in Insights">
-            <div class="stat-label">Net Portfolio</div>
-            <div id="stat-net-portfolio" class="stat-value">₹0.00</div>
-            <div id="stat-net-portfolio-sub" class="stat-sub">Stocks, MF &amp; FD/RD</div>
-          </button>
+        <div class="pulse-stage">
+          <div class="pulse-hero-card">
+            <div>
+              <div class="pulse-hero-top">
+                <span class="pulse-hero-eyebrow"><span class="pulse-hero-dot" aria-hidden="true"></span>Home Expenses (Shared)</span>
+                <span id="stat-home-delta" class="pulse-delta-chip hidden"></span>
+              </div>
+              <button type="button" class="pulse-hero-btn" data-breakdown="home" title="Click to view transactions making up this total">
+                <div id="stat-home-total" class="pulse-hero-num">₹0.00</div>
+                <div class="pulse-hero-meta"><span id="stat-home-sub">Joint + shared personal</span></div>
+              </button>
+            </div>
+            <div class="pulse-kpi-strip">
+              <button type="button" class="pulse-kpi-tile" data-breakdown="personal_spends" title="Click to view transactions making up this total">
+                <span class="pulse-kpi-label">My Personal Spends</span>
+                <span id="stat-personal-spend" class="pulse-kpi-val">₹0.00</span>
+                <span id="stat-personal-shared" class="pulse-kpi-sub">Private unless marked Home</span>
+              </button>
+              <button type="button" class="pulse-kpi-tile is-inv" data-breakdown="investments" title="Click to view investments making up this total">
+                <span class="pulse-kpi-label">Investments This Month</span>
+                <span id="stat-investments" class="pulse-kpi-val">₹0.00</span>
+                <span id="stat-inv-sub" class="pulse-kpi-sub">Personal + Joint SIPs</span>
+              </button>
+              <button type="button" id="stat-bills-tile" class="pulse-kpi-tile" data-breakdown="bills" title="Click to view unpaid bills making up this total">
+                <span class="pulse-kpi-label">Unpaid Bills (Total Due)</span>
+                <span id="stat-bills-due" class="pulse-kpi-val">₹0.00</span>
+                <span id="stat-bills-sub" class="pulse-kpi-sub">0 pending bills</span>
+              </button>
+              <button type="button" id="stat-portfolio-btn" class="pulse-kpi-tile" title="Click to view full Portfolio &amp; Net Worth in Insights">
+                <span class="pulse-kpi-label">Net Portfolio</span>
+                <span id="stat-net-portfolio" class="pulse-kpi-val">₹0.00</span>
+                <span id="stat-net-portfolio-sub" class="pulse-kpi-sub">Stocks, MF &amp; FD/RD</span>
+              </button>
+            </div>
+          </div>
+
+          <div class="momentum-card" id="momentum-card">
+            <div class="momentum-top">
+              <div class="momentum-ring-wrap">
+                <svg class="momentum-ring" viewBox="0 0 84 84" aria-hidden="true">
+                  <circle class="momentum-ring-track" cx="42" cy="42" r="36"></circle>
+                  <circle id="momentum-ring" class="momentum-ring-arc" cx="42" cy="42" r="36" stroke-dasharray="226.19" stroke-dashoffset="226.19"></circle>
+                </svg>
+                <div class="momentum-ring-center">
+                  <span id="momentum-level-num" class="momentum-lvl">1</span>
+                  <span class="momentum-lvl-tag">Lvl</span>
+                </div>
+              </div>
+              <div class="momentum-info">
+                <div id="momentum-level-title" class="momentum-title">Ledger Rookie</div>
+                <div id="momentum-xp-text" class="momentum-xp">0 / 100 XP</div>
+                <div class="momentum-streak-row">
+                  <span id="momentum-streak-chip" class="streak-chip">0d streak</span>
+                </div>
+              </div>
+            </div>
+            <div class="momentum-actions">
+              <button type="button" id="btn-claim-pulse" class="btn-pulse-claim btn-magnetic">Claim Daily Pulse (+10 XP)</button>
+              <button type="button" id="btn-open-trophies" class="btn btn-ghost btn-sm" aria-haspopup="dialog" aria-controls="trophy-drawer">Badges</button>
+            </div>
+            <div id="momentum-quests" class="quest-list"></div>
+          </div>
         </div>
 
-        <div class="card" id="cashflow-card">
+        <div class="card" id="cashflow-card" data-reveal>
           <div class="card-head">
             <h3>Monthly Cashflow &amp; Savings</h3>
             <span id="stat-savings-rate" class="pill pill-shared">0% saved</span>
           </div>
           <div id="cashflow-grid" class="cashflow-grid"></div>
-          <div id="cashflow-bar" class="cashflow-bar"></div>
+          <div id="cashflow-bar" class="cashflow-bar liquid-bar"></div>
         </div>
 
-        <div class="split-grid">
+        <div class="split-grid" data-reveal>
           <div class="card">
             <div class="card-head">
               <h3>Monthly Trend</h3>
@@ -176,7 +229,7 @@
           </div>
         </div>
 
-        <div class="card" id="budgets-card">
+        <div class="card" id="budgets-card" data-reveal>
           <div class="card-head">
             <h3>Monthly Budgets</h3>
             <button type="button" id="btn-open-add-budget" class="btn btn-primary btn-sm">+ Set Budget</button>
@@ -184,7 +237,18 @@
           <div id="budgets-list" class="stack-sm"></div>
         </div>
 
-        <div class="card">
+        <div class="card challenge-card" id="home-challenges-card" data-reveal>
+          <div class="card-head" style="margin-bottom:0">
+            <div>
+              <h3 style="margin:0">Shared Home Challenges</h3>
+              <span class="muted small">Co-op goals computed strictly from joint &amp; shared records</span>
+            </div>
+            <button type="button" id="btn-add-challenge" class="btn btn-primary btn-sm">+ New Challenge</button>
+          </div>
+          <div id="home-challenges-list" class="stack-sm"></div>
+        </div>
+
+        <div class="card" data-reveal>
           <div class="card-head">
             <h3>Home Expense Summary</h3>
             <span class="pill pill-shared">Both Visible</span>
@@ -834,6 +898,116 @@
         </details>
       </section>
     </main>
+  </div>
+
+  <!-- Trophy & Quests Slide-Over Drawer -->
+  <div id="trophy-backdrop" class="trophy-backdrop" aria-hidden="true"></div>
+  <aside id="trophy-drawer" class="trophy-drawer" role="dialog" aria-modal="true" aria-labelledby="trophy-drawer-title" aria-hidden="true">
+    <div class="trophy-head">
+      <h2 id="trophy-drawer-title">Trophies &amp; Quests</h2>
+      <button type="button" id="btn-close-trophies" class="btn btn-ghost btn-sm" aria-label="Close Trophies &amp; Quests">Close</button>
+    </div>
+    <div class="trophy-body">
+      <div id="trophy-hero" class="trophy-hero">
+        <div class="momentum-ring-wrap">
+          <svg class="momentum-ring" viewBox="0 0 84 84" aria-hidden="true">
+            <circle class="momentum-ring-track" cx="42" cy="42" r="36"></circle>
+            <circle id="trophy-ring" class="momentum-ring-arc" cx="42" cy="42" r="36" stroke-dasharray="226.19" stroke-dashoffset="226.19"></circle>
+          </svg>
+          <div class="momentum-ring-center">
+            <span id="trophy-level-num" class="momentum-lvl">1</span>
+            <span class="momentum-lvl-tag">Lvl</span>
+          </div>
+        </div>
+        <div class="momentum-info">
+          <div id="trophy-level-title" class="momentum-title">Ledger Rookie</div>
+          <div id="trophy-xp-text" class="momentum-xp">0 / 100 XP</div>
+          <div class="trophy-xp-bar"><div id="trophy-xp-fill" class="trophy-xp-fill" style="width:0%"></div></div>
+          <div id="trophy-next-level" class="muted small" style="margin-top:4px">100 XP to next level</div>
+        </div>
+      </div>
+
+      <section>
+        <h3 class="trophy-section-title">Active Streaks</h3>
+        <div id="trophy-streaks-grid" class="trophy-streaks"></div>
+      </section>
+
+      <section>
+        <h3 class="trophy-section-title">Live Quests</h3>
+        <div id="trophy-quests-list" class="quest-list"></div>
+      </section>
+
+      <section>
+        <h3 class="trophy-section-title">
+          <span>Badges</span>
+          <span id="trophy-badge-count" class="pill pill-gold">0 / 14</span>
+        </h3>
+        <div id="trophy-badge-grid" class="badge-grid"></div>
+      </section>
+
+      <section>
+        <h3 class="trophy-section-title">Recent XP Activity</h3>
+        <div id="trophy-events-list" class="xp-feed"></div>
+      </section>
+
+      <section>
+        <h3 class="trophy-section-title">Experience</h3>
+        <div class="stack-sm">
+          <div class="pref-toggle-row">
+            <div>
+              <div class="pref-label">Motion</div>
+              <div class="pref-sub">Control animations and confetti bursts</div>
+            </div>
+            <div class="pref-seg" role="group" aria-label="Motion preference">
+              <button type="button" id="pref-motion-full" data-motion-mode="full" class="active">Full</button>
+              <button type="button" id="pref-motion-reduced" data-motion-mode="reduced">Reduced</button>
+            </div>
+          </div>
+          <div class="pref-toggle-row">
+            <div>
+              <div class="pref-label">Celebration Sounds</div>
+              <div class="pref-sub">Subtle synthesized chimes (off by default)</div>
+            </div>
+            <div class="pref-seg" role="group" aria-label="Celebration sound preference">
+              <button type="button" id="pref-sound-off" data-sound-enabled="0" class="active">Off</button>
+              <button type="button" id="pref-sound-on" data-sound-enabled="1">Chimes</button>
+            </div>
+          </div>
+        </div>
+      </section>
+    </div>
+  </aside>
+
+  <!-- Shared Home Challenge Modal -->
+  <div id="challenge-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="challenge-modal-title">
+    <div class="modal-card">
+      <div class="card-head">
+        <h3 id="challenge-modal-title">New Shared Home Challenge</h3>
+        <button type="button" id="challenge-modal-close" class="btn btn-ghost btn-sm" aria-label="Close challenge modal">Close</button>
+      </div>
+      <form id="challenge-form" class="form-stack">
+        <input type="hidden" name="id" />
+        <label>Month <input name="month" type="text" pattern="\d{4}-(0[1-9]|1[0-2])" placeholder="2027-01" required /></label>
+        <label>Title <input name="title" type="text" maxlength="80" placeholder="Keep home spend under 35k" required /></label>
+        <label>Metric
+          <select name="metric" required>
+            <option value="home_spend_cap">Home Spend Cap (INR limit)</option>
+            <option value="shared_bills_paid">Shared Bills Paid (count)</option>
+            <option value="shared_txn_target">Shared Transactions Logged (count)</option>
+          </select>
+        </label>
+        <label>Target Value <input name="target_value" type="number" min="0.01" step="any" placeholder="35000" required /></label>
+        <p class="muted small" style="margin:0">Reward is fixed server-side at <strong>+75 XP</strong> per household member. Spend caps finalize once the month closes.</p>
+        <p id="challenge-form-error" class="small hidden" style="color:var(--danger);margin:0" role="alert"></p>
+        <div class="row-actions" style="justify-content:space-between;align-items:center">
+          <button type="button" id="btn-delete-challenge" class="btn btn-danger btn-sm hidden">Delete</button>
+          <div class="row-actions" style="margin-left:auto">
+            <button type="button" id="btn-cancel-challenge" class="btn btn-ghost btn-sm">Cancel</button>
+            <button type="submit" class="btn btn-primary btn-sm">Save Challenge</button>
+          </div>
+        </div>
+      </form>
+    </div>
   </div>
 
   <!-- Modal -->
