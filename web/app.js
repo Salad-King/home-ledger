@@ -23,6 +23,7 @@ const state = {
   showScheduledAutopay: false,
   expandedTxnDays: {},
   tab: "overview",
+  gamification: null,
   openrouterConfigured: false,
   openrouterModel: "",
 };
@@ -101,6 +102,677 @@ function openModal(title, html) {
 function closeModal() {
   $("#modal-backdrop").classList.add("hidden");
   $("#modal-body").innerHTML = "";
+}
+
+/* ==========================================================================
+   SVG Icon & Badge Medallion System (Zero Emojis)
+   ========================================================================== */
+const ICON_PATHS = {
+  pulse: `<polyline points="2 12 6 12 8.5 5 12.5 19 15.5 9 18 12 22 12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>`,
+  flame: `<path d="M12 2.5c1.2 3.2 4.8 5.2 4.8 9.2a4.8 4.8 0 1 1-9.6 0c0-1.6.7-3 1.8-4.2.2 1.2.9 2.1 2 2.4-.5-2.6.2-5 1-7.4Z" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/>`,
+  bolt: `<polygon points="13 2 4.5 13 11.5 13 10.5 22 19.5 10.5 12.5 10.5 13 2" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/>`,
+  check: `<polyline points="4.5 12.5 9.5 17.5 19.5 6.5" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>`,
+  checkCircle: `<circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="1.9"/><polyline points="8.5 12.2 11 14.7 15.8 9.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>`,
+  bill: `<path d="M6 3.5h12v17l-2-1.4-2 1.4-2-1.4-2 1.4-2-1.4-2 1.4v-17Z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><line x1="9" y1="8.5" x2="15" y2="8.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><line x1="9" y1="12.5" x2="13.5" y2="12.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>`,
+  inbox: `<path d="M4 13.5 6.5 5h11L20 13.5V19a1.5 1.5 0 0 1-1.5 1.5h-13A1.5 1.5 0 0 1 4 19v-5.5Z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><path d="M4 13.5h4.5l1.3 2.5h4.4l1.3-2.5H20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>`,
+  split: `<circle cx="9.2" cy="12" r="5" fill="none" stroke="currentColor" stroke-width="1.8"/><circle cx="14.8" cy="12" r="5" fill="none" stroke="currentColor" stroke-width="1.8"/>`,
+  wallet: `<path d="M4 7.5A2.5 2.5 0 0 1 6.5 5H19a1 1 0 0 1 1 1v12a2 2 0 0 1-2 2H6.5A2.5 2.5 0 0 1 4 17.5v-10Z" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M15.5 11.5H20v3.5h-4.5a1.75 1.75 0 1 1 0-3.5Z" fill="none" stroke="currentColor" stroke-width="1.8"/>`,
+  chart: `<line x1="4" y1="19" x2="20" y2="19" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><rect x="6" y="12" width="3" height="7" rx="0.8" fill="none" stroke="currentColor" stroke-width="1.8"/><rect x="10.5" y="8" width="3" height="11" rx="0.8" fill="none" stroke="currentColor" stroke-width="1.8"/><rect x="15" y="5" width="3" height="14" rx="0.8" fill="none" stroke="currentColor" stroke-width="1.8"/>`,
+  shield: `<path d="M12 3 5 6v5.5c0 4.6 3 8.1 7 9.5 4-1.4 7-4.9 7-9.5V6l-7-3Z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><polyline points="9 12 11.2 14.2 15.2 9.8" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>`,
+  trophy: `<path d="M7.5 4.5h9v4.5a4.5 4.5 0 0 1-9 0V4.5Z" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M7.5 6.5H4.5v1.2a3 3 0 0 0 3 3M16.5 6.5h3v1.2a3 3 0 0 1-3 3" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><line x1="12" y1="13.5" x2="12" y2="18.5" stroke="currentColor" stroke-width="1.8"/><line x1="8.5" y1="19.5" x2="15.5" y2="19.5" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/>`,
+  star: `<polygon points="12 3.2 14.7 8.9 21 9.7 16.4 14.1 17.6 20.4 12 17.3 6.4 20.4 7.6 14.1 3 9.7 9.3 8.9 12 3.2" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>`,
+  sync: `<path d="M20 12a8 8 0 1 1-2.3-5.6" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/><polyline points="20 4 20 8.5 15.5 8.5" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>`,
+  arrowRight: `<line x1="5" y1="12" x2="19" y2="12" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><polyline points="13 6 19 12 13 18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>`,
+  target: `<circle cx="12" cy="12" r="8.5" fill="none" stroke="currentColor" stroke-width="1.8"/><circle cx="12" cy="12" r="4.5" fill="none" stroke="currentColor" stroke-width="1.8"/><circle cx="12" cy="12" r="1.4" fill="currentColor"/>`,
+  lock: `<rect x="5.5" y="10.5" width="13" height="9.5" rx="2" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M8.5 10.5V8a3.5 3.5 0 0 1 7 0v2.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>`,
+  spark: `<path d="M12 3 14 9l6 2-6 2-2 6-2-6-6-2 6-2 2-6Z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>`,
+  soundOn: `<polygon points="5 9.5 9 9.5 13.5 5.5 13.5 18.5 9 14.5 5 14.5 5 9.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><path d="M16.5 9a4.2 4.2 0 0 1 0 6M18.8 6.8a7.4 7.4 0 0 1 0 10.4" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>`,
+  soundOff: `<polygon points="5 9.5 9 9.5 13.5 5.5 13.5 18.5 9 14.5 5 14.5 5 9.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><line x1="16.5" y1="9.5" x2="21" y2="14.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><line x1="21" y1="9.5" x2="16.5" y2="14.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>`,
+  motion: `<circle cx="15.5" cy="12" r="5" fill="none" stroke="currentColor" stroke-width="1.8"/><line x1="4" y1="8.5" x2="9" y2="8.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><line x1="3" y1="12" x2="8" y2="12" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><line x1="5" y1="15.5" x2="9" y2="15.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>`,
+  close: `<line x1="6" y1="6" x2="18" y2="18" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><line x1="18" y1="6" x2="6" y2="18" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>`,
+  plus: `<line x1="12" y1="5" x2="12" y2="19" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><line x1="5" y1="12" x2="19" y2="12" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>`,
+  trash: `<path d="M4.5 7h15M9.5 7V5h5v2M7 7l1 12.5a1 1 0 0 0 1 .9h6a1 1 0 0 0 1-.9L17 7" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>`,
+  edit: `<path d="M4 20h4l10.5-10.5a2.1 2.1 0 0 0-3-3L5 17v3Z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>`,
+};
+
+function iconSvg(name, cls = "") {
+  const body = ICON_PATHS[name] || ICON_PATHS.spark;
+  const classAttr = cls ? ` class="${esc(cls)}"` : "";
+  return `<svg${classAttr} viewBox="0 0 24 24" width="16" height="16" fill="none" aria-hidden="true" focusable="false">${body}</svg>`;
+}
+
+const BADGE_GLYPHS = {
+  first_checkin: (fg) => `<polyline points="7 16 10.5 16 12.8 10 15.6 22 18.2 13.5 20.5 16 25 16" fill="none" stroke="${fg}" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>`,
+  streak_7: (fg) => `<path d="M16 7.5c1.5 3.4 5 5.6 5 9.8a5 5 0 0 1-10 0c0-1.9.8-3.6 2.1-4.8.2 1.4 1 2.4 2.1 2.7-.5-2.6.1-5.2.8-7.7Z" fill="none" stroke="${fg}" stroke-width="2" stroke-linejoin="round"/>`,
+  streak_30: (fg) => `<path d="M8.5 21h15l1.2-9-4.7 3.2L16 8.5l-4 6.7-4.7-3.2 1.2 9Z" fill="none" stroke="${fg}" stroke-width="1.9" stroke-linejoin="round"/><line x1="10" y1="23.8" x2="22" y2="23.8" stroke="${fg}" stroke-width="2" stroke-linecap="round"/>`,
+  first_bill_paid: (fg) => `<path d="M10.5 8h11v16l-2.2-1.4-2.2 1.4-2.2-1.4-2.2 1.4-2.2-1.4V8Z" fill="none" stroke="${fg}" stroke-width="1.8" stroke-linejoin="round"/><polyline points="13 15.2 15.2 17.5 19.3 12.8" fill="none" stroke="${fg}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>`,
+  bill_streak_5: (fg) => `<path d="M16 7 9.5 9.6v5.2c0 4.5 2.7 7.9 6.5 9.5 3.8-1.6 6.5-5 6.5-9.5V9.6L16 7Z" fill="none" stroke="${fg}" stroke-width="1.9" stroke-linejoin="round"/><polyline points="12.6 15.2 16 12.5 19.4 15.2" fill="none" stroke="${fg}" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/><polyline points="12.6 18.4 16 15.7 19.4 18.4" fill="none" stroke="${fg}" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>`,
+  zero_inbox: (fg) => `<path d="M8.5 16.5 10.6 9.5h10.8l2.1 7v5a1.5 1.5 0 0 1-1.5 1.5H10a1.5 1.5 0 0 1-1.5-1.5v-5Z" fill="none" stroke="${fg}" stroke-width="1.8" stroke-linejoin="round"/><polyline points="12.6 15.8 15.1 18.2 19.6 13" fill="none" stroke="${fg}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>`,
+  split_settler: (fg) => `<circle cx="13" cy="16" r="5" fill="none" stroke="${fg}" stroke-width="2"/><circle cx="19" cy="16" r="5" fill="none" stroke="${fg}" stroke-width="2"/><circle cx="16" cy="16" r="1.4" fill="${fg}"/>`,
+  budget_keeper: (fg) => `<path d="M16 7.2 9.5 9.8v5.2c0 4.3 2.7 7.6 6.5 9.2 3.8-1.6 6.5-4.9 6.5-9.2V9.8L16 7.2Z" fill="none" stroke="${fg}" stroke-width="1.8" stroke-linejoin="round"/><line x1="12.2" y1="18.2" x2="19.8" y2="18.2" stroke="${fg}" stroke-width="1.8" stroke-linecap="round"/><line x1="12.2" y1="14.5" x2="17.2" y2="14.5" stroke="${fg}" stroke-width="1.8" stroke-linecap="round"/>`,
+  savings_20: (fg) => `<circle cx="16" cy="16" r="7.5" fill="none" stroke="${fg}" stroke-width="1.8" stroke-opacity="0.45"/><path d="M16 8.5A7.5 7.5 0 0 1 23.2 13.8L16 16V8.5Z" fill="${fg}"/>`,
+  savings_35: (fg) => `<polygon points="16 7 23.5 13 20.5 23 11.5 23 8.5 13 16 7" fill="none" stroke="${fg}" stroke-width="1.9" stroke-linejoin="round"/><polyline points="12.5 17 16 12.2 19.5 17" fill="none" stroke="${fg}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><line x1="16" y1="12.5" x2="16" y2="19.8" stroke="${fg}" stroke-width="1.9" stroke-linecap="round"/>`,
+  portfolio_starter: (fg) => `<polyline points="9 20.5 13.2 16 16.8 18 22.8 10.8" fill="none" stroke="${fg}" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/><polyline points="18.8 10.5 23 10.5 23 14.8" fill="none" stroke="${fg}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><circle cx="13.2" cy="16" r="1.4" fill="${fg}"/>`,
+  fd_builder: (fg) => `<rect x="8.5" y="18.5" width="15" height="4.2" rx="1.2" fill="none" stroke="${fg}" stroke-width="1.8"/><rect x="10.2" y="13.5" width="11.6" height="4" rx="1.2" fill="none" stroke="${fg}" stroke-width="1.8"/><rect x="12" y="8.8" width="8" height="3.8" rx="1.2" fill="none" stroke="${fg}" stroke-width="1.8"/>`,
+  level_5: (fg) => `<polygon points="16 7.2 18.7 12.8 24.8 13.6 20.4 17.8 21.5 23.8 16 20.8 10.5 23.8 11.6 17.8 7.2 13.6 13.3 12.8 16 7.2" fill="none" stroke="${fg}" stroke-width="1.9" stroke-linejoin="round"/><circle cx="16" cy="16.2" r="2.2" fill="${fg}"/>`,
+  level_10: (fg) => `<polygon points="16 6.5 22.6 9.4 25.5 16 22.6 22.6 16 25.5 9.4 22.6 6.5 16 9.4 9.4 16 6.5" fill="none" stroke="${fg}" stroke-width="1.9" stroke-linejoin="round"/><polygon points="16 9.8 18.1 13.9 22.2 16 18.1 18.1 16 22.2 13.9 18.1 9.8 16 13.9 13.9 16 9.8" fill="${fg}"/>`,
+};
+
+function badgeSvg(key, unlocked = false) {
+  const isJade = key === "zero_inbox" || key === "split_settler" || key === "budget_keeper" || key === "portfolio_starter" || key === "fd_builder";
+  const ringStroke = unlocked ? (isJade ? "#0E7C66" : "#C98A00") : "var(--border-strong)";
+  const rimBg = unlocked ? (isJade ? "#0E7C66" : "#C98A00") : "var(--surface-2)";
+  const rimOpacity = unlocked ? "0.18" : "0.75";
+  const innerStroke = unlocked ? (isJade ? "#2DD4A8" : "#F4C430") : "var(--muted)";
+  const fg = unlocked ? (isJade ? "#0E7C66" : "#B87A00") : "var(--muted)";
+  const sheen = unlocked
+    ? `<path d="M8 10.5A11 11 0 0 1 24 10.5" fill="none" stroke="#FAFBFA" stroke-opacity="0.45" stroke-width="1.4" stroke-linecap="round"/>`
+    : "";
+  const glyph = (BADGE_GLYPHS[key] || BADGE_GLYPHS.level_5)(unlocked ? (isJade ? "#0B6653" : "#7A4F00") : fg);
+  const seal = unlocked
+    ? `<circle cx="16" cy="16" r="14" fill="${rimBg}" fill-opacity="${rimOpacity}" stroke="${ringStroke}" stroke-width="2"/><circle cx="16" cy="16" r="11.2" fill="none" stroke="${innerStroke}" stroke-width="1.3" stroke-opacity="0.85"/>${sheen}`
+    : `<circle cx="16" cy="16" r="14" fill="${rimBg}" fill-opacity="${rimOpacity}" stroke="${ringStroke}" stroke-width="1.6" stroke-dasharray="3 2.5"/><circle cx="16" cy="16" r="11" fill="none" stroke="${innerStroke}" stroke-width="1" stroke-opacity="0.35"/>`;
+  return `<svg viewBox="0 0 32 32" width="32" height="32" aria-hidden="true" focusable="false">${seal}${glyph}</svg>`;
+}
+
+/* ==========================================================================
+   Motion Engine, Rolling Numerals & Celebration FX (iOS / Android / Web)
+   ========================================================================== */
+const _counterRafs = new WeakMap();
+const _counterVals = new WeakMap();
+const _fxState = {
+  canvas: null,
+  ctx: null,
+  particles: [],
+  rings: [],
+  rafId: 0,
+  lastTs: 0,
+  resizeBound: false,
+};
+const _audioState = {
+  ctx: null,
+  unlockBound: false,
+};
+const _bannerQueue = [];
+let _bannerShowing = false;
+let _bannerTimer = null;
+let _revealObserver = null;
+let _resizeRaf = 0;
+
+function isReducedMotion() {
+  try {
+    if (window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches) return true;
+  } catch {}
+  return state.gamification?.preferences?.motion_mode === "reduced";
+}
+
+function applyMotionPreference(mode) {
+  const normalized = mode === "reduced" ? "reduced" : "full";
+  document.documentElement.dataset.motion = normalized;
+  if (normalized === "reduced") {
+    $$(".btn-magnetic").forEach((btn) => {
+      btn.style.transform = "";
+    });
+    $$("[data-reveal]:not(.is-visible)").forEach((el) => {
+      el.classList.add("is-visible");
+    });
+  }
+}
+
+function animateCounter(el, targetValue, formatter = (v) => String(Math.round(v))) {
+  if (!el) return;
+  const prevRaf = _counterRafs.get(el);
+  if (prevRaf) cancelAnimationFrame(prevRaf);
+  const target = Number(targetValue);
+  if (!Number.isFinite(target) || isReducedMotion()) {
+    el.textContent = formatter(Number.isFinite(target) ? target : 0);
+    _counterVals.set(el, Number.isFinite(target) ? target : 0);
+    return;
+  }
+  const startVal = _counterVals.has(el) ? Number(_counterVals.get(el)) : 0;
+  if (Math.abs(target - startVal) < 0.01) {
+    el.textContent = formatter(target);
+    _counterVals.set(el, target);
+    return;
+  }
+  const duration = 520;
+  const startTs = performance.now();
+  const step = (now) => {
+    const t = Math.min(1, Math.max(0, (now - startTs) / duration));
+    const eased = t === 1 ? 1 : 1 - Math.pow(2, -10 * t);
+    const val = startVal + (target - startVal) * eased;
+    el.textContent = formatter(val);
+    if (t < 1) {
+      _counterRafs.set(el, requestAnimationFrame(step));
+    } else {
+      _counterVals.set(el, target);
+      _counterRafs.delete(el);
+    }
+  };
+  _counterRafs.set(el, requestAnimationFrame(step));
+}
+
+function updateTabIndicator(activeBtn, opts = {}) {
+  const btn = activeBtn || $(".tab-btn.active");
+  if (!btn || btn.classList.contains("hidden")) return;
+  const nav = btn.closest(".tab-nav");
+  if (!nav) return;
+  const indicator = nav.querySelector(".tab-indicator");
+  if (!indicator) return;
+  const navRect = nav.getBoundingClientRect();
+  const btnRect = btn.getBoundingClientRect();
+  if (!btnRect.width || !navRect.width) return;
+
+  const x = btnRect.left - navRect.left + nav.scrollLeft;
+  const width = btnRect.width;
+  const firstPaint = !indicator.classList.contains("is-ready");
+
+  if (firstPaint) {
+    indicator.style.transition = "none";
+    indicator.style.width = `${width}px`;
+    indicator.style.transform = `translate3d(${x}px, 0, 0)`;
+    void indicator.offsetWidth;
+    indicator.style.transition = "";
+    indicator.classList.add("is-ready");
+  } else {
+    indicator.style.width = `${width}px`;
+    indicator.style.transform = `translate3d(${x}px, 0, 0)`;
+  }
+  nav.classList.add("has-indicator");
+
+  if (opts.scrollIntoView && typeof btn.scrollIntoView === "function") {
+    try {
+      btn.scrollIntoView({
+        behavior: isReducedMotion() ? "auto" : "smooth",
+        inline: "nearest",
+        block: "nearest",
+      });
+    } catch {}
+  }
+}
+
+function initMagneticButtons() {
+  let pointerFine = false;
+  try {
+    pointerFine = !!(window.matchMedia && window.matchMedia("(hover: hover) and (pointer: fine)").matches);
+  } catch {
+    return;
+  }
+  if (!pointerFine) return;
+  $$(".btn-magnetic").forEach((btn) => {
+    if (btn.dataset.magneticBound === "1") return;
+    btn.dataset.magneticBound = "1";
+    let rafId = 0;
+    const onMove = (e) => {
+      if (isReducedMotion() || btn.disabled) return;
+      const r = btn.getBoundingClientRect();
+      if (!r.width || !r.height) return;
+      const dx = (e.clientX - (r.left + r.width / 2)) * 0.14;
+      const dy = (e.clientY - (r.top + r.height / 2)) * 0.14;
+      const cx = Math.max(-5, Math.min(5, dx));
+      const cy = Math.max(-4, Math.min(4, dy));
+      if (rafId) cancelAnimationFrame(rafId);
+      rafId = requestAnimationFrame(() => {
+        btn.style.transform = `translate3d(${cx.toFixed(1)}px, ${cy.toFixed(1)}px, 0)`;
+        rafId = 0;
+      });
+    };
+    const onReset = () => {
+      if (rafId) cancelAnimationFrame(rafId);
+      rafId = 0;
+      btn.style.transform = "";
+    };
+    btn.addEventListener("pointermove", onMove, { passive: true });
+    btn.addEventListener("pointerleave", onReset);
+    btn.addEventListener("blur", onReset);
+  });
+}
+
+function initScrollReveals() {
+  const els = $$("[data-reveal]:not(.is-visible)");
+  if (!els.length) return;
+  if (isReducedMotion() || typeof IntersectionObserver !== "function") {
+    els.forEach((el) => el.classList.add("is-visible"));
+    return;
+  }
+  if (!_revealObserver) {
+    _revealObserver = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          if (entry.isIntersecting || entry.boundingClientRect.top <= window.innerHeight) {
+            entry.target.classList.add("is-visible");
+            _revealObserver.unobserve(entry.target);
+          }
+        }
+      },
+      { threshold: 0.04, rootMargin: "0px 0px 40px 0px" }
+    );
+  }
+  const vh = window.innerHeight || 800;
+  for (const el of els) {
+    const r = el.getBoundingClientRect();
+    if (r.top < vh + 40 && r.bottom >= -40) {
+      el.classList.add("is-visible");
+    } else {
+      _revealObserver.observe(el);
+    }
+  }
+}
+
+function triggerHaptic(pattern = 8) {
+  try {
+    if (typeof navigator !== "undefined" && typeof navigator.vibrate === "function" && !isReducedMotion()) {
+      navigator.vibrate(pattern);
+    }
+  } catch {
+    // Safe no-op on iOS Safari and unsupported browsers
+  }
+}
+
+function _getAudioContext() {
+  const AudioCtx = window.AudioContext || window.webkitAudioContext;
+  if (!AudioCtx) return null;
+  if (!_audioState.ctx) {
+    try {
+      _audioState.ctx = new AudioCtx();
+    } catch {
+      return null;
+    }
+  }
+  return _audioState.ctx;
+}
+
+function _bindAudioUnlock() {
+  if (_audioState.unlockBound) return;
+  _audioState.unlockBound = true;
+  const unlock = () => {
+    if (!state.gamification?.preferences?.sound_enabled) return;
+    const ctx = _getAudioContext();
+    if (!ctx) return;
+    if (ctx.state === "suspended") {
+      ctx.resume().then(() => {
+        if (ctx.state === "running") {
+          document.removeEventListener("pointerdown", unlock);
+          document.removeEventListener("keydown", unlock);
+        }
+      }).catch(() => {});
+      return;
+    }
+    if (ctx.state === "running") {
+      document.removeEventListener("pointerdown", unlock);
+      document.removeEventListener("keydown", unlock);
+    }
+  };
+  document.addEventListener("pointerdown", unlock, { passive: true });
+  document.addEventListener("keydown", unlock, { passive: true });
+}
+
+function playChime(kind = "xp") {
+  if (!state.gamification?.preferences?.sound_enabled) return;
+  const ctx = _getAudioContext();
+  if (!ctx) return;
+  try {
+    if (ctx.state === "suspended") {
+      ctx.resume().catch(() => {});
+    }
+    const now = ctx.currentTime;
+    const presets = {
+      xp: [
+        { freq: 587.33, start: 0, dur: 0.16, gain: 0.045 },
+        { freq: 880.0, start: 0.055, dur: 0.21, gain: 0.04 },
+      ],
+      badge: [
+        { freq: 523.25, start: 0, dur: 0.16, gain: 0.045 },
+        { freq: 659.25, start: 0.06, dur: 0.18, gain: 0.045 },
+        { freq: 1046.5, start: 0.12, dur: 0.16, gain: 0.05 },
+      ],
+      level: [
+        { freq: 523.25, start: 0, dur: 0.18, gain: 0.05 },
+        { freq: 783.99, start: 0.065, dur: 0.18, gain: 0.05 },
+        { freq: 1046.5, start: 0.12, dur: 0.16, gain: 0.055 },
+      ],
+    };
+    const notes = presets[kind] || presets.xp;
+    for (const n of notes) {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = "sine";
+      osc.frequency.setValueAtTime(n.freq, now + n.start);
+      const peak = Math.min(0.06, n.gain);
+      const end = Math.min(now + 0.28, now + n.start + n.dur);
+      gain.gain.setValueAtTime(0.0001, now + n.start);
+      gain.gain.exponentialRampToValueAtTime(peak, now + n.start + 0.018);
+      gain.gain.exponentialRampToValueAtTime(0.0001, end);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(now + n.start);
+      osc.stop(end + 0.01);
+    }
+  } catch {
+    // Never break user flows if Web Audio is blocked
+  }
+}
+
+function _ensureFxCanvas() {
+  let canvas = $("#fx-canvas");
+  if (!canvas) {
+    canvas = document.createElement("canvas");
+    canvas.id = "fx-canvas";
+    canvas.className = "fx-canvas";
+    canvas.setAttribute("aria-hidden", "true");
+    document.body.appendChild(canvas);
+  }
+  if (_fxState.canvas !== canvas) {
+    _fxState.canvas = canvas;
+    _fxState.ctx = canvas.getContext ? canvas.getContext("2d") : null;
+  }
+  if (!_fxState.ctx) return null;
+  const dpr = Math.min(2, window.devicePixelRatio || 1);
+  const w = window.innerWidth || 1;
+  const h = window.innerHeight || 1;
+  if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
+    canvas.width = Math.round(w * dpr);
+    canvas.height = Math.round(h * dpr);
+    canvas.style.width = `${w}px`;
+    canvas.style.height = `${h}px`;
+  }
+  _fxState.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  if (!_fxState.resizeBound) {
+    _fxState.resizeBound = true;
+    window.addEventListener(
+      "resize",
+      () => {
+        if (_fxState.rafId) _ensureFxCanvas();
+      },
+      { passive: true }
+    );
+  }
+  return _fxState.ctx;
+}
+
+function _originCoords(originEl) {
+  const vw = window.innerWidth || 390;
+  const vh = window.innerHeight || 700;
+  if (originEl && typeof originEl.getBoundingClientRect === "function") {
+    const r = originEl.getBoundingClientRect();
+    if (r.width || r.height) {
+      return {
+        x: Math.max(24, Math.min(vw - 24, r.left + r.width / 2)),
+        y: Math.max(24, Math.min(vh - 24, r.top + r.height / 2)),
+      };
+    }
+  }
+  return { x: vw / 2, y: vh * 0.34 };
+}
+
+function _tickFx(ts) {
+  const ctx = _fxState.ctx;
+  if (!ctx) {
+    _fxState.rafId = 0;
+    return;
+  }
+  const dt = Math.min(0.05, Math.max(0.001, (ts - (_fxState.lastTs || ts)) / 1000));
+  _fxState.lastTs = ts;
+  const w = window.innerWidth || 1;
+  const h = window.innerHeight || 1;
+  ctx.clearRect(0, 0, w, h);
+
+  // Expanding geometric shockwave rings
+  for (let i = _fxState.rings.length - 1; i >= 0; i -= 1) {
+    const ring = _fxState.rings[i];
+    ring.age += dt;
+    if (ring.age >= ring.life) {
+      _fxState.rings.splice(i, 1);
+      continue;
+    }
+    const p = ring.age / ring.life;
+    const eased = 1 - Math.pow(1 - p, 3);
+    const radius = ring.r0 + (ring.r1 - ring.r0) * eased;
+    ctx.save();
+    ctx.globalAlpha = (1 - p) * 0.55;
+    ctx.strokeStyle = ring.color;
+    ctx.lineWidth = Math.max(1, 3 * (1 - p));
+    ctx.beginPath();
+    ctx.arc(ring.x, ring.y, radius, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  // Geometric particles (shards, squares, dots)
+  for (let i = _fxState.particles.length - 1; i >= 0; i -= 1) {
+    const pt = _fxState.particles[i];
+    pt.age += dt;
+    if (pt.age >= pt.life) {
+      _fxState.particles.splice(i, 1);
+      continue;
+    }
+    pt.vy += pt.gravity * dt;
+    pt.vx *= pt.drag;
+    pt.x += pt.vx * dt;
+    pt.y += pt.vy * dt;
+    pt.rot += pt.vrot * dt;
+    const p = pt.age / pt.life;
+    const alpha = p > 0.65 ? Math.max(0, 1 - (p - 0.65) / 0.35) : 1;
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    ctx.translate(pt.x, pt.y);
+    ctx.rotate(pt.rot);
+    ctx.fillStyle = pt.color;
+    if (pt.shape === "rect") {
+      ctx.fillRect(-pt.size, -pt.size * 0.52, pt.size * 2, pt.size * 1.04);
+    } else if (pt.shape === "diamond") {
+      ctx.beginPath();
+      ctx.moveTo(0, -pt.size);
+      ctx.lineTo(pt.size * 0.78, 0);
+      ctx.lineTo(0, pt.size);
+      ctx.lineTo(-pt.size * 0.78, 0);
+      ctx.closePath();
+      ctx.fill();
+    } else {
+      ctx.beginPath();
+      ctx.arc(0, 0, pt.size * 0.68, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
+  }
+
+  if (_fxState.particles.length || _fxState.rings.length) {
+    _fxState.rafId = requestAnimationFrame(_tickFx);
+  } else {
+    ctx.clearRect(0, 0, w, h);
+    _fxState.rafId = 0;
+    _fxState.lastTs = 0;
+  }
+}
+
+function celebrateBurst(originEl, intensity = "normal") {
+  if (isReducedMotion()) return;
+  const ctx = _ensureFxCanvas();
+  if (!ctx) return;
+  const { x, y } = _originCoords(originEl);
+  const palette = ["#0E7C66", "#2DD4A8", "#F4C430", "#C98A00", "#F97066"];
+  const shapes = ["rect", "diamond", "dot"];
+  const targetCount = intensity === "big" ? 42 : intensity === "small" ? 18 : 28;
+  const room = Math.max(0, 42 - _fxState.particles.length);
+  const count = Math.min(targetCount, room);
+
+  for (let i = 0; i < count; i += 1) {
+    const angle = (Math.PI * 2 * i) / Math.max(1, count) + (Math.random() - 0.5) * 0.45;
+    const speed = (intensity === "big" ? 160 : 120) + Math.random() * (intensity === "big" ? 190 : 140);
+    _fxState.particles.push({
+      x,
+      y,
+      vx: Math.cos(angle) * speed,
+      vy: Math.sin(angle) * speed - (intensity === "big" ? 95 : 70),
+      gravity: 420 + Math.random() * 160,
+      drag: 0.985,
+      size: 3.4 + Math.random() * 3.2,
+      rot: Math.random() * Math.PI * 2,
+      vrot: (Math.random() - 0.5) * 10,
+      life: 0.62 + Math.random() * 0.42, // <= 1.04s
+      age: 0,
+      color: palette[i % palette.length],
+      shape: shapes[i % shapes.length],
+    });
+  }
+
+  _fxState.rings.push({
+    x,
+    y,
+    r0: 10,
+    r1: intensity === "big" ? 96 : 64,
+    life: 0.48,
+    age: 0,
+    color: intensity === "big" ? "#F4C430" : "#2DD4A8",
+  });
+
+  if (!_fxState.rafId) {
+    _fxState.lastTs = performance.now();
+    _fxState.rafId = requestAnimationFrame(_tickFx);
+  }
+}
+
+function floatXp(originEl, text, variant = "gold") {
+  if (!text) return;
+  const { x, y } = _originCoords(originEl);
+  const vw = window.innerWidth || 390;
+  const vh = window.innerHeight || 700;
+  const pill = document.createElement("div");
+  pill.className = variant === "jade" ? "xp-float is-jade" : "xp-float";
+  pill.textContent = String(text);
+  pill.style.left = `${Math.max(56, Math.min(vw - 56, x))}px`;
+  pill.style.top = `${Math.max(36, Math.min(vh - 48, y - 10))}px`;
+  document.body.appendChild(pill);
+  let removed = false;
+  const cleanup = () => {
+    if (removed) return;
+    removed = true;
+    pill.remove();
+  };
+  pill.addEventListener("animationend", cleanup, { once: true });
+  setTimeout(cleanup, 1100);
+}
+
+function _pumpBadgeBanner() {
+  if (_bannerShowing || !_bannerQueue.length) return;
+  _bannerShowing = true;
+  const item = _bannerQueue.shift();
+  let banner = $("#badge-pop-banner");
+  if (!banner) {
+    banner = document.createElement("div");
+    banner.id = "badge-pop-banner";
+    banner.className = "badge-pop-banner hidden";
+    banner.setAttribute("role", "status");
+    banner.setAttribute("aria-live", "polite");
+    document.body.appendChild(banner);
+  }
+  const medalHtml = item.badgeKey
+    ? badgeSvg(item.badgeKey, true)
+    : iconSvg(item.isLevelUp ? "trophy" : "spark", "badge-pop-icon");
+  banner.innerHTML = `
+    <div class="badge-medallion">${medalHtml}</div>
+    <div>
+      <div class="badge-pop-title">${esc(item.title || "Achievement Unlocked")}</div>
+      ${item.subtitle ? `<div class="badge-pop-sub">${esc(item.subtitle)}</div>` : ""}
+    </div>
+  `;
+  banner.classList.remove("hidden");
+  // Restart spring animation cleanly when consecutive banners fire
+  banner.style.animation = "none";
+  void banner.offsetWidth;
+  banner.style.animation = "";
+
+  clearTimeout(_bannerTimer);
+  _bannerTimer = setTimeout(() => {
+    banner.classList.add("hidden");
+    _bannerShowing = false;
+    if (_bannerQueue.length) {
+      setTimeout(_pumpBadgeBanner, 180);
+    }
+  }, item.isLevelUp ? 3600 : 3000);
+}
+
+function showBadgeBanner(item) {
+  if (!item) return;
+  _bannerQueue.push(item);
+  _pumpBadgeBanner();
+}
+
+function _syncTopbarXpFromState() {
+  const g = state.gamification;
+  if (!g || !g.level) return;
+  const lvlEl = $("#xp-pill-lvl");
+  const xpEl = $("#xp-pill-xp");
+  const fillEl = $("#xp-pill-fill");
+  const streakEl = $("#xp-pill-streak");
+  if (lvlEl) lvlEl.textContent = String(g.level.level || 1);
+  if (xpEl) xpEl.textContent = `${Number(g.level.total_xp || 0).toLocaleString("en-IN")} XP`;
+  if (fillEl) fillEl.style.width = `${Math.max(0, Math.min(100, Number(g.level.progress_pct || 0)))}%`;
+  if (streakEl) streakEl.textContent = `${Number(g.streaks?.checkin_streak || 0)}d`;
+}
+
+function handleGamificationDelta(delta, originEl = null) {
+  if (!delta || typeof delta !== "object") return;
+  const xpGained = Number(delta.xp_gained || 0);
+  const newBadges = Array.isArray(delta.new_badges) ? delta.new_badges : [];
+  const levelUp = delta.level_up && typeof delta.level_up === "object" ? delta.level_up : null;
+  const questsCompleted = Array.isArray(delta.quests_completed) ? delta.quests_completed : [];
+  if (xpGained <= 0 && !newBadges.length && !levelUp && !questsCompleted.length) return;
+
+  // Optimistically nudge cached state so topbar pill updates instantly
+  if (xpGained > 0 && state.gamification?.level) {
+    const nextXp = Math.max(0, Number(state.gamification.level.total_xp || 0) + xpGained);
+    const lvl = Math.floor(Math.sqrt(nextXp / 100)) + 1;
+    const floor = (lvl - 1) * (lvl - 1) * 100;
+    const ceil = lvl * lvl * 100;
+    const pct = Math.min(100, Math.max(0, ((nextXp - floor) / Math.max(1, ceil - floor)) * 100));
+    state.gamification.level.total_xp = nextXp;
+    state.gamification.level.level = lvl;
+    state.gamification.level.level_floor_xp = floor;
+    state.gamification.level.next_level_xp = ceil;
+    state.gamification.level.progress_pct = Math.round(pct * 10) / 10;
+    if (levelUp?.title) state.gamification.level.title = levelUp.title;
+    _syncTopbarXpFromState();
+  }
+
+  const ringWrap = $(".momentum-ring-wrap");
+  if (ringWrap && !isReducedMotion()) {
+    ringWrap.classList.remove("is-popping");
+    void ringWrap.offsetWidth;
+    ringWrap.classList.add("is-popping");
+  }
+
+  if (xpGained > 0) {
+    floatXp(originEl, `+${xpGained} XP`, levelUp || newBadges.length ? "gold" : "jade");
+  }
+
+  if (levelUp) {
+    celebrateBurst(originEl, "big");
+    triggerHaptic([16, 28, 22]);
+    playChime("level");
+    showBadgeBanner({
+      title: `Level ${levelUp.to_level || ""} Reached`,
+      subtitle: levelUp.title || "Momentum unlocked",
+      isLevelUp: true,
+    });
+  } else if (newBadges.length) {
+    celebrateBurst(originEl, "big");
+    triggerHaptic([14, 30, 18]);
+    playChime("badge");
+  } else if (questsCompleted.length || xpGained > 0) {
+    celebrateBurst(originEl, questsCompleted.length ? "normal" : "small");
+    triggerHaptic(xpGained >= 20 ? [12, 24, 12] : 8);
+    playChime(questsCompleted.length ? "badge" : "xp");
+  }
+
+  for (const b of newBadges) {
+    showBadgeBanner({
+      title: b.title || "Badge Unlocked",
+      subtitle: b.description || "",
+      badgeKey: b.key || "",
+      isLevelUp: false,
+    });
+  }
 }
 
 const MONTH_NAMES_SHORT = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
@@ -186,8 +858,31 @@ async function boot() {
   if ("serviceWorker" in navigator) {
     navigator.serviceWorker.register("/sw.js").catch(() => {});
   }
+  applyMotionPreference(state.gamification?.preferences?.motion_mode || "full");
+  _bindAudioUnlock();
+  window.addEventListener(
+    "resize",
+    () => {
+      if (_resizeRaf) cancelAnimationFrame(_resizeRaf);
+      _resizeRaf = requestAnimationFrame(() => {
+        _resizeRaf = 0;
+        updateTabIndicator();
+      });
+    },
+    { passive: true }
+  );
+  window.addEventListener(
+    "scroll",
+    () => {
+      const tb = $(".topbar");
+      if (tb) tb.classList.toggle("is-scrolled", window.scrollY > 4);
+    },
+    { passive: true }
+  );
   updateMonthNav();
   wireEvents();
+  initMagneticButtons();
+  initScrollReveals();
   await checkAuth();
 }
 
@@ -243,6 +938,7 @@ async function checkAuth() {
     if (!isAdmin && state.tab === "settings") state.tab = "overview";
     await loadCoreData();
     await loadTab(state.tab);
+    requestAnimationFrame(() => updateTabIndicator());
     refreshBillsBadge();
     return;
   }
@@ -284,8 +980,19 @@ async function loadTab(tab) {
   const isAdmin = (state.user?.role || "member") === "admin";
   if (tab === "settings" && !isAdmin) tab = "overview";
   state.tab = tab;
-  $$(".tab-btn").forEach((b) => b.classList.toggle("active", b.dataset.tab === tab));
-  $$(".tab-panel").forEach((p) => p.classList.toggle("active", p.id === `tab-${tab}`));
+  let activeBtn = null;
+  $$(".tab-btn").forEach((b) => {
+    const isAct = b.dataset.tab === tab;
+    b.classList.toggle("active", isAct);
+    if (isAct) activeBtn = b;
+  });
+  let activePanel = null;
+  $$(".tab-panel").forEach((p) => {
+    const isAct = p.id === `tab-${tab}`;
+    p.classList.toggle("active", isAct);
+    if (isAct) activePanel = p;
+  });
+  requestAnimationFrame(() => updateTabIndicator(activeBtn, { scrollIntoView: true }));
   try {
     if (tab === "overview") await renderOverview();
     if (tab === "insights") await renderInsights();
@@ -298,6 +1005,12 @@ async function loadTab(tab) {
     if (tab === "settings") await renderSettings();
   } catch (err) {
     toast(err.message);
+  } finally {
+    initScrollReveals();
+    initMagneticButtons();
+    if (activePanel && tab !== "map") {
+      requestAnimationFrame(() => updateTabIndicator(activeBtn));
+    }
   }
 }
 
@@ -310,7 +1023,7 @@ function shortAmt(val) {
   return String(Math.round(n));
 }
 
-const CHART_PALETTE = ["#0f6e5b", "#2563eb", "#d97706", "#dc2626", "#7c3aed", "#0891b2", "#db2777", "#65a30d"];
+const CHART_PALETTE = ["#0E7C66", "#2563eb", "#d97706", "#dc2626", "#7c3aed", "#0891b2", "#db2777", "#65a30d"];
 
 function buildPortfolioSummaryHtml(pf, trendSeries, depData = null) {
   const holdings = (pf?.holdings || []).slice();
@@ -382,7 +1095,7 @@ function buildPortfolioSummaryHtml(pf, trendSeries, depData = null) {
 
   // Exact allocation computed directly from holdings so mutual funds & crypto are tracked separately
   const buckets = [
-    { key: "indstocks", label: "IN Stocks", color: "#0f6e5b", val: 0 },
+    { key: "indstocks", label: "IN Stocks", color: "#0E7C66", val: 0 },
     { key: "indmoney_us", label: "US Stocks", color: "#2563eb", val: 0 },
     { key: "mutual_funds", label: "Mutual Funds", color: "#d97706", val: 0 },
     { key: "crypto", label: "Crypto", color: "#7c3aed", val: 0 },
@@ -515,7 +1228,7 @@ function buildTrendBarSvg(series, startMonth) {
     const clusterW = barW * 3 + barGap * 2;
     const gx = padL + idx * groupW + (groupW - clusterW) / 2;
     const items = [
-      { v: Number(s.income || 0), c: "#0f6e5b", name: "Income" },
+      { v: Number(s.income || 0), c: "#0E7C66", name: "Income" },
       { v: Number(s.net_spend || 0), c: "#dc2626", name: "Net Spend" },
       { v: Number(s.investments || 0), c: "#2563eb", name: "Invest" },
     ];
@@ -535,7 +1248,7 @@ function buildTrendBarSvg(series, startMonth) {
 
   return `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="Monthly Income, Net Spend, and Investments">${grid}${bars}</svg>
     <div class="chart-legend">
-      <span><i class="chart-legend-dot" style="background:#0f6e5b"></i>Income</span>
+      <span><i class="chart-legend-dot" style="background:#0E7C66"></i>Income</span>
       <span><i class="chart-legend-dot" style="background:#dc2626"></i>Net Spend</span>
       <span><i class="chart-legend-dot" style="background:#2563eb"></i>Investments</span>
     </div>`;
@@ -594,7 +1307,7 @@ function buildNetWorthLineSvg(series) {
   const linePts = pts.map((p, i) => `${x(i).toFixed(1)},${y(p.net_worth).toFixed(1)}`).join(" ");
   const areaPts = `${x(0).toFixed(1)},${padT + chartH} ${linePts} ${x(pts.length - 1).toFixed(1)},${padT + chartH}`;
   const dots = pts
-    .map((p, i) => `<circle cx="${x(i).toFixed(1)}" cy="${y(p.net_worth).toFixed(1)}" r="4" fill="#0f6e5b"><title>${esc(p.month)}: ${esc(money(p.net_worth))}</title></circle><text x="${x(i).toFixed(1)}" y="${H - 8}" text-anchor="middle" font-size="9.5" fill="var(--muted)">${esc(String(p.month).slice(2))}</text>`)
+    .map((p, i) => `<circle cx="${x(i).toFixed(1)}" cy="${y(p.net_worth).toFixed(1)}" r="4" fill="#0E7C66"><title>${esc(p.month)}: ${esc(money(p.net_worth))}</title></circle><text x="${x(i).toFixed(1)}" y="${H - 8}" text-anchor="middle" font-size="9.5" fill="var(--muted)">${esc(String(p.month).slice(2))}</text>`)
     .join("");
   const last = pts[pts.length - 1];
   return `<div class="muted small" style="margin-bottom:4px">Latest (${esc(last.month)}): <strong>${money(last.net_worth)}</strong></div>
@@ -603,8 +1316,8 @@ function buildNetWorthLineSvg(series) {
       <line x1="${padL}" y1="${padT + chartH}" x2="${W - padR}" y2="${padT + chartH}" stroke="var(--border)"/>
       <text x="${padL - 6}" y="${padT + 4}" text-anchor="end" font-size="9" fill="var(--muted)">${esc(shortAmt(maxV))}</text>
       <text x="${padL - 6}" y="${padT + chartH + 3}" text-anchor="end" font-size="9" fill="var(--muted)">${esc(shortAmt(minV))}</text>
-      <polygon points="${areaPts}" fill="#0f6e5b" fill-opacity="0.14"/>
-      <polyline points="${linePts}" fill="none" stroke="#0f6e5b" stroke-width="2.5" stroke-linejoin="round"/>
+      <polygon points="${areaPts}" fill="#0E7C66" fill-opacity="0.14"/>
+      <polyline points="${linePts}" fill="none" stroke="#0E7C66" stroke-width="2.5" stroke-linejoin="round"/>
       ${dots}
     </svg>`;
 }
@@ -1257,7 +1970,7 @@ function buildPortfolioDailyBarSvg(hist, baseCur) {
   series.forEach((s, idx) => {
     const x = padL + idx * slotW + (slotW - barW) / 2;
     const segs = [
-      { v: Number(s.in_value || 0), c: "#0f6e5b", name: "IN Stocks" },
+      { v: Number(s.in_value || 0), c: "#0E7C66", name: "IN Stocks" },
       { v: Number(s.us_value || 0), c: "#2563eb", name: "US Stocks" },
       { v: Number(s.mf_value || 0), c: "#d97706", name: "Mutual Funds" },
       { v: Number(s.crypto_value || 0), c: "#7c3aed", name: "Crypto" },
@@ -1299,7 +2012,7 @@ function buildPortfolioDailyBarSvg(hist, baseCur) {
     </div>
     <div class="chart-box"><svg viewBox="0 0 ${W} ${H}" role="img" aria-label="Daily portfolio value stacked bar chart">${grid}${bars}</svg></div>
     <div class="chart-legend">
-      <span><i class="chart-legend-dot" style="background:#0f6e5b"></i>IN Stocks</span>
+      <span><i class="chart-legend-dot" style="background:#0E7C66"></i>IN Stocks</span>
       <span><i class="chart-legend-dot" style="background:#2563eb"></i>US Stocks</span>
       <span><i class="chart-legend-dot" style="background:#d97706"></i>Mutual Funds</span>
       <span><i class="chart-legend-dot" style="background:#7c3aed"></i>Crypto</span>
@@ -1907,7 +2620,7 @@ async function renderOverviewMap() {
       const radius = Math.max(8, Math.min(24, 8 + Math.sqrt(ratio) * 16));
       const marker = window.L.circleMarker([lat, lng], {
         radius,
-        color: ratio >= 0.65 && spend > 0 ? "#b45309" : "#0f6e5b",
+        color: ratio >= 0.65 && spend > 0 ? "#b45309" : "#0E7C66",
         weight: 2,
         fillColor: ratio >= 0.65 && spend > 0 ? "#f59e0b" : "#14b898",
         fillOpacity: 0.72,
@@ -3881,7 +4594,7 @@ async function renderMap() {
         ? "#b45309"
         : sem === "HOME" || sem === "WORK" || sem === "INFERRED_HOME" || sem === "INFERRED_WORK"
         ? "#1d4ed8"
-        : "#0f6e5b";
+        : "#0E7C66";
     const fillColor =
       ratio >= 0.65 && spend > 0
         ? "#f59e0b"
@@ -4740,9 +5453,13 @@ function wireEvents() {
     btn.onclick = () => openDashboardBreakdownModal(btn.dataset.breakdown);
   });
   async function triggerPullAll(btn, onDone) {
-    const orig = btn.textContent;
+    const labelEl = btn.querySelector(".btn-label");
+    const hasIcon = !!btn.querySelector(".sync-icon");
+    const orig = labelEl ? labelEl.textContent : hasIcon ? "" : btn.textContent;
     btn.disabled = true;
-    btn.textContent = "Pulling...";
+    btn.classList.add("is-syncing");
+    if (labelEl) labelEl.textContent = "Pulling...";
+    else if (!hasIcon) btn.textContent = "Pulling...";
     try {
       const res = await api("/api/sync", { method: "POST", body: {} });
       toast(formatSyncToast(res.results));
@@ -4751,7 +5468,9 @@ function wireEvents() {
       toast(err.message);
     } finally {
       btn.disabled = false;
-      btn.textContent = orig;
+      btn.classList.remove("is-syncing");
+      if (labelEl) labelEl.textContent = orig;
+      else if (!hasIcon) btn.textContent = orig;
     }
   }
   $("#btn-sync-top").onclick = () => triggerPullAll($("#btn-sync-top"), () => loadTab(state.tab));
