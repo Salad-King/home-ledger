@@ -181,7 +181,35 @@ function badgeSvg(key, unlocked = false) {
    Motion Engine, Rolling Numerals & Celebration FX (iOS / Android / Web)
    ========================================================================== */
 const _counterRafs = new WeakMap();
-const _counterVals = new WeakMap();
+const _counterVals = new Map();
+
+function resetCounters() {
+  for (const el of _counterVals.keys()) {
+    const rafId = _counterRafs.get(el);
+    if (rafId) {
+      cancelAnimationFrame(rafId);
+      _counterRafs.delete(el);
+    }
+  }
+  _counterVals.clear();
+  for (const sel of [
+    "#stat-home-total",
+    "#stat-personal-spend",
+    "#stat-investments",
+    "#stat-bills-due",
+    "#stat-net-portfolio",
+  ]) {
+    const el = $(sel);
+    if (el) {
+      const rafId = _counterRafs.get(el);
+      if (rafId) {
+        cancelAnimationFrame(rafId);
+        _counterRafs.delete(el);
+      }
+      el.textContent = "₹0.00";
+    }
+  }
+}
 const _fxState = {
   canvas: null,
   ctx: null,
@@ -713,7 +741,7 @@ function _syncTopbarXpFromState() {
   if (streakEl) streakEl.textContent = `${Number(g.streaks?.checkin ?? g.state?.checkin_streak ?? 0)}d`;
 }
 
-function handleGamificationDelta(delta, originEl = null) {
+function handleGamificationDelta(delta, originEl = null, opts = {}) {
   if (!delta || typeof delta !== "object") return;
   const xpGained = Number(delta.xp_gained || 0);
   const newBadges = Array.isArray(delta.new_badges) ? delta.new_badges : [];
@@ -722,7 +750,7 @@ function handleGamificationDelta(delta, originEl = null) {
   if (xpGained <= 0 && !newBadges.length && !levelUp && !questsCompleted.length) return;
 
   // Optimistically nudge cached state so topbar pill updates instantly
-  if (xpGained > 0 && state.gamification?.level) {
+  if (!opts.skipOptimisticXp && xpGained > 0 && state.gamification?.level) {
     const nextXp = Math.max(0, Number(state.gamification.level.total_xp || 0) + xpGained);
     const lvl = Math.floor(Math.sqrt(nextXp / 100)) + 1;
     const floor = (lvl - 1) * (lvl - 1) * 100;
@@ -1149,7 +1177,7 @@ async function loadGamification(month = state.month) {
   }
 }
 
-async function saveGamificationPreference(patch, originEl = null) {
+async function saveGamificationPreference(patch) {
   try {
     const res = await api("/api/gamification/preferences", {
       method: "POST",
@@ -1171,9 +1199,6 @@ async function saveGamificationPreference(patch, originEl = null) {
         ? `Motion set to ${prefs.motion_mode === "reduced" ? "Reduced" : "Full"}`
         : `Celebration sounds ${prefs.sound_enabled ? "enabled" : "muted"}`
     );
-    if (originEl && typeof originEl.blur === "function") {
-      // keep focus accessible without stealing
-    }
   } catch (err) {
     toast(err.message);
   }
@@ -1403,6 +1428,7 @@ async function checkAuth() {
   }
 
   state.gamification = null;
+  resetCounters();
   closeTrophyDrawer();
   closeChallengeModal();
   applyMotionPreference("full");
@@ -5955,11 +5981,24 @@ function wireEvents() {
     if (!e.target.closest(".month-nav")) closeMonthPopover();
   });
   document.addEventListener("keydown", (e) => {
-    if (e.key === "Escape") {
-      closeMonthPopover();
-      closeTrophyDrawer();
+    if (e.key !== "Escape") return;
+    const chModal = $("#challenge-modal");
+    if (chModal && !chModal.classList.contains("hidden")) {
       closeChallengeModal();
-      if (!$("#modal-backdrop").classList.contains("hidden")) closeModal();
+      return;
+    }
+    const genModal = $("#modal-backdrop");
+    if (genModal && !genModal.classList.contains("hidden")) {
+      closeModal();
+      return;
+    }
+    if (isTrophyDrawerOpen()) {
+      closeTrophyDrawer();
+      return;
+    }
+    const monthPop = $("#month-popover");
+    if (monthPop && !monthPop.classList.contains("hidden")) {
+      closeMonthPopover();
     }
   });
   const btnXpPill = $("#btn-xp-pill");
@@ -5978,20 +6017,34 @@ function wireEvents() {
       btnClaimPulse.disabled = true;
       try {
         const res = await api("/api/gamification/checkin", { method: "POST", body: {} });
+        const viewingOtherMonth = !!(
+          res.gamification &&
+          state.month &&
+          res.gamification.month &&
+          res.gamification.month !== state.month
+        );
         if (res.gamification) {
-          state.gamification = res.gamification;
-          applyMotionPreference(res.gamification.preferences?.motion_mode || "full");
+          const prev = state.gamification;
+          state.gamification = viewingOtherMonth
+            ? {
+                ...res.gamification,
+                month: state.month,
+                challenges: prev && prev.month === state.month ? prev.challenges || [] : [],
+              }
+            : res.gamification;
+          applyMotionPreference(state.gamification.preferences?.motion_mode || "full");
           _syncTopbarXpFromState();
-          renderPulseMomentum(res.gamification);
-          renderHomeChallenges(res.gamification);
-          if (isTrophyDrawerOpen()) renderTrophyDrawer(res.gamification);
+          renderPulseMomentum(state.gamification);
+          if (!viewingOtherMonth) renderHomeChallenges(state.gamification);
+          if (isTrophyDrawerOpen()) renderTrophyDrawer(state.gamification);
         }
         if (res.already_checked_in) {
           toast("Daily pulse already claimed today");
         } else {
-          handleGamificationDelta(res.delta, btnClaimPulse);
+          handleGamificationDelta(res.delta, btnClaimPulse, { skipOptimisticXp: true });
           toast(`Daily pulse claimed (+${Number(res.delta?.xp_gained || 10)} XP)`);
         }
+        if (viewingOtherMonth) await loadGamification(state.month);
       } catch (err) {
         btnClaimPulse.disabled = false;
         toast(err.message);
@@ -6061,12 +6114,12 @@ function wireEvents() {
 
   const prefMotionFull = $("#pref-motion-full");
   const prefMotionRed = $("#pref-motion-reduced");
-  if (prefMotionFull) prefMotionFull.onclick = () => saveGamificationPreference({ motion_mode: "full" }, prefMotionFull);
-  if (prefMotionRed) prefMotionRed.onclick = () => saveGamificationPreference({ motion_mode: "reduced" }, prefMotionRed);
+  if (prefMotionFull) prefMotionFull.onclick = () => saveGamificationPreference({ motion_mode: "full" });
+  if (prefMotionRed) prefMotionRed.onclick = () => saveGamificationPreference({ motion_mode: "reduced" });
   const prefSoundOff = $("#pref-sound-off");
   const prefSoundOn = $("#pref-sound-on");
-  if (prefSoundOff) prefSoundOff.onclick = () => saveGamificationPreference({ sound_enabled: false }, prefSoundOff);
-  if (prefSoundOn) prefSoundOn.onclick = () => saveGamificationPreference({ sound_enabled: true }, prefSoundOn);
+  if (prefSoundOff) prefSoundOff.onclick = () => saveGamificationPreference({ sound_enabled: false });
+  if (prefSoundOn) prefSoundOn.onclick = () => saveGamificationPreference({ sound_enabled: true });
   $("#btn-logout").onclick = async () => {
     await api("/api/auth/logout", { method: "POST" });
     state.user = null;
