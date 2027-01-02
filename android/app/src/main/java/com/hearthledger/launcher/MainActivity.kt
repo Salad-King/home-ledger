@@ -64,8 +64,6 @@ class MainActivity : AppCompatActivity() {
                 '  .month-nav-today { font-size: 0.72rem; padding: 0 7px; }',
                 '  #btn-sync-top { order: 7; white-space: nowrap; }',
                 '  .month-popover { left: 0 !important; right: auto !important; max-width: calc(100vw - 24px) !important; }',
-                '  .tab-nav { -webkit-overflow-scrolling: touch; gap: 4px; padding: 4px; }',
-                '  .tab-btn { padding: 8px 11px; font-size: 0.84rem; }',
                 '}'
               ].join('\n');
               (document.head || document.documentElement).appendChild(st);
