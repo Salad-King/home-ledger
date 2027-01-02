@@ -12,7 +12,7 @@ context: |
     cache-busting (?v=N and CACHE_NAME = "hearthledger-vN").
   - Deployment: Docker Compose exposing host ${HOST_PORT:-3005} -> container 8080,
     managed via justfile + pass (secrets.env maps ENV_VAR=pass_path into RAM only).
-  - Tests: python3 -m unittest discover -s tests -v (40 tests).
+  - Tests: python3 -m unittest discover -s tests -v (53 tests).
 
   Key domain & privacy constraints:
   - Joint accounts and transactions are visible to both household members by default.
