@@ -3681,5 +3681,297 @@ class FewShotAndBalanceTests(unittest.TestCase):
                 db.close()
 
 
+class GamificationTests(unittest.TestCase):
+    def _setup_db(self, tmpdir: str):
+        settings = _make_settings(Path(tmpdir))
+        db = Database(settings.db_path)
+        with db.write() as conn:
+            u1_id = int(
+                conn.execute(
+                    "INSERT INTO users(username, display_name, email, password_hash, role, created_at) "
+                    "VALUES ('user1', 'User One', 'user1@example.com', 'hash1', 'admin', '2027-01-01T00:00:00Z')"
+                ).lastrowid
+            )
+            u2_id = int(
+                conn.execute(
+                    "INSERT INTO users(username, display_name, email, password_hash, role, created_at) "
+                    "VALUES ('user2', 'User Two', 'user2@example.com', 'hash2', 'member', '2027-01-01T00:00:00Z')"
+                ).lastrowid
+            )
+            joint_id = int(
+                conn.execute(
+                    "INSERT INTO accounts(name, institution, account_type, owner_type, owner_user_id, identifier, currency, is_active, created_at) "
+                    "VALUES ('Joint Bank', 'BankA', 'bank', 'joint', NULL, '1111', 'INR', 1, '2027-01-01T00:00:00Z')"
+                ).lastrowid
+            )
+            p1_id = int(
+                conn.execute(
+                    "INSERT INTO accounts(name, institution, account_type, owner_type, owner_user_id, identifier, currency, is_active, created_at) "
+                    "VALUES ('U1 Bank', 'BankA', 'bank', 'personal', ?, '2222', 'INR', 1, '2027-01-01T00:00:00Z')",
+                    (u1_id,),
+                ).lastrowid
+            )
+        return db, u1_id, u2_id, joint_id, p1_id
+
+    def test_level_curve_and_titles(self):
+        from hearthledger.gamification import compute_level
+
+        cases = [
+            (0, 1, "Ledger Rookie"),
+            (100, 2, "Pulse Starter"),
+            (400, 3, "Smart Saver"),
+            (1600, 5, "Budget Tactician"),
+            (8100, 10, "Wealth Architect"),
+            (19600, 15, "Household CFO"),
+        ]
+        for xp, expected_level, expected_title in cases:
+            info = compute_level(xp)
+            self.assertEqual(info["level"], expected_level, f"xp={xp}")
+            self.assertEqual(info["title"], expected_title, f"xp={xp}")
+            self.assertEqual(info["total_xp"], xp)
+
+    def test_checkin_idempotent_streak_and_reset(self):
+        from hearthledger.gamification import claim_daily_checkin
+
+        with tempfile.TemporaryDirectory() as td:
+            db, u1_id, _, _, _ = self._setup_db(td)
+            try:
+                d1 = date(2027, 1, 1)
+                r1 = claim_daily_checkin(db, u1_id, today=d1)
+                self.assertFalse(r1["already_checked_in"])
+                self.assertEqual(r1["gamification"]["streaks"]["checkin"], 1)
+                checkin_xp = sum(e["xp"] for e in r1["delta"]["events"] if e["event_type"] == "checkin")
+                self.assertEqual(checkin_xp, 10)
+                first_xp = r1["gamification"]["state"]["total_xp"]
+
+                # Repeat same day -> idempotent
+                r1_dup = claim_daily_checkin(db, u1_id, today=d1)
+                self.assertTrue(r1_dup["already_checked_in"])
+                self.assertEqual(r1_dup["gamification"]["state"]["total_xp"], first_xp)
+
+                # Consecutive day 2
+                r2 = claim_daily_checkin(db, u1_id, today=date(2027, 1, 2))
+                self.assertEqual(r2["gamification"]["streaks"]["checkin"], 2)
+
+                # Skip day 3, claim day 4 -> streak resets to 1
+                r4 = claim_daily_checkin(db, u1_id, today=date(2027, 1, 4))
+                self.assertEqual(r4["gamification"]["streaks"]["checkin"], 1)
+
+                # 7 consecutive days starting Jan 10 -> Jan 16 gives +15 (10 + 5 bonus) and streak_7 badge
+                last_res = None
+                for offset in range(7):
+                    last_res = claim_daily_checkin(db, u1_id, today=date(2027, 1, 10) + timedelta(days=offset))
+                assert last_res is not None
+                day7_checkin_xp = sum(e["xp"] for e in last_res["delta"]["events"] if e["event_type"] == "checkin")
+                self.assertEqual(day7_checkin_xp, 15)
+                self.assertEqual(last_res["gamification"]["streaks"]["checkin"], 7)
+                unlocked = {b["key"] for b in last_res["gamification"]["badges"] if b["unlocked"]}
+                self.assertIn("streak_7", unlocked)
+                self.assertIn("first_checkin", unlocked)
+            finally:
+                db.close()
+
+    def test_bill_partial_vs_full_and_ontime_streak(self):
+        from hearthledger.gamification import get_gamification_snapshot, record_action
+
+        with tempfile.TemporaryDirectory() as td:
+            db, u1_id, _, joint_id, _ = self._setup_db(td)
+            try:
+                with db.write() as conn:
+                    b_partial = int(
+                        conn.execute(
+                            "INSERT INTO bills(account_id, biller_name, total_amount_due, paid_amount, due_date, "
+                            "assigned_to_user_id, is_shared, status, dedup_hash, created_at, updated_at) "
+                            "VALUES (?, 'Power Co', 2000, 500, '2027-01-10', ?, 1, 'partial', 'bp-1', '2027-01-01T00:00:00Z', '2027-01-01T00:00:00Z')",
+                            (joint_id, u1_id),
+                        ).lastrowid
+                    )
+                    b_ontime = int(
+                        conn.execute(
+                            "INSERT INTO bills(account_id, biller_name, total_amount_due, paid_amount, due_date, "
+                            "assigned_to_user_id, is_shared, status, dedup_hash, created_at, updated_at) "
+                            "VALUES (?, 'Fiber Net', 1000, 1000, '2027-01-10', ?, 1, 'paid', 'bo-1', '2027-01-01T00:00:00Z', '2027-01-01T00:00:00Z')",
+                            (joint_id, u1_id),
+                        ).lastrowid
+                    )
+                    b_late = int(
+                        conn.execute(
+                            "INSERT INTO bills(account_id, biller_name, total_amount_due, paid_amount, due_date, "
+                            "assigned_to_user_id, is_shared, status, dedup_hash, created_at, updated_at) "
+                            "VALUES (?, 'Gas Bill', 800, 800, '2027-01-05', ?, 1, 'paid', 'bl-1', '2027-01-01T00:00:00Z', '2027-01-01T00:00:00Z')",
+                            (joint_id, u1_id),
+                        ).lastrowid
+                    )
+
+                # Partial bill must not award XP or increment streak
+                dp = record_action(
+                    db, u1_id, "bill_paid", entity_id=b_partial,
+                    bill_due_date="2027-01-10", paid_date="2027-01-08", today=date(2027, 1, 8),
+                )
+                self.assertEqual(dp["xp_gained"], 0)
+                self.assertEqual(get_gamification_snapshot(db, u1_id, today=date(2027, 1, 8))["streaks"]["ontime_bills"], 0)
+
+                # Full on-time bill awards bill_paid (+25) + bill_ontime (+15)
+                do = record_action(
+                    db, u1_id, "bill_paid", entity_id=b_ontime,
+                    bill_due_date="2027-01-10", paid_date="2027-01-08", today=date(2027, 1, 8),
+                )
+                by_type = {e["event_type"]: e["xp"] for e in do["events"]}
+                self.assertEqual(by_type.get("bill_paid"), 25)
+                self.assertEqual(by_type.get("bill_ontime"), 15)
+                snap = get_gamification_snapshot(db, u1_id, today=date(2027, 1, 8))
+                self.assertEqual(snap["streaks"]["ontime_bills"], 1)
+
+                # Duplicate call for same bill_id awards 0
+                d_dup = record_action(
+                    db, u1_id, "bill_paid", entity_id=b_ontime,
+                    bill_due_date="2027-01-10", paid_date="2027-01-08", today=date(2027, 1, 8),
+                )
+                self.assertEqual(d_dup["xp_gained"], 0)
+
+                # Late bill resets ontime_bill_streak to 0
+                record_action(
+                    db, u1_id, "bill_paid", entity_id=b_late,
+                    bill_due_date="2027-01-05", paid_date="2027-01-09", today=date(2027, 1, 9),
+                )
+                snap_late = get_gamification_snapshot(db, u1_id, today=date(2027, 1, 9))
+                self.assertEqual(snap_late["streaks"]["ontime_bills"], 0)
+            finally:
+                db.close()
+
+    def test_review_zero_requires_positive_to_zero_transition(self):
+        from hearthledger.gamification import get_gamification_snapshot, record_action
+
+        with tempfile.TemporaryDirectory() as td:
+            db, u1_id, _, _, _ = self._setup_db(td)
+            try:
+                # When prev_review_count=0, must NOT award review_zero
+                d0 = record_action(db, u1_id, "review_item", entity_id=1, prev_review_count=0, today=date(2027, 1, 5))
+                types0 = {e["event_type"] for e in d0["events"]}
+                self.assertIn("review_item", types0)
+                self.assertNotIn("review_zero", types0)
+
+                # When prev_review_count=1 and visible review count is now 0, awards review_item + review_zero + zero_inbox
+                d1 = record_action(db, u1_id, "review_item", entity_id=2, prev_review_count=1, today=date(2027, 1, 5))
+                by_type = {e["event_type"]: e["xp"] for e in d1["events"]}
+                self.assertEqual(by_type.get("review_item"), 10)
+                self.assertEqual(by_type.get("review_zero"), 30)
+                unlocked = {b["key"] for b in get_gamification_snapshot(db, u1_id, today=date(2027, 1, 5))["badges"] if b["unlocked"]}
+                self.assertIn("zero_inbox", unlocked)
+            finally:
+                db.close()
+
+    def test_month_end_budget_and_home_spend_cap_never_award_on_day_1(self):
+        from hearthledger.gamification import get_gamification_snapshot, upsert_home_challenge
+
+        with tempfile.TemporaryDirectory() as td:
+            db, u1_id, _, _, _ = self._setup_db(td)
+            try:
+                with db.write() as conn:
+                    conn.execute(
+                        "INSERT INTO budgets(owner_user_id, scope, category, categories, monthly_limit, currency, created_at, updated_at) "
+                        "VALUES (NULL, 'home', 'Groceries', '[\"Groceries\"]', 10000, 'INR', '2027-01-01T00:00:00Z', '2027-01-01T00:00:00Z')"
+                    )
+                upsert_home_challenge(
+                    db,
+                    u1_id,
+                    {
+                        "month": "2027-01",
+                        "title": "Keep Home Spend Under 25k",
+                        "metric": "home_spend_cap",
+                        "target_value": 25000,
+                        "reward_xp": 9999,  # must be ignored by server
+                    },
+                )
+
+                # Day 1 of active month -> status "on_track", NOT completed, 0 XP
+                snap_day1 = get_gamification_snapshot(db, u1_id, month="2027-01", today=date(2027, 1, 1))
+                self.assertEqual(snap_day1["state"]["total_xp"], 0)
+                ch_day1 = snap_day1["challenges"][0]
+                self.assertEqual(ch_day1["status"], "on_track")
+                self.assertEqual(ch_day1["is_completed"], 0)
+                self.assertEqual(ch_day1["reward_xp"], 75)
+
+                # First read in next month (2027-02-01) -> closes 2027-01, awards challenge (75 XP), budget quest (50 XP), budget_keeper badge (+35 XP)
+                snap_m2 = get_gamification_snapshot(db, u1_id, month="2027-01", today=date(2027, 2, 1))
+                self.assertEqual(snap_m2["challenges"][0]["is_completed"], 1)
+                self.assertEqual(snap_m2["streaks"]["under_budget"], 1)
+                challenge_events = [e for e in snap_m2["recent_events"] if e["event_type"] == "challenge_complete"]
+                self.assertEqual(len(challenge_events), 1)
+                self.assertEqual(challenge_events[0]["xp"], 75)
+                self.assertGreaterEqual(snap_m2["state"]["total_xp"], 75)
+            finally:
+                db.close()
+
+    def test_challenge_delete_recreate_cannot_farm_xp(self):
+        from hearthledger.gamification import (
+            delete_home_challenge,
+            get_gamification_snapshot,
+            upsert_home_challenge,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            db, u1_id, _, joint_id, _ = self._setup_db(td)
+            try:
+                with db.write() as conn:
+                    conn.execute(
+                        "INSERT INTO bills(account_id, biller_name, total_amount_due, paid_amount, due_date, "
+                        "paid_at, assigned_to_user_id, is_shared, status, dedup_hash, created_at, updated_at) "
+                        "VALUES (?, 'Water', 500, 500, '2027-01-10', '2027-01-05T10:00:00Z', ?, 1, 'paid', 'wb-1', '2027-01-01T00:00:00Z', '2027-01-05T10:00:00Z')",
+                        (joint_id, u1_id),
+                    )
+                c1 = upsert_home_challenge(
+                    db, u1_id,
+                    {"month": "2027-01", "title": "Pay 1 Shared Bill", "metric": "shared_bills_paid", "target_value": 1},
+                )
+                s1 = get_gamification_snapshot(db, u1_id, month="2027-01", today=date(2027, 1, 6))
+                self.assertEqual(s1["challenges"][0]["is_completed"], 1)
+                xp_after_first = s1["state"]["total_xp"]
+                self.assertEqual(xp_after_first, 75)
+
+                # Delete and recreate same metric in same month -> no duplicate 75 XP
+                self.assertTrue(delete_home_challenge(db, int(c1["id"])))
+                upsert_home_challenge(
+                    db, u1_id,
+                    {"month": "2027-01", "title": "Pay 1 Shared Bill Again", "metric": "shared_bills_paid", "target_value": 1},
+                )
+                s2 = get_gamification_snapshot(db, u1_id, month="2027-01", today=date(2027, 1, 6))
+                self.assertEqual(s2["state"]["total_xp"], xp_after_first)
+            finally:
+                db.close()
+
+    def test_silent_baseline_badges_and_safe_hook_isolation(self):
+        from hearthledger.gamification import get_gamification_snapshot, safe_record_gamification
+
+        with tempfile.TemporaryDirectory() as td:
+            db, u1_id, _, _, _ = self._setup_db(td)
+            try:
+                with db.write() as conn:
+                    conn.execute(
+                        "INSERT INTO portfolio_holdings(user_id, source, symbol, quantity, avg_price, invested_amount, current_value, synced_at) "
+                        "VALUES (?, 'indstocks', 'AMC-SILVERETF', 10, 100, 1000, 1100, '2027-01-01T00:00:00Z')",
+                        (u1_id,),
+                    )
+                    conn.execute(
+                        "INSERT INTO deposits(user_id, deposit_type, bank_name, principal, interest_rate, start_date, maturity_date, created_at, updated_at) "
+                        "VALUES (?, 'fd', 'BankA', 50000, 7.0, '2027-01-01', '2028-01-01', '2027-01-01T00:00:00Z', '2027-01-01T00:00:00Z')",
+                        (u1_id,),
+                    )
+                snap = get_gamification_snapshot(db, u1_id, today=date(2027, 1, 2))
+                unlocked = {b["key"] for b in snap["badges"] if b["unlocked"]}
+                self.assertIn("portfolio_starter", unlocked)
+                self.assertIn("fd_builder", unlocked)
+                # Baseline badges seeded silently without badge_unlock XP events / popup noise
+                self.assertEqual(snap["recent_events"], [])
+                self.assertEqual(snap["state"]["total_xp"], 0)
+
+                # safe_record_gamification catches exceptions and returns None
+                with patch("hearthledger.gamification.record_action", side_effect=RuntimeError("boom")):
+                    res = safe_record_gamification(db, u1_id, "snapshot", entity_id=1)
+                self.assertIsNone(res)
+            finally:
+                db.close()
+
+
 if __name__ == "__main__":
     unittest.main()

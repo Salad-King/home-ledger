@@ -472,6 +472,62 @@ CREATE TABLE IF NOT EXISTS portfolio_daily_snapshots (
     PRIMARY KEY (user_id, snap_date),
     FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
 );
+
+CREATE TABLE IF NOT EXISTS gamification_state (
+    user_id INTEGER PRIMARY KEY,
+    total_xp INTEGER NOT NULL DEFAULT 0,
+    checkin_streak INTEGER NOT NULL DEFAULT 0,
+    longest_checkin_streak INTEGER NOT NULL DEFAULT 0,
+    last_checkin_date TEXT DEFAULT '',
+    review_zero_streak INTEGER NOT NULL DEFAULT 0,
+    last_review_zero_date TEXT DEFAULT '',
+    ontime_bill_streak INTEGER NOT NULL DEFAULT 0,
+    longest_bill_streak INTEGER NOT NULL DEFAULT 0,
+    under_budget_streak INTEGER NOT NULL DEFAULT 0,
+    longest_under_budget_streak INTEGER NOT NULL DEFAULT 0,
+    last_budget_eval_month TEXT DEFAULT '',
+    motion_mode TEXT NOT NULL DEFAULT 'full',          -- full | reduced
+    sound_enabled INTEGER NOT NULL DEFAULT 0,          -- 0 | 1 (opt-in)
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS gamification_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL,
+    event_type TEXT NOT NULL,                          -- checkin | bill_paid | bill_ontime | split_settled | review_item | review_zero | snapshot | market_sync | quest_complete | badge_unlock | challenge_complete
+    xp INTEGER NOT NULL,
+    label TEXT NOT NULL,
+    dedup_key TEXT NOT NULL UNIQUE,
+    meta_json TEXT DEFAULT '{}',
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_gami_events_user ON gamification_events(user_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS gamification_badges (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL,
+    badge_key TEXT NOT NULL,
+    unlocked_at TEXT NOT NULL,
+    UNIQUE(user_id, badge_key),
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS home_challenges (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    month TEXT NOT NULL,                               -- YYYY-MM
+    title TEXT NOT NULL,
+    metric TEXT NOT NULL DEFAULT 'home_spend_cap',     -- home_spend_cap | shared_bills_paid | shared_txn_target
+    target_value REAL NOT NULL,
+    reward_xp INTEGER NOT NULL DEFAULT 75,
+    created_by_user_id INTEGER,
+    is_completed INTEGER NOT NULL DEFAULT 0,
+    completed_at TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY (created_by_user_id) REFERENCES users(id) ON DELETE SET NULL
+);
 """
 
 
