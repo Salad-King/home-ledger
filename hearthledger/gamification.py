@@ -11,7 +11,7 @@ from typing import Any
 from .analytics import get_dashboard_summary
 from .bookkeeping import get_budgets_with_spend
 from .db import Database, utc_now
-from .timeline import get_local_tz
+from .timeline import get_local_tz, parse_iso_timestamp
 
 logger = logging.getLogger(__name__)
 
@@ -58,6 +58,14 @@ _BADGE_MAP: dict[str, dict[str, str]] = {b["key"]: b for b in BADGE_DEFS}
 def local_today() -> date:
     """Single timezone-aware local calendar clock honoring TZ (e.g., Asia/Kolkata)."""
     return datetime.now(get_local_tz()).date()
+
+
+def _utc_to_local_month(raw: str | None) -> str:
+    parsed = parse_iso_timestamp(raw)
+    if parsed is not None:
+        _, epoch = parsed
+        return datetime.fromtimestamp(epoch, tz=get_local_tz()).strftime("%Y-%m")
+    return str(raw or "").strip()[:7]
 
 
 def _month_str(d: date) -> str:
@@ -149,8 +157,20 @@ def update_preferences(
         sets.append("motion_mode = ?")
         params.append(mm)
     if sound_enabled is not None:
+        if isinstance(sound_enabled, bool):
+            parsed_sound = sound_enabled
+        elif isinstance(sound_enabled, str):
+            low = sound_enabled.strip().lower()
+            if low in ("true", "1"):
+                parsed_sound = True
+            elif low in ("false", "0"):
+                parsed_sound = False
+            else:
+                raise ValueError("sound_enabled must be a boolean")
+        else:
+            raise ValueError("sound_enabled must be a boolean")
         sets.append("sound_enabled = ?")
-        params.append(1 if bool(sound_enabled) else 0)
+        params.append(1 if parsed_sound else 0)
     with db.write() as conn:
         _ensure_state_conn(conn, user_id)
         if sets:
@@ -631,18 +651,35 @@ def upsert_home_challenge(db: Database, user_id: int, payload: dict[str, Any]) -
     challenge_id = payload.get("id")
     with db.write() as conn:
         if challenge_id is not None and str(challenge_id).strip() != "":
+            if isinstance(challenge_id, bool):
+                raise ValueError("Invalid challenge id")
             cid = int(challenge_id)
             existing = conn.execute("SELECT * FROM home_challenges WHERE id = ?", (cid,)).fetchone()
             if not existing:
                 raise LookupError("Challenge not found")
-            conn.execute(
-                """
-                UPDATE home_challenges
-                SET month = ?, title = ?, metric = ?, target_value = ?, reward_xp = ?, updated_at = ?
-                WHERE id = ?
-                """,
-                (raw_month, title, metric, target_value, CHALLENGE_REWARD_XP, now, cid),
+            reset_completion = (
+                str(existing["month"]) != raw_month
+                or str(existing["metric"]) != metric
+                or float(existing["target_value"]) != float(target_value)
             )
+            if reset_completion:
+                conn.execute(
+                    """
+                    UPDATE home_challenges
+                    SET month = ?, title = ?, metric = ?, target_value = ?, reward_xp = ?, is_completed = 0, completed_at = NULL, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (raw_month, title, metric, target_value, CHALLENGE_REWARD_XP, now, cid),
+                )
+            else:
+                conn.execute(
+                    """
+                    UPDATE home_challenges
+                    SET month = ?, title = ?, metric = ?, target_value = ?, reward_xp = ?, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (raw_month, title, metric, target_value, CHALLENGE_REWARD_XP, now, cid),
+                )
             row = conn.execute("SELECT * FROM home_challenges WHERE id = ?", (cid,)).fetchone()
         else:
             cid = int(
@@ -672,17 +709,27 @@ def _compute_challenge_current(db: Database, user_id: int, ym: str, metric: str,
         return round(home_expenses_cache[ym], 2)
     with db.read() as conn:
         if metric == "shared_bills_paid":
-            row = conn.execute(
+            rows = conn.execute(
                 """
-                SELECT COUNT(DISTINCT id) AS cnt
-                FROM bills
-                WHERE is_shared = 1
-                  AND status = 'paid'
-                  AND COALESCE(NULLIF(substr(paid_at, 1, 7), ''), substr(due_date, 1, 7)) = ?
-                """,
-                (ym,),
-            ).fetchone()
-            return float(row["cnt"] if row else 0)
+                SELECT b.id, b.paid_at, b.due_date,
+                       (SELECT MAX(bp.paid_date) FROM bill_payments bp WHERE bp.bill_id = b.id) AS last_paid_date
+                FROM bills b
+                WHERE b.is_shared = 1
+                  AND b.status = 'paid'
+                """
+            ).fetchall()
+            count = 0
+            for r in rows:
+                last_pd = str(r["last_paid_date"] or "").strip()
+                if last_pd:
+                    eff_ym = last_pd[:7]
+                elif r["paid_at"]:
+                    eff_ym = _utc_to_local_month(r["paid_at"])
+                else:
+                    eff_ym = str(r["due_date"] or "").strip()[:7]
+                if eff_ym == ym:
+                    count += 1
+            return float(count)
         if metric == "shared_txn_target":
             row = conn.execute(
                 """
@@ -761,7 +808,7 @@ def get_gamification_snapshot(
                     "SELECT id, created_at FROM budgets WHERE scope = 'home' OR (scope = 'personal' AND owner_user_id = ?)",
                     (int(user_id),),
                 ).fetchall()
-                if str(r["created_at"] or "")[:7] <= prev_month
+                if _utc_to_local_month(r["created_at"]) <= prev_month
             }
             closed_budgets = [b for b in prev_budgets if int(b["id"]) in eligible_budget_ids]
             if closed_budgets:

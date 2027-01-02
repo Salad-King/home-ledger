@@ -16,6 +16,11 @@ The transaction list UI SHALL keep resting rows clean and unobtrusive by hiding 
 ### Requirement: Low-Attention Sections Collapsed by Default
 The **Bills → My Reminder Alerts** card SHALL display only unread alerts by default and place read alert history inside a collapsed `<details>` toggle (`Show alert history (N)`). The **Sync & Settings** tab SHALL keep **Email Mailboxes (IMAP)** and **My Alert Delivery Channels** expanded while collapsing **Fallback LLM Model**, **Batch Preview**, **Paste Email Tester**, **Learned Regex Rules**, **LLM Few-Shot Examples**, **Recent Email Processing Log**, **Application Logs (Last 500 Lines)**, and **Household Members** by default.
 
+#### Scenario: All alerts read
+- **GIVEN** a user has 20 read alerts and 0 unread alerts
+- **WHEN** the user opens the Bills tab
+- **THEN** the card displays `No unread alerts.` and a collapsed `Show alert history (20)` toggle, with the `Mark all read` button hidden
+
 ### Requirement: Admin Application Log Viewer
 The backend SHALL attach a thread-safe 500-line in-memory ring-buffer handler (`hearthledger/log_buffer.py`) to the root logger and expose `GET /api/admin/logs?limit=500&level=&q=` restricted strictly to admin users (`403` for non-admin members).
 
@@ -71,11 +76,6 @@ HomeLedger SHALL maintain visual and functional parity across Web, Android (PWA 
 
 ### Requirement: Android Launcher Topbar Layout and Icon
 The Android wrapper (`android/`) targeting API 35 SHALL inject narrow-screen CSS to stack `.topbar` into balanced rows and ship vector adaptive launcher icons matching `web/icon.svg` in jade `#0E7C66` and sovereign gold `#F4C430`.
-
-#### Scenario: All alerts read
-- **GIVEN** a user has 20 read alerts and 0 unread alerts
-- **WHEN** the user opens the Bills tab
-- **THEN** the card displays `No unread alerts.` and a collapsed `Show alert history (20)` toggle, with the `Mark all read` button hidden
 
 ### Requirement: Overview Charts and Insights Hero Card
 Below the **Pulse Stage** hero, **Overview** SHALL show a liquid-fill **Monthly Cashflow & Savings** bar, a 2-column chart row (**Monthly Trend** with an `All (Combined)` / `Home / Shared` / `Personal` scope selector and labeled **Home Spending by Category** donut without duplicate bar rows), heat-reactive **Monthly Budgets**, **Shared Home Challenges**, and **Home Expense Summary**. The **Spends & Investments per Account** summary table SHALL live on **Accounts**. The **Insights** tab SHALL lead with a full-width **Portfolio & Net Worth** hero card.

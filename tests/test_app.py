@@ -4073,6 +4073,18 @@ class GamificationTests(unittest.TestCase):
 
                 # Invalid preference -> 400
                 self.assertEqual(u1("POST", "/api/gamification/preferences", {"motion_mode": "turbo"})[0], 400)
+                self.assertEqual(u1("POST", "/api/gamification/preferences", {"sound_enabled": "maybe"})[0], 400)
+                self.assertEqual(u1("POST", "/api/gamification/preferences", {"sound_enabled": 1})[0], 400)
+                self.assertEqual(u1("POST", "/api/gamification/preferences", {"sound_enabled": []})[0], 400)
+                st, p_str_false = u1("POST", "/api/gamification/preferences", {"sound_enabled": "false"})
+                self.assertEqual(st, 200)
+                self.assertFalse(p_str_false["preferences"]["sound_enabled"])
+                st, p_str_zero = u1("POST", "/api/gamification/preferences", {"sound_enabled": "0"})
+                self.assertEqual(st, 200)
+                self.assertFalse(p_str_zero["preferences"]["sound_enabled"])
+                st, p_str_true = u1("POST", "/api/gamification/preferences", {"sound_enabled": "true"})
+                self.assertEqual(st, 200)
+                self.assertTrue(p_str_true["preferences"]["sound_enabled"])
 
                 # user1 claims daily check-in, repeats idempotently, updates preferences
                 st, ci1 = u1("POST", "/api/gamification/checkin", {})
@@ -4138,6 +4150,7 @@ class GamificationTests(unittest.TestCase):
                 self.assertEqual(u1("POST", "/api/gamification/challenges", {"month": "2027-01", "title": "", "metric": "home_spend_cap", "target_value": 100})[0], 400)
                 self.assertEqual(u1("POST", "/api/gamification/challenges", {"month": month_iso, "title": "Bad", "metric": "home_spend_cap", "target_value": -5})[0], 400)
                 self.assertEqual(u1("POST", "/api/gamification/challenges", {"id": "not-an-int", "month": month_iso, "title": "Bad", "metric": "home_spend_cap", "target_value": 100})[0], 400)
+                self.assertEqual(u1("POST", "/api/gamification/challenges", {"id": True, "month": month_iso, "title": "BoolId", "metric": "home_spend_cap", "target_value": 100})[0], 400)
                 self.assertEqual(u1("DELETE", "/api/gamification/challenges/999999")[0], 404)
 
                 st, ch_create = u1("POST", "/api/gamification/challenges", {
@@ -4177,6 +4190,24 @@ class GamificationTests(unittest.TestCase):
                 st, u1_gam = u1("GET", f"/api/gamification?month={month_iso}")
                 self.assertEqual(st, 200)
                 self.assertTrue(any(int(c["id"]) == ch_id for c in u1_gam["challenges"]))
+
+                # Editing target_value on a completed challenge resets is_completed=0 and completed_at=NULL
+                with db.write() as conn:
+                    conn.execute(
+                        "UPDATE home_challenges SET is_completed = 1, completed_at = '2027-01-01T12:00:00Z' WHERE id = ?",
+                        (ch_id,),
+                    )
+                st, ch_reset = u1("POST", "/api/gamification/challenges", {
+                    "id": ch_id,
+                    "month": month_iso,
+                    "title": "Home Cap Tight",
+                    "metric": "home_spend_cap",
+                    "target_value": 35000,
+                })
+                self.assertEqual(st, 200)
+                self.assertEqual(int(ch_reset["challenge"]["is_completed"]), 0)
+                self.assertIsNone(ch_reset["challenge"]["completed_at"])
+
                 self.assertEqual(u1("DELETE", f"/api/gamification/challenges/{ch_id}")[0], 200)
                 self.assertEqual(u1("DELETE", f"/api/gamification/challenges/{ch_id}")[0], 404)
 
@@ -4332,6 +4363,60 @@ class GamificationTests(unittest.TestCase):
                 self.assertEqual(st, 200)
                 self.assertIsNotNone(rev_res["gamification"])
                 self.assertTrue(any(e["event_type"] == "review_item" for e in rev_res["gamification"]["events"]))
+
+                # Cross-user bill-pay: user1 pays a shared bill assigned to user2 -> user1 delta withheld, user2 credited
+                st, sb_res = u1("POST", "/api/bills", {
+                    "biller_name": "Shared Water Bill",
+                    "total_amount_due": 500.0,
+                    "due_date": future_due,
+                    "account_id": joint_acct,
+                    "is_shared": True,
+                    "assigned_to_user_id": u2_id,
+                })
+                self.assertEqual(st, 201)
+                shared_bill_id = int(sb_res["id"])
+                st, sb_paid = u1("POST", f"/api/bills/{shared_bill_id}/mark-paid", {"amount": 500.0})
+                self.assertEqual(st, 200)
+                self.assertEqual(sb_paid["status"], "paid")
+                self.assertIsNone(sb_paid["gamification"])
+                with db.read() as conn:
+                    u2_bp_row = conn.execute(
+                        "SELECT 1 FROM gamification_events WHERE user_id = ? AND dedup_key = ?",
+                        (u2_id, f"bill_paid:{u2_id}:{shared_bill_id}"),
+                    ).fetchone()
+                self.assertIsNotNone(u2_bp_row)
+
+                # UTC vs local IST month boundary: 2026-12-31T20:00:00+00:00 == 2027-01-01 01:30 IST -> 2027-01
+                import os
+                from hearthledger.gamification import _compute_challenge_current, _utc_to_local_month, get_gamification_snapshot
+
+                with patch.dict(os.environ, {"TZ": "Asia/Kolkata"}):
+                    self.assertEqual(_utc_to_local_month("2026-12-31T20:00:00+00:00"), "2027-01")
+                    with db.write() as conn:
+                        conn.execute(
+                            "INSERT INTO bills(account_id, biller_name, account_identifier, bill_type, total_amount_due, "
+                            "paid_amount, due_date, assigned_to_user_id, is_shared, status, paid_at, dedup_hash, created_at, updated_at) "
+                            "VALUES (?, 'IST Boundary Utility', '8899', 'utility', 750.0, 750.0, '2026-12-28', ?, 1, 'paid', "
+                            "'2026-12-31T20:00:00+00:00', 'ist-bill-1', '2026-12-20T00:00:00Z', '2026-12-31T20:00:00+00:00')",
+                            (joint_acct, u1_id),
+                        )
+                        conn.execute(
+                            "INSERT INTO budgets(category, monthly_limit, scope, owner_user_id, created_at, updated_at) "
+                            "VALUES ('ISTBoundaryCat', 1000.0, 'personal', ?, '2026-12-31T20:00:00+00:00', '2026-12-31T20:00:00+00:00')",
+                            (u2_id,),
+                        )
+                        conn.execute("UPDATE gamification_state SET last_budget_eval_month = NULL WHERE user_id = ?", (u2_id,))
+                    # shared_bills_paid maps paid_at 2026-12-31T20:00:00+00:00 to IST 2027-01 (not 2026-12)
+                    self.assertGreaterEqual(_compute_challenge_current(db, u1_id, "2027-01", "shared_bills_paid", {}), 1.0)
+                    self.assertEqual(_compute_challenge_current(db, u1_id, "2026-12", "shared_bills_paid", {}), 0.0)
+                    # Budget created at 2026-12-31T20:00:00+00:00 (2027-01 IST) must NOT trigger Budget Guardian for closed 2026-12
+                    get_gamification_snapshot(db, u2_id, month="2027-01", today=date(2027, 1, 2))
+                    with db.read() as conn:
+                        bg_ev = conn.execute(
+                            "SELECT 1 FROM gamification_events WHERE user_id = ? AND dedup_key = ?",
+                            (u2_id, f"quest:{u2_id}:budget_guardian:2026-12"),
+                        ).fetchone()
+                    self.assertIsNone(bg_ev)
             finally:
                 server.shutdown()
                 server.server_close()

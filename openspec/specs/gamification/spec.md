@@ -95,7 +95,7 @@ All `/api/gamification*` routes (`GET /api/gamification?month=YYYY-MM`, `POST /a
 - **THEN** the financial write commits successfully with HTTP `200`/`201` and `"gamification": null`
 
 ### Requirement: Live Quests Derived from Real State
-`GET /api/gamification?month=YYYY-MM` SHALL evaluate quests, streaks, and XP against the real current local date/month (and closed `M-1` for month-end goals), using `?month=` strictly for challenge display scoping. Live quests (`daily_pulse`, `clear_review`, `bill_crusher`, `balance_check`, `budget_guardian`, `split_settler`) MUST reflect real database state, and balance check (`market_sync`, `+5 XP`) MUST remain available to both members and admins via `POST /api/indmoney/refresh`.
+`GET /api/gamification?month=YYYY-MM` SHALL evaluate quests, streaks, and XP against the real current local date/month (and closed `M-1` for month-end goals), using `?month=` strictly for challenge display scoping. Live quests (`daily_pulse`, `clear_review`, `bill_crusher`, `balance_check`, `budget_guardian`, `split_settler`) MUST reflect real database state, and balance check (`market_sync`, `+5 XP`) MUST remain available to both members and admins via `POST /api/indmoney/refresh-prices`.
 
 #### Scenario: Viewing a past month does not alter live streak evaluation
 - **GIVEN** today is in `2027-01` and the user requests `GET /api/gamification?month=2026-10`

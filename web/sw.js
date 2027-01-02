@@ -1,5 +1,5 @@
-const CACHE_NAME = "hearthledger-v77";
-const STATIC_ASSETS = ["/", "/router.html", "/styles.css?v=55", "/app.js?v=77", "/manifest.json", "/icon.svg"];
+const CACHE_NAME = "hearthledger-v78";
+const STATIC_ASSETS = ["/", "/router.html", "/styles.css?v=55", "/app.js?v=78", "/manifest.json", "/icon.svg"];
 
 self.addEventListener("install", (event) => {
   event.waitUntil(

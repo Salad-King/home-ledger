@@ -1429,6 +1429,12 @@ async function checkAuth() {
 
   state.gamification = null;
   resetCounters();
+  _bannerQueue.length = 0;
+  clearTimeout(_bannerTimer);
+  _bannerTimer = null;
+  _bannerShowing = false;
+  const popBanner = $("#badge-pop-banner");
+  if (popBanner) popBanner.classList.add("hidden");
   closeTrophyDrawer();
   closeChallengeModal();
   applyMotionPreference("full");

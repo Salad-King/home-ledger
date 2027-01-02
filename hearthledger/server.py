@@ -1184,7 +1184,12 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                 return
 
             if path == "/api/gamification/challenges":
-                is_update = body.get("id") is not None and str(body.get("id")).strip() != ""
+                cid_raw = body.get("id")
+                is_update = (
+                    cid_raw is not None
+                    and not isinstance(cid_raw, bool)
+                    and str(cid_raw).strip() != ""
+                )
                 try:
                     ch = upsert_home_challenge(ctx.db, user["id"], body)
                     self._send_json(200 if is_update else 201, {"ok": True, "challenge": ch})
