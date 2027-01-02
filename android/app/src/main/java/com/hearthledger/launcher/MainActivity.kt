@@ -54,14 +54,15 @@ class MainActivity : AppCompatActivity() {
                 '  .topbar .brand-row.compact { order: 1; margin-right: auto; min-width: 0; }',
                 '  .topbar .brand-name { font-size: 1rem; white-space: nowrap; }',
                 '  .topbar-actions { display: contents !important; }',
-                '  #user-pill { order: 2; max-width: 110px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 0.78rem; padding: 3px 8px; }',
-                '  #btn-logout { order: 3; white-space: nowrap; }',
-                '  .topbar::after { content: ""; order: 4; flex-basis: 100%; height: 0; }',
-                '  .month-nav, #month-picker { order: 5; margin-right: auto; max-width: calc(100% - 76px); }',
+                '  .xp-pill { order: 2; white-space: nowrap; }',
+                '  #user-pill { order: 3; max-width: 110px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 0.78rem; padding: 3px 8px; }',
+                '  #btn-logout { order: 4; white-space: nowrap; }',
+                '  .topbar::after { content: ""; order: 5; flex-basis: 100%; height: 0; }',
+                '  .month-nav, #month-picker { order: 6; margin-right: auto; max-width: calc(100% - 76px); }',
                 '  .month-nav-label { min-width: 72px; padding: 0 6px; font-size: 0.82rem; }',
-                '  .month-nav-btn { width: 28px; height: 28px; }',
+                '  .month-nav-btn { width: 32px; height: 32px; }',
                 '  .month-nav-today { font-size: 0.72rem; padding: 0 7px; }',
-                '  #btn-sync-top { order: 6; white-space: nowrap; }',
+                '  #btn-sync-top { order: 7; white-space: nowrap; }',
                 '  .month-popover { left: 0 !important; right: auto !important; max-width: calc(100vw - 24px) !important; }',
                 '  .tab-nav { -webkit-overflow-scrolling: touch; gap: 4px; padding: 4px; }',
                 '  .tab-btn { padding: 8px 11px; font-size: 0.84rem; }',
@@ -98,8 +99,8 @@ class MainActivity : AppCompatActivity() {
         WindowCompat.setDecorFitsSystemWindows(window, false)
         val isDark = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
             Configuration.UI_MODE_NIGHT_YES
-        val surfaceBg = if (isDark) Color.parseColor("#111614") else Color.parseColor("#f5f4f0")
-        val statusBg = Color.parseColor("#0f6e5b")
+        val surfaceBg = if (isDark) Color.parseColor("#07100E") else Color.parseColor("#F2F4F3")
+        val statusBg = Color.parseColor("#0E7C66")
         window.statusBarColor = statusBg
         window.navigationBarColor = surfaceBg
         WindowInsetsControllerCompat(window, window.decorView).apply {
@@ -166,7 +167,7 @@ class MainActivity : AppCompatActivity() {
         statusText = TextView(this).apply {
             text = "Checking Home LAN and ZeroTier…"
             textSize = 15f
-            setTextColor(Color.parseColor("#1e2421"))
+            setTextColor(if (isDark) Color.parseColor("#ECF3F0") else Color.parseColor("#0C1A18"))
             gravity = Gravity.CENTER
             setPadding(0, 28, 0, 20)
         }
@@ -174,14 +175,14 @@ class MainActivity : AppCompatActivity() {
             text = "HomeLedger"
             textSize = 22f
             typeface = Typeface.DEFAULT_BOLD
-            setTextColor(Color.parseColor("#0f6e5b"))
+            setTextColor(if (isDark) Color.parseColor("#2DD4A8") else Color.parseColor("#0E7C66"))
             gravity = Gravity.CENTER
             setPadding(0, 0, 0, 12)
         }
         retryBtn = Button(this).apply {
             text = "Retry"
-            setBackgroundColor(Color.parseColor("#0f6e5b"))
-            setTextColor(Color.WHITE)
+            setBackgroundColor(Color.parseColor("#0E7C66"))
+            setTextColor(Color.parseColor("#FAFBFA"))
             visibility = View.GONE
             setOnClickListener { probeAndLoad() }
         }

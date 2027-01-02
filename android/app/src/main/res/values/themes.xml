@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <style name="Theme.HearthLedger" parent="Theme.AppCompat.Light.NoActionBar">
-        <item name="android:statusBarColor">#0f6e5b</item>
-        <item name="android:windowBackground">#f5f4f0</item>
+        <item name="android:statusBarColor">#0E7C66</item>
+        <item name="android:windowBackground">#F2F4F3</item>
     </style>
 </resources>
