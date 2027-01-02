@@ -160,17 +160,19 @@ const BADGE_GLYPHS = {
 
 function badgeSvg(key, unlocked = false) {
   const isJade = key === "zero_inbox" || key === "split_settler" || key === "budget_keeper" || key === "portfolio_starter" || key === "fd_builder";
-  const ringStroke = unlocked ? (isJade ? "#0E7C66" : "#C98A00") : "var(--border-strong)";
-  const rimBg = unlocked ? (isJade ? "#0E7C66" : "#C98A00") : "var(--surface-2)";
-  const rimOpacity = unlocked ? "0.18" : "0.75";
-  const innerStroke = unlocked ? (isJade ? "#2DD4A8" : "#F4C430") : "var(--muted)";
-  const fg = unlocked ? (isJade ? "#0E7C66" : "#B87A00") : "var(--muted)";
+  const tone = isJade ? "var(--accent)" : "var(--gold)";
+  const toneSoft = isJade ? "var(--accent-soft)" : "var(--gold-soft)";
+  const ringStroke = unlocked ? tone : "var(--border-strong)";
+  const rimBg = unlocked ? toneSoft : "var(--surface-2)";
+  const rimOpacity = unlocked ? "1" : "0.75";
+  const innerStroke = unlocked ? tone : "var(--muted)";
+  const fg = unlocked ? tone : "var(--muted)";
   const sheen = unlocked
-    ? `<path d="M8 10.5A11 11 0 0 1 24 10.5" fill="none" stroke="#FAFBFA" stroke-opacity="0.45" stroke-width="1.4" stroke-linecap="round"/>`
+    ? `<path d="M8 10.5A11 11 0 0 1 24 10.5" fill="none" stroke="var(--surface)" stroke-opacity="0.55" stroke-width="1.4" stroke-linecap="round"/>`
     : "";
-  const glyph = (BADGE_GLYPHS[key] || BADGE_GLYPHS.level_5)(unlocked ? (isJade ? "#0B6653" : "#7A4F00") : fg);
+  const glyph = (BADGE_GLYPHS[key] || BADGE_GLYPHS.level_5)(fg);
   const seal = unlocked
-    ? `<circle cx="16" cy="16" r="14" fill="${rimBg}" fill-opacity="${rimOpacity}" stroke="${ringStroke}" stroke-width="2"/><circle cx="16" cy="16" r="11.2" fill="none" stroke="${innerStroke}" stroke-width="1.3" stroke-opacity="0.85"/>${sheen}`
+    ? `<circle cx="16" cy="16" r="14" fill="${rimBg}" fill-opacity="${rimOpacity}" stroke="${ringStroke}" stroke-width="2"/><circle cx="16" cy="16" r="11.2" fill="none" stroke="${innerStroke}" stroke-width="1.2" stroke-opacity="0.5"/>${sheen}`
     : `<circle cx="16" cy="16" r="14" fill="${rimBg}" fill-opacity="${rimOpacity}" stroke="${ringStroke}" stroke-width="1.6" stroke-dasharray="3 2.5"/><circle cx="16" cy="16" r="11" fill="none" stroke="${innerStroke}" stroke-width="1" stroke-opacity="0.35"/>`;
   return `<svg viewBox="0 0 32 32" width="32" height="32" aria-hidden="true" focusable="false">${seal}${glyph}</svg>`;
 }
@@ -633,7 +635,7 @@ function celebrateBurst(originEl, intensity = "normal") {
 }
 
 function floatXp(originEl, text, variant = "gold") {
-  if (!text) return;
+  if (!text || isReducedMotion()) return;
   const { x, y } = _originCoords(originEl);
   const vw = window.innerWidth || 390;
   const vh = window.innerHeight || 700;
@@ -708,7 +710,7 @@ function _syncTopbarXpFromState() {
   if (lvlEl) lvlEl.textContent = String(g.level.level || 1);
   if (xpEl) xpEl.textContent = `${Number(g.level.total_xp || 0).toLocaleString("en-IN")} XP`;
   if (fillEl) fillEl.style.width = `${Math.max(0, Math.min(100, Number(g.level.progress_pct || 0)))}%`;
-  if (streakEl) streakEl.textContent = `${Number(g.streaks?.checkin_streak || 0)}d`;
+  if (streakEl) streakEl.textContent = `${Number(g.streaks?.checkin ?? g.state?.checkin_streak ?? 0)}d`;
 }
 
 function handleGamificationDelta(delta, originEl = null) {
