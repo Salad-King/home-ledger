@@ -5,6 +5,7 @@ import io
 import json
 import logging
 import re
+import sqlite3
 import urllib.parse
 import urllib.request
 from collections import defaultdict
@@ -546,6 +547,74 @@ def export_transactions_csv(
 # Budgets
 # ---------------------------------------------------------------------------
 
+DEFAULT_BUDGET_CATEGORIES: tuple[str, ...] = (
+    "Groceries",
+    "Dining",
+    "Utilities",
+    "Transport",
+    "Shopping",
+    "Healthcare",
+    "Rent & Home",
+    "Subscriptions",
+    "General",
+)
+
+
+def _normalize_budget_categories(
+    categories: list[str] | None,
+    fallback_category: str = "",
+) -> list[str]:
+    raw_items: list[str] = []
+    if categories is not None:
+        for item in categories:
+            s = str(item or "").strip()[:40]
+            if s:
+                raw_items.append(s)
+    elif fallback_category:
+        s = str(fallback_category or "").strip()[:40]
+        if s:
+            raw_items.append(s)
+    seen: set[str] = set()
+    out: list[str] = []
+    for item in raw_items:
+        key = item.lower()
+        if key not in seen:
+            seen.add(key)
+            out.append(item)
+        if len(out) >= 20:
+            break
+    return out
+
+
+def _parse_budget_categories(raw_json: Any, fallback_category: str) -> list[str]:
+    if raw_json:
+        try:
+            parsed = json.loads(str(raw_json))
+            if isinstance(parsed, list):
+                cleaned = _normalize_budget_categories([str(x) for x in parsed])
+                if cleaned:
+                    return cleaned
+        except (TypeError, ValueError):
+            pass
+    return _normalize_budget_categories(None, fallback_category)
+
+
+def _format_budget_label(cat_list: list[str], explicit_label: str = "") -> str:
+    label = (explicit_label or "").strip()[:60]
+    if label:
+        return label
+    if not cat_list:
+        return ""
+    if len(cat_list) == 1:
+        return cat_list[0][:60]
+    joined = " + ".join(cat_list)
+    if len(joined) <= 60:
+        return joined
+    prefix = " + ".join(cat_list[:2])
+    suffix = f" +{len(cat_list) - 2}"
+    return (prefix[: max(1, 60 - len(suffix))] + suffix).strip()
+
+
 def get_budgets_with_spend(db: Database, user_id: int, month: str, base_currency: str = "INR") -> dict[str, Any]:
     rates = get_fx_rates(db, base_currency)
     month_like = f"{month}%"
@@ -555,6 +624,18 @@ def get_budgets_with_spend(db: Database, user_id: int, month: str, base_currency
             SELECT * FROM budgets
             WHERE scope = 'home' OR (scope = 'personal' AND owner_user_id = ?)
             ORDER BY scope ASC, category ASC
+            """,
+            (user_id,),
+        ).fetchall()
+        visible_cat_rows = conn.execute(
+            """
+            SELECT DISTINCT TRIM(t.category) AS cat
+            FROM transactions t JOIN accounts a ON a.id = t.account_id
+            WHERE ((a.owner_type = 'joint' OR t.is_shared = 1)
+                   OR (a.owner_type = 'personal' AND a.owner_user_id = ?))
+              AND t.category_type = 'expense'
+              AND t.direction = 'debit'
+              AND TRIM(COALESCE(t.category, '')) <> ''
             """,
             (user_id,),
         ).fetchall()
@@ -604,6 +685,7 @@ def get_budgets_with_spend(db: Database, user_id: int, month: str, base_currency
             "txn_date": r["txn_date"],
             "txn_time": r["txn_time"] or "",
             "merchant": r["merchant"],
+            "category": r["category"],
             "account_name": r["account_name"],
             "account_identifier": r["account_identifier"] or "",
             "amount": round(float(r["amount"]), 2),
@@ -622,6 +704,7 @@ def get_budgets_with_spend(db: Database, user_id: int, month: str, base_currency
             "txn_date": r["txn_date"],
             "txn_time": r["txn_time"] or "",
             "merchant": r["merchant"],
+            "category": r["category"],
             "account_name": r["account_name"],
             "account_identifier": r["account_identifier"] or "",
             "amount": round(float(r["amount"]), 2),
@@ -630,11 +713,25 @@ def get_budgets_with_spend(db: Database, user_id: int, month: str, base_currency
         })
 
     items = []
+    budget_cat_names: list[str] = []
     for b in budget_rows:
         scope = str(b["scope"])
-        cat_low = str(b["category"]).strip().lower()
-        spent = round((home_spend if scope == "home" else pers_spend).get(cat_low, 0.0), 2)
-        txns_for_b = (home_items if scope == "home" else pers_items).get(cat_low, [])
+        raw_cats = b["categories"] if "categories" in b.keys() else ""
+        b_cats = _parse_budget_categories(raw_cats, str(b["category"]))
+        budget_cat_names.extend(b_cats)
+        cat_keys = [c.lower() for c in b_cats]
+        src_spend = home_spend if scope == "home" else pers_spend
+        src_items = home_items if scope == "home" else pers_items
+        spent = round(sum(src_spend.get(k, 0.0) for k in cat_keys), 2)
+        seen_ids: set[int] = set()
+        txns_for_b: list[dict[str, Any]] = []
+        for k in cat_keys:
+            for txn in src_items.get(k, []):
+                tid = int(txn["id"])
+                if tid not in seen_ids:
+                    seen_ids.add(tid)
+                    txns_for_b.append(txn)
+        txns_for_b.sort(key=lambda x: (x["txn_date"], x["txn_time"], x["id"]), reverse=True)
         limit = convert_to_base(float(b["monthly_limit"]), b["currency"], rates, base_currency)
         pct = round((spent / limit) * 100.0, 1) if limit > 0 else 0.0
         status = "over" if spent > limit else ("warn" if pct >= 80.0 else "ok")
@@ -642,6 +739,7 @@ def get_budgets_with_spend(db: Database, user_id: int, month: str, base_currency
             "id": int(b["id"]),
             "scope": scope,
             "category": b["category"],
+            "categories": b_cats,
             "monthly_limit": round(limit, 2),
             "currency": base_currency,
             "spent": spent,
@@ -651,7 +749,24 @@ def get_budgets_with_spend(db: Database, user_id: int, month: str, base_currency
             "txn_count": len(txns_for_b),
             "transactions": txns_for_b,
         })
-    return {"month": month, "currency": base_currency, "budgets": items}
+    cat_map: dict[str, str] = {}
+    for c in DEFAULT_BUDGET_CATEGORIES:
+        cat_map.setdefault(c.lower(), c)
+    for r in visible_cat_rows:
+        c = str(r["cat"] or "").strip()
+        if c:
+            cat_map.setdefault(c.lower(), c)
+    for c in budget_cat_names:
+        c = c.strip()
+        if c:
+            cat_map.setdefault(c.lower(), c)
+    available_categories = sorted(cat_map.values(), key=lambda s: s.lower())
+    return {
+        "month": month,
+        "currency": base_currency,
+        "budgets": items,
+        "available_categories": available_categories,
+    }
 
 
 def upsert_budget(
@@ -661,36 +776,69 @@ def upsert_budget(
     category: str,
     monthly_limit: float,
     currency: str = "INR",
+    categories: list[str] | None = None,
+    budget_id: int | None = None,
 ) -> dict[str, Any]:
     sc = "personal" if scope == "personal" else "home"
-    cat = (category or "").strip()[:40]
+    cat_list = _normalize_budget_categories(categories, category)
+    if not cat_list:
+        raise ValueError("Select at least one category")
+    cat = _format_budget_label(cat_list, explicit_label=category)
     if not cat:
         raise ValueError("Category is required")
     lim = round(float(monthly_limit), 2)
     if lim <= 0:
         raise ValueError("Monthly limit must be positive")
+    cur_code = currency.upper()[:6]
+    cats_json = json.dumps(cat_list)
     owner_uid = user_id if sc == "personal" else None
     now = utc_now()
-    with db.write() as conn:
-        existing = conn.execute(
-            "SELECT id FROM budgets WHERE scope = ? AND COALESCE(owner_user_id, 0) = COALESCE(?, 0) AND LOWER(category) = LOWER(?)",
-            (sc, owner_uid, cat),
-        ).fetchone()
-        if existing:
-            bid = int(existing["id"])
-            conn.execute(
-                "UPDATE budgets SET category = ?, monthly_limit = ?, currency = ?, updated_at = ? WHERE id = ?",
-                (cat, lim, currency.upper()[:6], now, bid),
-            )
-        else:
-            bid = int(
+    try:
+        with db.write() as conn:
+            if budget_id is not None:
+                row = conn.execute(
+                    "SELECT id FROM budgets WHERE id = ? AND (scope = 'home' OR owner_user_id = ?)",
+                    (int(budget_id), user_id),
+                ).fetchone()
+                if not row:
+                    raise LookupError("Budget not found")
+                bid = int(row["id"])
                 conn.execute(
-                    "INSERT INTO budgets(owner_user_id, scope, category, monthly_limit, currency, created_at, updated_at) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                    (owner_uid, sc, cat, lim, currency.upper()[:6], now, now),
-                ).lastrowid
-            )
-    return {"id": bid, "scope": sc, "category": cat, "monthly_limit": lim, "currency": currency.upper()[:6]}
+                    "UPDATE budgets SET scope = ?, owner_user_id = ?, category = ?, categories = ?, "
+                    "monthly_limit = ?, currency = ?, updated_at = ? WHERE id = ?",
+                    (sc, owner_uid, cat, cats_json, lim, cur_code, now, bid),
+                )
+            else:
+                existing = conn.execute(
+                    "SELECT id FROM budgets WHERE scope = ? AND COALESCE(owner_user_id, 0) = COALESCE(?, 0) "
+                    "AND LOWER(category) = LOWER(?)",
+                    (sc, owner_uid, cat),
+                ).fetchone()
+                if existing:
+                    bid = int(existing["id"])
+                    conn.execute(
+                        "UPDATE budgets SET category = ?, categories = ?, monthly_limit = ?, currency = ?, updated_at = ? "
+                        "WHERE id = ?",
+                        (cat, cats_json, lim, cur_code, now, bid),
+                    )
+                else:
+                    bid = int(
+                        conn.execute(
+                            "INSERT INTO budgets(owner_user_id, scope, category, categories, monthly_limit, currency, created_at, updated_at) "
+                            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                            (owner_uid, sc, cat, cats_json, lim, cur_code, now, now),
+                        ).lastrowid
+                    )
+    except sqlite3.IntegrityError as exc:
+        raise ValueError("A budget with that name already exists in this scope") from exc
+    return {
+        "id": bid,
+        "scope": sc,
+        "category": cat,
+        "categories": cat_list,
+        "monthly_limit": lim,
+        "currency": cur_code,
+    }
 
 
 def delete_budget(db: Database, user_id: int, budget_id: int) -> bool:
@@ -1285,7 +1433,8 @@ def commit_statement_import(db: Database, user_id: int, account_id: int, rows: l
     inserted = 0
     skipped = 0
     is_shared = 1 if acct["owner_type"] == "joint" else 0
-    for r in rows:
+    inserted_meta: list[dict[str, Any]] = []
+    for idx, r in enumerate(rows):
         try:
             tdate = parse_date(str(r.get("txn_date") or ""))
             amt = round(float(r.get("amount")), 2)
@@ -1318,9 +1467,65 @@ def commit_statement_import(db: Database, user_id: int, account_id: int, rows: l
             if cur.rowcount > 0:
                 tid = int(cur.lastrowid)
                 inserted += 1
+                inserted_meta.append({
+                    "id": tid,
+                    "idx": idx,
+                    "txn_date": tdate,
+                    "amount": amt,
+                    "direction": direction,
+                    "category_type": cat_type,
+                    "available_balance": avail_f,
+                })
             else:
                 tid = None
                 skipped += 1
         if tid:
             apply_merchant_rules_to_txn(db, tid)
+
+    if inserted_meta and acct["current_balance"] is not None:
+        from .imap_sync import (
+            _advance_balance_updated_at,
+            _compute_balance_delta,
+            _date_or_ts_to_utc_iso,
+        )
+        from .timeline import parse_iso_timestamp
+
+        ordered = sorted(inserted_meta, key=lambda m: (m["txn_date"], m["idx"]))
+        latest_snap_pos = -1
+        for pos, m in enumerate(ordered):
+            if m["available_balance"] is not None:
+                latest_snap_pos = pos
+        acct_ts = (acct["balance_updated_at"] or "").strip()
+        acct_ep = parse_iso_timestamp(acct_ts)[1] if acct_ts else None
+        cur_bal = float(acct["current_balance"])
+        bal_changed = False
+        new_ts = acct_ts
+        with db.write() as conn:
+            if latest_snap_pos >= 0:
+                snap = ordered[latest_snap_pos]
+                snap_iso = _date_or_ts_to_utc_iso(snap["txn_date"])
+                snap_ep = parse_iso_timestamp(snap_iso)[1] if snap_iso else None
+                if acct_ep is None or (snap_ep is not None and snap_ep >= acct_ep):
+                    cur_bal = round(float(snap["available_balance"]), 2)
+                    new_ts = _advance_balance_updated_at(new_ts, snap_iso) or ""
+                    acct_ep = parse_iso_timestamp(new_ts)[1] if new_ts else acct_ep
+                    bal_changed = True
+            for m in ordered[latest_snap_pos + 1:]:
+                m_iso = _date_or_ts_to_utc_iso(m["txn_date"])
+                m_ep = parse_iso_timestamp(m_iso)[1] if m_iso else None
+                if acct_ep is not None and (m_ep is None or m_ep < acct_ep):
+                    continue
+                delta = _compute_balance_delta(acct["account_type"] or "bank", m["direction"], m["category_type"], m["amount"])
+                if abs(delta) > 0.001:
+                    cur_bal = round(cur_bal + delta, 2)
+                    new_ts = _advance_balance_updated_at(new_ts, m_iso) or ""
+                    acct_ep = parse_iso_timestamp(new_ts)[1] if new_ts else acct_ep
+                    bal_changed = True
+                    conn.execute("UPDATE transactions SET balance_delta = ? WHERE id = ?", (delta, m["id"]))
+            if bal_changed:
+                conn.execute(
+                    "UPDATE accounts SET current_balance = ?, balance_updated_at = ? WHERE id = ?",
+                    (cur_bal, new_ts or None, int(account_id)),
+                )
+
     return {"ok": True, "inserted": inserted, "skipped": skipped}

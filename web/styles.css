@@ -324,6 +324,13 @@ code {
   cursor: pointer;
 }
 .tag-chip:hover { border-color: var(--accent); color: var(--accent); background: var(--accent-soft); }
+.tag-chip.active { border-color: var(--accent); background: var(--accent); color: #fff; }
+.budget-cat-picker { display: flex; flex-wrap: wrap; gap: 6px; padding: 8px; border: 1px solid var(--border); border-radius: 10px; background: var(--bg); }
+.budget-cat-chip { padding: 5px 11px; font-size: 0.8rem; }
+.budget-custom-row { display: flex; gap: 6px; align-items: center; }
+.budget-custom-row input { flex: 1; }
+.budget-cat-tags { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 3px; }
+.budget-cat-tag { font-size: 0.7rem; color: var(--muted); background: var(--surface-2); border: 1px solid var(--border); border-radius: 999px; padding: 1px 7px; }
 .pill-tag { background: #eff6ff; color: #1d4ed8; }
 .pill-dup { background: #fef2f2; color: #b91c1c; }
 .pill-gap { background: #fef3c7; color: #92400e; }
@@ -737,13 +744,20 @@ body.map-fs-open { overflow: hidden; }
 
 /* Transactions — clean resting rows with non-overlapping hover action bar */
 .txn-list, .bill-list, .alerts-list, .stack-sm { display: flex; flex-direction: column; gap: 8px; }
+.txn-day-group { display: flex; flex-direction: column; gap: 0; }
+.txn-day-group > summary { list-style: none; cursor: pointer; user-select: none; }
+.txn-day-group > summary::-webkit-details-marker { display: none; }
+.txn-day-label { display: inline-flex; align-items: center; gap: 5px; }
+.txn-day-chevron { display: inline-block; font-size: 0.72rem; transition: transform 0.15s ease; }
+.txn-day-group[open] .txn-day-chevron { transform: rotate(90deg); }
+.txn-day-items { display: flex; flex-direction: column; gap: 8px; margin-top: 8px; }
 .txn-date-divider {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 6px 4px 2px;
-  margin-top: 8px;
+  padding: 6px 4px 4px;
+  margin-top: 4px;
   border-bottom: 1px solid var(--border);
   font-size: 0.78rem;
   font-weight: 700;
@@ -751,7 +765,7 @@ body.map-fs-open { overflow: hidden; }
   text-transform: uppercase;
   color: var(--muted);
 }
-.txn-date-divider:first-child { margin-top: 0; }
+.txn-day-group:first-child .txn-date-divider { margin-top: 0; }
 .txn-time { color: var(--text); font-weight: 650; font-variant-numeric: tabular-nums; }
 .txn-item {
   background: var(--surface);
@@ -874,7 +888,9 @@ body.map-fs-open { overflow: hidden; }
 .split-row-total { font-size: 0.72rem; color: var(--muted); font-variant-numeric: tabular-nums; }
 .split-row-body { padding: 0 13px 11px; border-top: 1px dashed var(--border); padding-top: 8px; }
 .txn-right, .bill-right { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
+.txn-amt-wrap { display: flex; flex-direction: column; align-items: flex-end; gap: 1px; }
 .txn-amt { font-weight: 750; font-size: 0.98rem; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.txn-bal { font-size: 0.72rem; color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .txn-amt.credit { color: var(--accent); }
 .txn-amt.investment { color: var(--inv); }
 .txn-amt.refunded { color: var(--muted); text-decoration: line-through; }

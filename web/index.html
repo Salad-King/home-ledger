@@ -12,7 +12,7 @@
   <link rel="icon" href="/icon.svg" type="image/svg+xml" />
   <link rel="apple-touch-icon" href="/icon.svg" />
   <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" crossorigin="" />
-  <link rel="stylesheet" href="/styles.css?v=51" />
+  <link rel="stylesheet" href="/styles.css?v=54" />
 </head>
 <body>
   <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
@@ -186,28 +186,6 @@
             <span class="pill pill-shared">Both Visible</span>
           </div>
           <div id="settlement-box"></div>
-        </div>
-
-        <div class="card">
-          <div class="card-head">
-            <h3>Spends &amp; Investments per Account</h3>
-            <span class="muted small">Partner's private accounts stay hidden</span>
-          </div>
-          <div class="table-wrap">
-            <table class="data-table">
-              <thead>
-                <tr>
-                  <th>Account</th>
-                  <th>Scope</th>
-                  <th class="num">Spends</th>
-                  <th class="num">Investments</th>
-                  <th class="num">Income</th>
-                  <th class="num">Shared to Home</th>
-                </tr>
-              </thead>
-              <tbody id="overview-accounts-body"></tbody>
-            </table>
-          </div>
         </div>
 
         <div id="places-card" class="card hidden">
@@ -473,6 +451,7 @@
             <button data-bill-status="all" class="bill-filter">All</button>
           </div>
           <div class="toolbar-right">
+            <button id="btn-toggle-autopay" class="btn btn-ghost btn-sm hidden">Scheduled Autopay</button>
             <button id="btn-match-bills" class="btn btn-ghost btn-sm">Match Payments</button>
             <button id="btn-run-reminders" class="btn btn-ghost btn-sm">Send Due Alerts Now</button>
             <button id="btn-open-add-bill" class="btn btn-primary btn-sm">+ Add Bill</button>
@@ -501,6 +480,38 @@
           <button id="btn-open-add-acct" class="btn btn-primary btn-sm">+ Add Account</button>
         </div>
         <div id="accounts-grid" class="acct-sections"></div>
+        <div id="card-aliases-card" class="card hidden" style="margin-top:16px">
+          <div class="card-head">
+            <h3>Detected Unlinked Cards <span id="unlinked-cards-badge" class="badge hidden">0</span></h3>
+            <span class="muted small">Link virtual/tokenized card last-4 digits to an account</span>
+          </div>
+          <div id="unlinked-cards-list" class="form-stack"></div>
+          <details id="linked-cards-details" class="details-box hidden" style="margin-top:10px">
+            <summary id="linked-cards-summary">Linked cards</summary>
+            <div id="linked-cards-list" class="form-stack" style="margin-top:10px"></div>
+          </details>
+        </div>
+        <div class="card" style="margin-top:16px">
+          <div class="card-head">
+            <h3>Spends &amp; Investments per Account</h3>
+            <span class="muted small">Partner's private accounts stay hidden</span>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Account</th>
+                  <th>Scope</th>
+                  <th class="num">Spends</th>
+                  <th class="num">Investments</th>
+                  <th class="num">Income</th>
+                  <th class="num">Shared to Home</th>
+                </tr>
+              </thead>
+              <tbody id="accounts-summary-body"></tbody>
+            </table>
+          </div>
+        </div>
       </section>
 
       <!-- Sync & Settings -->
@@ -731,6 +742,29 @@
           </summary>
           <div class="collapse-body">
             <p class="muted small" style="margin:0 0 10px">Read-only history of processed emails. Review and fix transactions directly in the <strong>Transactions</strong> tab.</p>
+            <div class="toolbar" style="margin-bottom:8px;gap:8px;flex-wrap:wrap">
+              <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;flex:1">
+                <input id="email-logs-search" class="search-input" style="min-width:220px;flex:1;max-width:340px" placeholder="Filter by terms (e.g. axis 500, sender, ref)..." />
+                <select id="email-logs-user-email" class="month-input" title="User email">
+                  <option value="">All User Emails</option>
+                </select>
+                <select id="email-logs-status" class="month-input" title="Email status">
+                  <option value="">All Statuses</option>
+                  <option value="parsed_txn">parsed_txn</option>
+                  <option value="parsed_bill">parsed_bill</option>
+                  <option value="skipped">skipped</option>
+                  <option value="failed">failed</option>
+                </select>
+                <select id="email-logs-method" class="month-input" title="Parser method">
+                  <option value="">All Parsers</option>
+                  <option value="llm">llm</option>
+                  <option value="regex">regex</option>
+                  <option value="learned_regex">learned_regex</option>
+                </select>
+                <button type="button" id="btn-clear-email-logs-filter" class="btn btn-ghost btn-sm">Clear</button>
+              </div>
+              <span id="email-logs-match-count" class="muted small"></span>
+            </div>
             <div class="table-wrap">
               <table class="data-table">
                 <thead>
@@ -810,6 +844,6 @@
   </div>
 
   <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin=""></script>
-  <script src="/app.js?v=69"></script>
+  <script src="/app.js?v=76"></script>
 </body>
 </html>

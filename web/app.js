@@ -11,6 +11,7 @@ const state = {
   txnQuery: "",
   trendMonths: 6,
   trendScope: "all",
+  budgetCategories: [],
   portfolioView: "table",
   lastPortfolio: null,
   lastPortfolioHistory: null,
@@ -19,6 +20,8 @@ const state = {
   mapTypes: "expense",
   splitsPeriod: "month",
   billStatus: "active",
+  showScheduledAutopay: false,
+  expandedTxnDays: {},
   tab: "overview",
   openrouterConfigured: false,
   openrouterModel: "",
@@ -606,7 +609,61 @@ function buildNetWorthLineSvg(series) {
     </svg>`;
 }
 
+const DEFAULT_BUDGET_CATEGORIES = [
+  "Groceries",
+  "Dining",
+  "Utilities",
+  "Transport",
+  "Shopping",
+  "Healthcare",
+  "Rent & Home",
+  "Subscriptions",
+  "General",
+];
+
+function getBudgetCategoryOptions(extraCategories = []) {
+  const seen = new Map();
+  const add = (raw) => {
+    const c = String(raw || "").trim();
+    if (!c) return;
+    const key = c.toLowerCase();
+    if (!seen.has(key)) seen.set(key, c);
+  };
+  DEFAULT_BUDGET_CATEGORIES.forEach(add);
+  (state.budgetCategories || []).forEach(add);
+  (Array.isArray(extraCategories) ? extraCategories : [extraCategories]).forEach(add);
+  return Array.from(seen.values()).sort((a, b) => a.toLowerCase().localeCompare(b.toLowerCase()));
+}
+
+function formatBudgetAutoName(cats) {
+  if (!cats.length) return "";
+  if (cats.length === 1) return cats[0];
+  const joined = cats.join(" + ");
+  if (joined.length <= 60) return joined;
+  const prefix = cats.slice(0, 2).join(" + ");
+  return `${prefix} +${cats.length - 2}`;
+}
+
 function openBudgetModal(existing = null) {
+  const existingCats = existing
+    ? (Array.isArray(existing.categories) && existing.categories.length
+        ? existing.categories
+        : [existing.category])
+        .map((c) => String(c || "").trim())
+        .filter(Boolean)
+    : [];
+  const options = getBudgetCategoryOptions(existingCats);
+  const selectedKeys = new Map();
+  existingCats.forEach((c) => {
+    const match = options.find((o) => o.toLowerCase() === c.toLowerCase()) || c;
+    selectedKeys.set(match.toLowerCase(), match);
+  });
+  const isCustomLabel =
+    existing &&
+    existing.category &&
+    existing.category.toLowerCase() !== formatBudgetAutoName(existingCats).toLowerCase() &&
+    !(existingCats.length === 1 && existing.category.toLowerCase() === existingCats[0].toLowerCase());
+
   openModal(
     existing ? `Edit Budget: ${existing.category}` : "Set Monthly Budget",
     `<form id="budget-form" class="form-stack">
@@ -617,29 +674,105 @@ function openBudgetModal(existing = null) {
              <option value="personal" ${existing?.scope === "personal" ? "selected" : ""}>My Personal</option>
            </select>
          </label>
-         <label>Category <input name="category" required value="${esc(existing?.category || "")}" placeholder="Groceries" /></label>
+         <label>Monthly Limit (${esc(state.currency)})
+           <input name="monthly_limit" type="number" step="1" min="1" required value="${esc(existing?.monthly_limit || "")}" placeholder="10000" />
+         </label>
        </div>
-       <label>Monthly Limit (${esc(state.currency)}) <input name="monthly_limit" type="number" step="1" min="1" required value="${esc(existing?.monthly_limit || "")}" placeholder="10000" /></label>
+       <div>
+         <div class="small" style="font-weight:600;margin-bottom:4px">
+           Categories <span class="muted" style="font-weight:400">(select one or more)</span>
+           <span id="budget-cat-count" class="muted" style="margin-left:6px"></span>
+         </div>
+         <div id="budget-cat-picker" class="budget-cat-picker"></div>
+         <div class="budget-custom-row" style="margin-top:6px">
+           <input id="budget-custom-category-input" type="text" maxlength="40" placeholder="Add custom category (e.g. Pets)" />
+           <button type="button" id="budget-add-custom-cat" class="btn btn-ghost btn-sm">+ Add</button>
+         </div>
+       </div>
+       <label id="budget-name-wrap" class="${selectedKeys.size > 1 || isCustomLabel ? "" : "hidden"}">Budget Name <span class="muted small">(optional)</span>
+         <input name="budget_name" id="budget-name-input" maxlength="60" value="${esc(isCustomLabel ? existing.category : "")}" placeholder="${esc(formatBudgetAutoName(Array.from(selectedKeys.values())))}" />
+       </label>
        <div class="row-actions">
          <button type="button" class="btn btn-ghost" onclick="closeModal()">Cancel</button>
          <button type="submit" class="btn btn-primary">Save Budget</button>
        </div>
      </form>`
   );
+
+  const picker = $("#budget-cat-picker");
+  const countEl = $("#budget-cat-count");
+  const nameWrap = $("#budget-name-wrap");
+  const nameInput = $("#budget-name-input");
+  const customInput = $("#budget-custom-category-input");
+  const addCustomBtn = $("#budget-add-custom-cat");
+
+  const renderChips = () => {
+    picker.innerHTML = options
+      .map((c) => {
+        const active = selectedKeys.has(c.toLowerCase());
+        return `<button type="button" class="tag-chip budget-cat-chip ${active ? "active" : ""}" aria-pressed="${active ? "true" : "false"}" data-budget-cat="${esc(c)}">${active ? "✓ " : ""}${esc(c)}</button>`;
+      })
+      .join("");
+    $$("[data-budget-cat]", picker).forEach((btn) => {
+      btn.onclick = () => {
+        const cat = btn.dataset.budgetCat;
+        const key = cat.toLowerCase();
+        if (selectedKeys.has(key)) selectedKeys.delete(key);
+        else selectedKeys.set(key, cat);
+        renderChips();
+      };
+    });
+    const selList = Array.from(selectedKeys.values());
+    countEl.textContent = selList.length ? `${selList.length} selected` : "none selected";
+    const showName = selList.length > 1 || Boolean(nameInput.value.trim());
+    nameWrap.classList.toggle("hidden", !showName);
+    nameInput.placeholder = formatBudgetAutoName(selList) || "e.g. Food & Dining";
+  };
+
+  const addCustomCategory = () => {
+    const val = String(customInput.value || "").trim().slice(0, 40);
+    if (!val) return;
+    const key = val.toLowerCase();
+    let canonical = options.find((o) => o.toLowerCase() === key);
+    if (!canonical) {
+      canonical = val;
+      options.push(canonical);
+      options.sort((a, b) => a.toLowerCase().localeCompare(b.toLowerCase()));
+    }
+    selectedKeys.set(key, canonical);
+    customInput.value = "";
+    renderChips();
+  };
+  addCustomBtn.onclick = addCustomCategory;
+  customInput.onkeydown = (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      addCustomCategory();
+    }
+  };
+  renderChips();
+
   $("#budget-form").onsubmit = async (e) => {
     e.preventDefault();
+    if (customInput.value.trim()) addCustomCategory();
+    const categories = Array.from(selectedKeys.values());
+    if (!categories.length) {
+      toast("Select at least one category");
+      return;
+    }
     const fd = new FormData(e.target);
+    const customLabel = String(fd.get("budget_name") || "").trim();
+    const payload = {
+      scope: fd.get("scope"),
+      categories,
+      category: customLabel || formatBudgetAutoName(categories),
+      monthly_limit: Number(fd.get("monthly_limit")),
+    };
+    if (existing?.id) payload.id = existing.id;
     try {
-      await api("/api/budgets", {
-        method: "POST",
-        body: {
-          scope: fd.get("scope"),
-          category: String(fd.get("category") || "").trim(),
-          monthly_limit: Number(fd.get("monthly_limit")),
-        },
-      });
+      await api("/api/budgets", { method: "POST", body: payload });
       closeModal();
-      toast("Budget saved");
+      toast(existing ? "Budget updated" : "Budget saved");
       await renderOverview();
     } catch (err) {
       toast(err.message);
@@ -1475,18 +1608,24 @@ async function renderOverview() {
   if (trendBox) trendBox.innerHTML = buildTrendBarSvg(trendData.series || [], trendData.start_month);
 
   // Budgets card
+  state.budgetCategories = budgetData.available_categories || [];
   const budgetsList = $("#budgets-list");
   if (budgetsList) {
     const budgets = budgetData.budgets || [];
     budgetsList.innerHTML = budgets.length
       ? budgets
           .map((b) => {
+            const bCats = Array.isArray(b.categories) && b.categories.length ? b.categories : [b.category];
+            const isMulti = bCats.length > 1;
+            const catTagsHtml = isMulti
+              ? `<div class="budget-cat-tags">${bCats.map((c) => `<span class="budget-cat-tag">${esc(c)}</span>`).join("")}</div>`
+              : "";
             const txns = b.transactions || [];
             const txnHtml = txns.length
               ? txns
                   .map(
                     (t) => `<div class="kv-row budget-txn-row">
-                      <span><strong>${esc(t.merchant)}</strong> <span class="muted small">· ${esc(t.txn_date)}${t.txn_time ? ` ${esc(t.txn_time)}` : ""} · ${esc(t.account_name)}${t.account_identifier ? ` ••${esc(t.account_identifier)}` : ""}</span></span>
+                      <span><strong>${esc(t.merchant)}</strong>${isMulti && t.category ? ` <span class="budget-cat-tag">${esc(t.category)}</span>` : ""} <span class="muted small">· ${esc(t.txn_date)}${t.txn_time ? ` ${esc(t.txn_time)}` : ""} · ${esc(t.account_name)}${t.account_identifier ? ` ••${esc(t.account_identifier)}` : ""}</span></span>
                       <strong>${money(t.counted_amount, b.currency)}${Math.abs(Number(t.amount) - Number(t.counted_amount)) > 0.01 && t.currency === b.currency ? ` <span class="muted small">(of ${money(t.amount, t.currency)})</span>` : ""}</strong>
                     </div>`
                   )
@@ -1498,9 +1637,11 @@ async function renderOverview() {
                   <span><strong>${esc(b.category)}</strong> <span class="pill ${b.scope === "home" ? "pill-shared" : "pill-private"}">${esc(b.scope)}</span> <span class="muted small">· ${txns.length} txn${txns.length === 1 ? "" : "s"}</span></span>
                   <span style="display:flex;align-items:center;gap:6px">
                     <span class="small ${b.status === "over" ? "danger-txt" : ""}"><strong>${money(b.spent)}</strong> / ${money(b.monthly_limit)} (${b.pct}%)</span>
-                    <button type="button" class="btn btn-danger btn-sm" style="padding:2px 6px;font-size:0.7rem" data-del-budget="${b.id}">✕</button>
+                    <button type="button" class="btn btn-ghost btn-sm" style="padding:2px 6px;font-size:0.7rem" title="Edit budget" data-edit-budget="${b.id}">Edit</button>
+                    <button type="button" class="btn btn-danger btn-sm" style="padding:2px 6px;font-size:0.7rem" title="Delete budget" data-del-budget="${b.id}">✕</button>
                   </span>
                 </div>
+                ${catTagsHtml}
                 <div class="bar-track" style="margin-top:4px"><div class="bar-fill budget-${b.status}" style="width:${Math.min(100, Math.max(2, b.pct))}%"></div></div>
               </summary>
               <div class="budget-txns">${txnHtml}</div>
@@ -1508,6 +1649,14 @@ async function renderOverview() {
           })
           .join("")
       : `<p class="muted small" style="margin:0">No budgets set yet. Click <strong>+ Set Budget</strong> to track category caps.</p>`;
+    $$("[data-edit-budget]", budgetsList).forEach((btn) => {
+      btn.onclick = (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        const found = budgets.find((x) => String(x.id) === String(btn.dataset.editBudget));
+        if (found) openBudgetModal(found);
+      };
+    });
     $$("[data-del-budget]", budgetsList).forEach((btn) => {
       btn.onclick = async (e) => {
         e.preventDefault();
@@ -1583,38 +1732,6 @@ async function renderOverview() {
       donutBox.innerHTML = buildDonutSvg(cats);
     }
   }
-
-  // Per-account totals
-  const tbody = $("#overview-accounts-body");
-  tbody.innerHTML = (data.accounts || [])
-    .map(
-      (a) => {
-        const payPill =
-          a.account_type === "credit_card" && a.payment_health && a.payment_health !== "none"
-            ? a.last_payment_date
-              ? ` <span class="pill ${a.payment_health === "green" ? "pill-shared" : a.payment_health === "red" ? "pill-danger" : "pill-warn"}">${a.days_since_payment === 0 ? "Paid today" : `Paid ${a.days_since_payment}d ago`}</span>`
-              : ` <span class="pill ${a.payment_health === "red" ? "pill-danger" : "pill-warn"}">No payment yet</span>`
-            : "";
-        const rowCls =
-          a.payment_health === "green"
-            ? "row-payment-green"
-            : a.payment_health === "red"
-            ? "row-payment-red"
-            : a.payment_health === "amber"
-            ? "row-payment-amber"
-            : "";
-        return `
-      <tr class="${rowCls}">
-        <td><strong>${esc(a.name)}</strong>${payPill}<br><span class="muted small">${esc(a.institution || a.account_type)}${a.identifier ? ` · ••${esc(a.identifier)}` : ""}</span></td>
-        <td><span class="pill ${a.owner_type === "joint" ? "pill-shared" : "pill-private"}">${a.owner_type === "joint" ? "Joint" : "Personal"}</span></td>
-        <td class="num">${money(a.spends, a.currency)}</td>
-        <td class="num">${money(a.investments, a.currency)}</td>
-        <td class="num">${money(a.income, a.currency)}</td>
-        <td class="num">${money(a.shared_home_spend, a.currency)}</td>
-      </tr>`;
-      }
-    )
-    .join("");
 
   // Where I Spent (Google Maps Timeline summary — strictly private)
   const placesCard = $("#places-card");
@@ -1887,17 +2004,21 @@ async function renderTransactions() {
     return Number(b.id) - Number(a.id);
   });
 
-  let lastDate = null;
-  box.innerHTML = items
-    .map((t) => {
-      let dividerHtml = "";
-      const curDate = t.txn_date || "";
-      if (curDate !== lastDate) {
-        lastDate = curDate;
-        const st = dayStats.get(curDate) || { count: 1, spent: 0 };
-        const spendStr = st.spent > 0 ? ` · ${money(st.spent)}` : "";
-        dividerHtml = `<div class="txn-date-divider"><span>${esc(formatDateDivider(curDate))}</span><span class="muted small">${st.count} txn${st.count === 1 ? "" : "s"}${spendStr}</span></div>`;
-      }
+  const nowLocal = new Date();
+  const localTodayIso = `${nowLocal.getFullYear()}-${String(nowLocal.getMonth() + 1).padStart(2, "0")}-${String(nowLocal.getDate()).padStart(2, "0")}`;
+  const forceOpenDays = Boolean(state.txnQuery || isReviewFilter);
+  const dayGroups = [];
+  for (const t of items) {
+    const dk = t.txn_date || "";
+    let grp = dayGroups.length && dayGroups[dayGroups.length - 1].date === dk ? dayGroups[dayGroups.length - 1] : null;
+    if (!grp) {
+      grp = { date: dk, items: [] };
+      dayGroups.push(grp);
+    }
+    grp.items.push(t);
+  }
+
+  const renderTxnRow = (t) => {
       const timeLabel = formatTxnTime(t.txn_time);
       const isJoint = t.account_owner_type === "joint";
       // Only show scope pill when shared/joint (keeps private personal rows visually quiet)
@@ -2024,8 +2145,11 @@ async function renderTransactions() {
       const noteLine = t.notes
         ? `<div class="txn-note">📝 ${esc(t.notes)}</div>`
         : "";
-      return `${dividerHtml}
-      <div class="txn-item">
+      const balAfterHtml =
+        t.balance_after !== null && t.balance_after !== undefined
+          ? `<div class="txn-bal" title="${t.balance_after_source === "email" ? "Reported in email alert" : "Computed from account balance"}">${t.account_type === "credit_card" ? "Avail" : "Bal"} ${money(t.balance_after, t.currency)}</div>`
+          : "";
+      return `<div class="txn-item">
         <div class="txn-top">
           <div class="txn-main">
             <div class="txn-title">${esc(t.merchant)} ${scopePill} ${typePill} ${reviewPill} ${anomalyPills} ${tagPills} ${splitPill} ${storyPills} ${locPill}</div>
@@ -2033,7 +2157,10 @@ async function renderTransactions() {
             ${noteLine}
           </div>
           <div class="txn-right">
-            <div class="txn-amt ${amtClass}">${sign}${money(t.amount, t.currency)}</div>
+            <div class="txn-amt-wrap">
+              <div class="txn-amt ${amtClass}">${sign}${money(t.amount, t.currency)}</div>
+              ${balAfterHtml}
+            </div>
             <button type="button" class="btn btn-ghost btn-sm txn-more-btn" data-toggle-actions aria-label="Actions">⋯</button>
           </div>
         </div>
@@ -2048,8 +2175,32 @@ async function renderTransactions() {
           ${delBtn}
         </div>
       </div>`;
+  };
+
+  box.innerHTML = dayGroups
+    .map((grp) => {
+      const st = dayStats.get(grp.date) || { count: grp.items.length, spent: 0 };
+      const spendStr = st.spent > 0 ? ` · ${money(st.spent)}` : "";
+      const savedOpen = state.expandedTxnDays ? state.expandedTxnDays[grp.date] : undefined;
+      const isOpen = forceOpenDays || (savedOpen !== undefined ? Boolean(savedOpen) : grp.date === localTodayIso);
+      return `<details class="txn-day-group" data-txn-day="${esc(grp.date)}" ${isOpen ? "open" : ""}>
+        <summary class="txn-date-divider">
+          <span class="txn-day-label"><span class="txn-day-chevron" aria-hidden="true">▸</span> ${esc(formatDateDivider(grp.date))}</span>
+          <span class="muted small">${st.count} txn${st.count === 1 ? "" : "s"}${spendStr}</span>
+        </summary>
+        <div class="txn-day-items">${grp.items.map(renderTxnRow).join("")}</div>
+      </details>`;
     })
     .join("");
+
+  if (!forceOpenDays) {
+    $$("[data-txn-day]", box).forEach((det) => {
+      det.addEventListener("toggle", () => {
+        if (!state.expandedTxnDays) state.expandedTxnDays = {};
+        state.expandedTxnDays[det.dataset.txnDay] = det.open;
+      });
+    });
+  }
 
   $$("[data-open-split]", box).forEach((btn) => {
     btn.onclick = () => {
@@ -3070,14 +3221,32 @@ function openShareModal(txnId, txn = null) {
 }
 
 async function renderBills() {
+  const apParam = state.showScheduledAutopay ? "&include_autopay=1" : "";
   const [billsRes, alertsRes] = await Promise.all([
-    api(`/api/bills?status=${encodeURIComponent(state.billStatus)}`),
+    api(`/api/bills?status=${encodeURIComponent(state.billStatus)}${apParam}`),
     api("/api/alerts"),
   ]);
   const bills = billsRes.bills || [];
+  const hiddenAutopay = Number(billsRes.hidden_autopay_count || 0);
+  const apBtn = $("#btn-toggle-autopay");
+  if (apBtn) {
+    if (state.billStatus === "active" && (hiddenAutopay > 0 || state.showScheduledAutopay)) {
+      apBtn.classList.remove("hidden");
+      apBtn.textContent = state.showScheduledAutopay
+        ? "Hide scheduled autopay"
+        : `Scheduled autopay (${hiddenAutopay})`;
+      apBtn.classList.toggle("active", state.showScheduledAutopay);
+    } else {
+      apBtn.classList.add("hidden");
+    }
+  }
   const box = $("#bill-list");
   if (!bills.length) {
-    box.innerHTML = `<div class="card center muted">No bills in this view.</div>`;
+    box.innerHTML = `<div class="card center muted">${
+      hiddenAutopay > 0
+        ? `No actionable bills. ${hiddenAutopay} scheduled autopay bill(s) are hidden until balance is low or 1 day past autopay date.`
+        : "No bills in this view."
+    }</div>`;
   } else {
     box.innerHTML = bills
       .map((b) => {
@@ -3086,6 +3255,10 @@ async function renderBills() {
         let duePill = "";
         if (b.status === "paid") {
           duePill = `<span class="pill pill-shared">Paid in Full</span>`;
+        } else if (b.autopay_state === "low_balance") {
+          duePill = `<span class="pill pill-danger">Low Balance for Autopay</span>`;
+        } else if (b.autopay_state === "autopay_overdue") {
+          duePill = `<span class="pill pill-danger">Autopay Overdue</span>`;
         } else if (isOverdue) {
           duePill = `<span class="pill pill-danger">Overdue ${Math.abs(b.days_until_due)}d</span>`;
         } else if (b.days_until_due === 0) {
@@ -3093,6 +3266,10 @@ async function renderBills() {
         } else if (b.days_until_due !== null) {
           duePill = `<span class="pill pill-warn">Due in ${b.days_until_due}d</span>`;
         }
+        const apPill =
+          b.is_autopay && b.autopay_date && b.status !== "paid"
+            ? `<span class="pill pill-private">Autopay ${esc(b.autopay_date)}</span>`
+            : "";
         const silPill = b.is_silenced
           ? `<span class="pill pill-private">Silenced${b.silenced_until !== "forever" ? ` until ${esc(b.silenced_until)}` : ""}</span>`
           : "";
@@ -3103,11 +3280,13 @@ async function renderBills() {
         const minNote = b.minimum_amount_due
           ? ` · Min due ${money(b.minimum_amount_due, b.currency)} (ignored)`
           : "";
+        const apNote = b.is_autopay && b.autopay_reason ? ` · ${esc(b.autopay_reason)}` : "";
         const pct = Math.min(100, Math.round((Number(b.paid_amount) / Math.max(Number(b.total_amount_due), 1)) * 100));
         const actions =
           b.status !== "paid"
             ? `<div class="bill-actions">
                 <button class="btn btn-primary btn-sm" data-bill-pay="${b.id}">Mark Total Paid</button>
+                <button class="btn btn-ghost btn-sm" data-bill-autopay="${b.id}" data-ap-date="${esc(b.autopay_date || "")}">${b.autopay_date ? "Edit Autopay" : "Set Autopay"}</button>
                 ${
                   b.is_silenced
                     ? `<button class="btn btn-ghost btn-sm" data-bill-unsilence="${b.id}">Unsilence</button>`
@@ -3121,9 +3300,9 @@ async function renderBills() {
         return `
         <div class="bill-item ${statusCls}">
           <div class="bill-main">
-            <div class="bill-title">${esc(b.biller_name)} ${duePill} ${partialPill} ${silPill}</div>
+            <div class="bill-title">${esc(b.biller_name)} ${duePill} ${apPill} ${partialPill} ${silPill}</div>
             <div class="bill-meta">
-              Due ${esc(b.due_date)} · Assigned to <strong>${esc(b.assigned_name || "Unassigned")}</strong> · ${b.is_shared ? "Shared" : "Private"}${minNote}
+              Due ${esc(b.due_date)} · Assigned to <strong>${esc(b.assigned_name || "Unassigned")}</strong> · ${b.is_shared ? "Shared" : "Private"}${apNote}${minNote}
             </div>
             ${
               Number(b.paid_amount) > 0 && b.status !== "paid"
@@ -3142,6 +3321,44 @@ async function renderBills() {
       })
       .join("");
 
+    $$("[data-bill-autopay]", box).forEach((btn) => {
+      btn.onclick = () => {
+        const curDate = btn.dataset.apDate || "";
+        openModal(
+          "Set Autopay Execution Date",
+          `<form id="autopay-form" class="form-stack">
+             <label>Autopay Date (hidden until 1 day past, or if account balance is low)
+               <input name="autopay_date" type="date" value="${esc(curDate)}" />
+             </label>
+             <div class="row-actions">
+               ${curDate ? `<button type="button" class="btn btn-ghost" id="btn-clear-autopay">Clear Autopay</button>` : ""}
+               <button type="button" class="btn btn-ghost" onclick="closeModal()">Cancel</button>
+               <button type="submit" class="btn btn-primary">Save</button>
+             </div>
+           </form>`
+        );
+        const clr = $("#btn-clear-autopay");
+        if (clr) {
+          clr.onclick = async () => {
+            await api(`/api/bills/${btn.dataset.billAutopay}/autopay`, { method: "POST", body: { autopay_date: "" } });
+            closeModal();
+            toast("Autopay date cleared");
+            await renderBills();
+          };
+        }
+        $("#autopay-form").onsubmit = async (e) => {
+          e.preventDefault();
+          const fd = new FormData(e.target);
+          await api(`/api/bills/${btn.dataset.billAutopay}/autopay`, {
+            method: "POST",
+            body: { autopay_date: fd.get("autopay_date") || "" },
+          });
+          closeModal();
+          toast("Autopay date saved");
+          await renderBills();
+        };
+      };
+    });
     $$("[data-bill-pay]", box).forEach((btn) => {
       btn.onclick = async () => {
         await api(`/api/bills/${btn.dataset.billPay}/mark-paid`, { method: "POST", body: {} });
@@ -3242,8 +3459,12 @@ async function renderBills() {
 }
 
 async function renderAccounts() {
-  const data = await api(`/api/dashboard?month=${encodeURIComponent(state.month)}`);
+  const [data, aliasRes] = await Promise.all([
+    api(`/api/dashboard?month=${encodeURIComponent(state.month)}`),
+    api("/api/card-aliases").catch(() => ({ card_aliases: [] })),
+  ]);
   state.accounts = data.accounts || [];
+  const aliases = aliasRes.card_aliases || [];
   const userMap = Object.fromEntries(state.users.map((u) => [u.id, u.display_name || u.username]));
 
   const renderCard = (a) => {
@@ -3371,6 +3592,99 @@ async function renderAccounts() {
   $$("[data-edit-acct]").forEach((btn) => {
     btn.onclick = () => openEditAccountModal(Number(btn.dataset.editAcct));
   });
+
+  // Detected unseen / linked card aliases
+  const aliasCard = $("#card-aliases-card");
+  if (aliasCard) {
+    const unlinked = aliases.filter((x) => !x.account_id);
+    const linked = aliases.filter((x) => x.account_id);
+    if (!aliases.length) {
+      aliasCard.classList.add("hidden");
+    } else {
+      aliasCard.classList.remove("hidden");
+      const badge = $("#unlinked-cards-badge");
+      if (badge) {
+        badge.textContent = String(unlinked.length);
+        badge.classList.toggle("hidden", unlinked.length === 0);
+      }
+      const acctOpts = (selectedId) =>
+        `<option value="">— Select account —</option>` +
+        state.accounts
+          .map(
+            (a) =>
+              `<option value="${a.id}" ${Number(selectedId) === Number(a.id) ? "selected" : ""}>${esc(a.name)}${a.identifier ? ` (${esc(a.identifier)})` : ""} · ${esc(a.account_type)}</option>`
+          )
+          .join("");
+      const rowHtml = (ca) => `
+        <div class="kv-row" style="gap:8px;align-items:center;flex-wrap:wrap;padding:6px 0;border-bottom:1px solid var(--border)">
+          <div style="flex:1;min-width:180px">
+            <strong>Card XX${esc(ca.identifier)}</strong>
+            <span class="muted small">${[ca.institution, ca.sample_merchant].filter(Boolean).map(esc).join(" · ") || "Detected from email"}</span>
+          </div>
+          <select data-alias-select="${ca.id}" style="max-width:240px">${acctOpts(ca.account_id)}</select>
+          <button class="btn btn-primary btn-sm" data-alias-save="${ca.id}">${ca.account_id ? "Update" : "Link"}</button>
+        </div>`;
+      $("#unlinked-cards-list").innerHTML = unlinked.length
+        ? unlinked.map(rowHtml).join("")
+        : `<div class="muted small">All detected cards are linked.</div>`;
+      const linkedDet = $("#linked-cards-details");
+      if (linkedDet) {
+        linkedDet.classList.toggle("hidden", linked.length === 0);
+        const linkedSum = $("#linked-cards-summary");
+        if (linkedSum) linkedSum.textContent = `Linked cards (${linked.length})`;
+        $("#linked-cards-list").innerHTML = linked.map(rowHtml).join("");
+      }
+      $$("[data-alias-save]", aliasCard).forEach((btn) => {
+        btn.onclick = async () => {
+          const aid = btn.dataset.aliasSave;
+          const sel = $(`[data-alias-select="${aid}"]`, aliasCard);
+          const acctId = sel && sel.value ? Number(sel.value) : null;
+          const res = await api(`/api/card-aliases/${aid}/link`, {
+            method: "POST",
+            body: { account_id: acctId, reassign_existing: true },
+          });
+          toast(
+            acctId
+              ? `Card linked${res.reassigned_bills ? ` (${res.reassigned_bills} bill(s) updated)` : ""}`
+              : "Card unlinked"
+          );
+          await renderAccounts();
+        };
+      });
+    }
+  }
+
+  // Per-account totals table (moved from Overview)
+  const summaryBody = $("#accounts-summary-body");
+  if (summaryBody) {
+    summaryBody.innerHTML = state.accounts
+      .map((a) => {
+        const payPill =
+          a.account_type === "credit_card" && a.payment_health && a.payment_health !== "none"
+            ? a.last_payment_date
+              ? ` <span class="pill ${a.payment_health === "green" ? "pill-shared" : a.payment_health === "red" ? "pill-danger" : "pill-warn"}">${a.days_since_payment === 0 ? "Paid today" : `Paid ${a.days_since_payment}d ago`}</span>`
+              : ` <span class="pill ${a.payment_health === "red" ? "pill-danger" : "pill-warn"}">No payment yet</span>`
+            : "";
+        const rowCls =
+          a.payment_health === "green"
+            ? "row-payment-green"
+            : a.payment_health === "red"
+            ? "row-payment-red"
+            : a.payment_health === "amber"
+            ? "row-payment-amber"
+            : "";
+        return `
+      <tr class="${rowCls}">
+        <td><strong>${esc(a.name)}</strong>${payPill}<br><span class="muted small">${esc(a.institution || a.account_type)}${a.identifier ? ` · ••${esc(a.identifier)}` : ""}</span></td>
+        <td><span class="pill ${a.owner_type === "joint" ? "pill-shared" : "pill-private"}">${a.owner_type === "joint" ? "Joint" : "Personal"}</span></td>
+        <td class="num">${money(a.spends, a.currency)}</td>
+        <td class="num">${money(a.investments, a.currency)}</td>
+        <td class="num">${money(a.income, a.currency)}</td>
+        <td class="num">${money(a.shared_home_spend, a.currency)}</td>
+      </tr>`;
+      })
+      .join("");
+  }
 }
 
 function openMarkCardPaidModal(acctId) {
@@ -3972,10 +4286,89 @@ async function renderAdminLogs() {
   }
 }
 
+async function renderEmailLogs() {
+  const tbody = $("#email-logs-body");
+  if (!tbody) return;
+  const q = ($("#email-logs-search")?.value || "").trim();
+  const userEmail = ($("#email-logs-user-email")?.value || "").trim();
+  const status = $("#email-logs-status")?.value || "";
+  const method = $("#email-logs-method")?.value || "";
+  const hasFilter = Boolean(q || userEmail || status || method);
+  const qs = new URLSearchParams({ limit: hasFilter ? "150" : "80" });
+  if (q) qs.set("q", q);
+  if (userEmail) qs.set("user_email", userEmail);
+  if (status) qs.set("status", status);
+  if (method) qs.set("parse_method", method);
+  let logsRes;
+  try {
+    logsRes = await api(`/api/email-logs?${qs.toString()}`);
+  } catch (err) {
+    tbody.innerHTML = `<tr><td colspan="4" class="muted small center">Failed to load email logs: ${esc(err.message)}</td></tr>`;
+    return;
+  }
+  const st = logsRes.stats || {};
+  $("#log-stats").textContent = `${st.total || 0} emails · ${st.learned_hits || 0} learned-regex · ${st.llm_calls || 0} LLM (${st.llm_tokens || 0} tokens)`;
+  const logRows = logsRes.logs || [];
+  const matchEl = $("#email-logs-match-count");
+  if (matchEl) {
+    const totalMatched = logsRes.total_matched ?? logRows.length;
+    matchEl.textContent = hasFilter
+      ? `${logRows.length}${totalMatched > logRows.length ? ` of ${totalMatched}` : ""} matching`
+      : `Showing latest ${logRows.length}`;
+  }
+  tbody.innerHTML = logRows.length
+    ? logRows
+        .map((l) => {
+          const parserText = l.matched_rule_id ? `${l.parse_method} #${l.matched_rule_id}` : (l.parse_method || "—");
+          const exText = l.example_matched_id ? `<div class="muted small">ex #${l.example_matched_id}</div>` : "";
+          const mbInfo = l.mailbox_label
+            ? `${esc(l.mailbox_label)}${l.mailbox_user ? ` (${esc(l.mailbox_user)})` : ""}`
+            : (l.mailbox_user ? esc(l.mailbox_user) : "");
+          const detailBlock = `
+          <details style="margin-top:4px">
+            <summary class="small" style="cursor:pointer;color:var(--accent)">View email</summary>
+            <div style="margin-top:6px">
+              <div class="muted small">${mbInfo ? `<strong>Mailbox:</strong> ${mbInfo} · ` : ""}<strong>From:</strong> ${esc(l.sender || "—")} · <strong>Date:</strong> ${esc(l.received_at || l.created_at)}</div>
+              ${l.detail ? `<div class="muted small"><strong>Detail:</strong> ${esc(l.detail)}</div>` : ""}
+              <pre class="code-box" style="margin:6px 0 0;white-space:pre-wrap;max-height:220px;overflow:auto">${esc(l.body_preview || "(No body captured)")}</pre>
+              ${l.parsed_json ? `<pre class="code-box" style="margin:6px 0 0;font-size:0.74rem">${esc(l.parsed_json)}</pre>` : ""}
+            </div>
+          </details>`;
+          return `
+      <tr>
+        <td><strong>${esc(l.subject || "(no subject)")}</strong>${detailBlock}</td>
+        <td><span class="pill ${l.status === "failed" ? "pill-danger" : l.status.startsWith("parsed") ? "pill-shared" : "pill-private"}">${esc(l.status)}</span></td>
+        <td>${esc(parserText)}${exText}</td>
+        <td style="white-space:nowrap">
+          <button type="button" class="btn btn-primary btn-sm" data-reprocess-log="${l.id}">Reprocess (LLM)</button>
+          <div class="muted small" style="margin-top:2px">${l.llm_tokens || 0} tok</div>
+        </td>
+      </tr>`;
+        })
+        .join("")
+    : `<tr><td colspan="4" class="muted small center">${hasFilter ? "No emails match your filter." : "No processed emails yet."}</td></tr>`;
+  $$("[data-reprocess-log]", tbody).forEach((btn) => {
+    btn.onclick = async () => {
+      const orig = btn.textContent;
+      btn.disabled = true;
+      btn.textContent = "Running LLM...";
+      try {
+        const res = await api(`/api/email-logs/${btn.dataset.reprocessLog}/reprocess`, { method: "POST", body: {} });
+        const balMsg = res.balance_info && res.balance_info.direction_corrected ? ` · fixed dir via balance` : "";
+        toast(`Reprocessed: ${res.status}${res.action ? ` (${res.action})` : ""}${balMsg}`);
+        await renderSettings();
+      } catch (err) {
+        toast(`Reprocess failed: ${err.message}`);
+        btn.disabled = false;
+        btn.textContent = orig;
+      }
+    };
+  });
+}
+
 async function renderSettings() {
-  const [mbRes, logsRes, usersRes, rulesRes, tlRes, exRes] = await Promise.all([
+  const [mbRes, usersRes, rulesRes, tlRes, exRes] = await Promise.all([
     api("/api/mailboxes"),
-    api("/api/email-logs"),
     api("/api/users"),
     api("/api/regex-rules"),
     api("/api/timeline/status"),
@@ -4264,54 +4657,38 @@ async function renderSettings() {
     });
   }
 
-  const st = logsRes.stats || {};
-  $("#log-stats").textContent = `${st.total || 0} emails · ${st.learned_hits || 0} learned-regex · ${st.llm_calls || 0} LLM (${st.llm_tokens || 0} tokens)`;
-  const logRows = logsRes.logs || [];
-  $("#email-logs-body").innerHTML = logRows
-    .map(
-      (l) => {
-        const parserText = l.matched_rule_id ? `${l.parse_method} #${l.matched_rule_id}` : (l.parse_method || "—");
-        const exText = l.example_matched_id ? `<div class="muted small">ex #${l.example_matched_id}</div>` : "";
-        const detailBlock = `
-          <details style="margin-top:4px">
-            <summary class="small" style="cursor:pointer;color:var(--accent)">View email</summary>
-            <div style="margin-top:6px">
-              <div class="muted small">${l.mailbox_label ? `<strong>Mailbox:</strong> ${esc(l.mailbox_label)} · ` : ""}<strong>From:</strong> ${esc(l.sender || "—")} · <strong>Date:</strong> ${esc(l.received_at || l.created_at)}</div>
-              ${l.detail ? `<div class="muted small"><strong>Detail:</strong> ${esc(l.detail)}</div>` : ""}
-              <pre class="code-box" style="margin:6px 0 0;white-space:pre-wrap;max-height:220px;overflow:auto">${esc(l.body_preview || "(No body captured)")}</pre>
-              ${l.parsed_json ? `<pre class="code-box" style="margin:6px 0 0;font-size:0.74rem">${esc(l.parsed_json)}</pre>` : ""}
-            </div>
-          </details>`;
-        return `
-      <tr>
-        <td><strong>${esc(l.subject || "(no subject)")}</strong>${detailBlock}</td>
-        <td><span class="pill ${l.status === "failed" ? "pill-danger" : l.status.startsWith("parsed") ? "pill-shared" : "pill-private"}">${esc(l.status)}</span></td>
-        <td>${esc(parserText)}${exText}</td>
-        <td style="white-space:nowrap">
-          <button type="button" class="btn btn-primary btn-sm" data-reprocess-log="${l.id}">Reprocess (LLM)</button>
-          <div class="muted small" style="margin-top:2px">${l.llm_tokens || 0} tok</div>
-        </td>
-      </tr>`;
+  const emailUserSel = $("#email-logs-user-email");
+  if (emailUserSel) {
+    const prevVal = emailUserSel.value;
+    const seen = new Map();
+    const userById = Object.fromEntries(state.users.map((u) => [u.id, u]));
+    (mbRes.mailboxes || []).forEach((m) => {
+      const addr = String(m.imap_user || "").trim();
+      if (!addr) return;
+      const key = addr.toLowerCase();
+      if (!seen.has(key)) {
+        const owner = m.owner_user_id ? userById[m.owner_user_id] : null;
+        const prefix = owner ? (owner.display_name || owner.username) : (m.owner_type === "joint" ? "Joint" : "");
+        seen.set(key, { value: addr, label: prefix ? `${prefix} · ${addr}` : addr });
       }
-    )
-    .join("");
-  $$("[data-reprocess-log]").forEach((btn) => {
-    btn.onclick = async () => {
-      const orig = btn.textContent;
-      btn.disabled = true;
-      btn.textContent = "Running LLM...";
-      try {
-        const res = await api(`/api/email-logs/${btn.dataset.reprocessLog}/reprocess`, { method: "POST", body: {} });
-        const balMsg = res.balance_info && res.balance_info.direction_corrected ? ` · fixed dir via balance` : "";
-        toast(`Reprocessed: ${res.status}${res.action ? ` (${res.action})` : ""}${balMsg}`);
-        await renderSettings();
-      } catch (err) {
-        toast(`Reprocess failed: ${err.message}`);
-        btn.disabled = false;
-        btn.textContent = orig;
+    });
+    state.users.forEach((u) => {
+      const addr = String(u.email || "").trim();
+      if (!addr) return;
+      const key = addr.toLowerCase();
+      if (!seen.has(key)) {
+        seen.set(key, { value: addr, label: `${u.display_name || u.username} · ${addr}` });
       }
-    };
-  });
+    });
+    const opts = Array.from(seen.values()).sort((a, b) => a.label.toLowerCase().localeCompare(b.label.toLowerCase()));
+    emailUserSel.innerHTML =
+      `<option value="">All User Emails</option>` +
+      opts.map((o) => `<option value="${esc(o.value)}">${esc(o.label)}</option>`).join("");
+    if (prevVal && Array.from(emailUserSel.options).some((op) => op.value === prevVal)) {
+      emailUserSel.value = prevVal;
+    }
+  }
+  await renderEmailLogs();
   await renderAdminLogs();
 
   $("#users-list").innerHTML = state.users
@@ -4749,6 +5126,13 @@ function wireEvents() {
       renderBills();
     };
   });
+  const toggleApBtn = $("#btn-toggle-autopay");
+  if (toggleApBtn) {
+    toggleApBtn.onclick = () => {
+      state.showScheduledAutopay = !state.showScheduledAutopay;
+      renderBills();
+    };
+  }
   $("#btn-match-bills").onclick = async () => {
     const res = await api("/api/bills/match-payments", { method: "POST", body: {} });
     const n = (res.matched || []).length;
@@ -4778,14 +5162,15 @@ function wireEvents() {
          </div>
          <div class="grid-2">
            <label>Due Date <input name="due_date" type="date" required value="${new Date().toISOString().slice(0, 10)}" /></label>
-           <label>Account Last-4 / ID <input name="account_identifier" placeholder="4321" /></label>
+           <label>Autopay Date (optional) <input name="autopay_date" type="date" /></label>
          </div>
          <div class="grid-2">
+           <label>Account Last-4 / ID <input name="account_identifier" placeholder="4321" /></label>
            <label>Assigned Payer (gets daily alerts) <select name="assigned_to_user_id">${uOpts}</select></label>
-           <label>Visibility
-             <select name="is_shared"><option value="1">Shared (Joint Bill)</option><option value="0">Private (Only me)</option></select>
-           </label>
          </div>
+         <label>Visibility
+           <select name="is_shared"><option value="1">Shared (Joint Bill)</option><option value="0">Private (Only me)</option></select>
+         </label>
          <div class="row-actions">
            <button type="button" class="btn btn-ghost" onclick="closeModal()">Cancel</button>
            <button type="submit" class="btn btn-primary">Add Bill</button>
@@ -4802,6 +5187,7 @@ function wireEvents() {
           total_amount_due: Number(fd.get("total_amount_due")),
           minimum_amount_due: fd.get("minimum_amount_due") ? Number(fd.get("minimum_amount_due")) : null,
           due_date: fd.get("due_date"),
+          autopay_date: fd.get("autopay_date") || "",
           account_identifier: fd.get("account_identifier"),
           assigned_to_user_id: Number(fd.get("assigned_to_user_id")),
           is_shared: fd.get("is_shared") === "1",
@@ -4903,6 +5289,30 @@ function wireEvents() {
   };
   const btnAddEx = $("#btn-open-add-example");
   if (btnAddEx) btnAddEx.onclick = () => openExampleModal();
+  const emailLogsSearch = $("#email-logs-search");
+  const emailLogsUserEmail = $("#email-logs-user-email");
+  const emailLogsStatus = $("#email-logs-status");
+  const emailLogsMethod = $("#email-logs-method");
+  const btnClearEmailLogs = $("#btn-clear-email-logs-filter");
+  if (emailLogsSearch) {
+    let emailLogTimer = null;
+    emailLogsSearch.oninput = () => {
+      clearTimeout(emailLogTimer);
+      emailLogTimer = setTimeout(() => renderEmailLogs(), 200);
+    };
+  }
+  if (emailLogsUserEmail) emailLogsUserEmail.onchange = () => renderEmailLogs();
+  if (emailLogsStatus) emailLogsStatus.onchange = () => renderEmailLogs();
+  if (emailLogsMethod) emailLogsMethod.onchange = () => renderEmailLogs();
+  if (btnClearEmailLogs) {
+    btnClearEmailLogs.onclick = () => {
+      if (emailLogsSearch) emailLogsSearch.value = "";
+      if (emailLogsUserEmail) emailLogsUserEmail.value = "";
+      if (emailLogsStatus) emailLogsStatus.value = "";
+      if (emailLogsMethod) emailLogsMethod.value = "";
+      renderEmailLogs();
+    };
+  }
   const btnRefreshLogs = $("#btn-refresh-admin-logs");
   if (btnRefreshLogs) btnRefreshLogs.onclick = () => renderAdminLogs();
   const logsLevel = $("#admin-logs-level");

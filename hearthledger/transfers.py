@@ -253,7 +253,9 @@ def reconcile_card_payments(
         card_rows = conn.execute(
             """
             SELECT t.id, t.account_id, t.owner_user_id, t.txn_date, t.amount, t.currency,
-                   t.direction, t.category_type, t.merchant, t.description, a.name AS acct_name, a.owner_type
+                   t.direction, t.category_type, t.merchant, t.description,
+                   t.available_balance, t.balance_delta,
+                   a.name AS acct_name, a.owner_type
             FROM transactions t
             JOIN accounts a ON a.id = t.account_id
             WHERE a.account_type = 'credit_card'
@@ -305,6 +307,20 @@ def reconcile_card_payments(
 
         used_cards.add(int(best_c["id"]))
         with db.write() as conn:
+            from .imap_sync import _reconcile_txn_balance_change
+
+            card_delta = _reconcile_txn_balance_change(
+                conn,
+                int(best_c["account_id"]),
+                old_balance_delta=best_c["balance_delta"],
+                available_balance=best_c["available_balance"],
+                new_direction="credit",
+                new_category_type="self_transfer",
+                new_amount=float(best_c["amount"]),
+                new_transfer_kind="card_payment",
+                txn_date=str(best_c["txn_date"] or ""),
+                allow_initial_apply=False,
+            )
             conn.execute(
                 "UPDATE transactions SET category_type = 'bill_payment', category = 'Bill Payment', "
                 "transfer_pair_id = ?, transfer_kind = 'card_payment', updated_at = ? WHERE id = ?",
@@ -313,8 +329,8 @@ def reconcile_card_payments(
             conn.execute(
                 "UPDATE transactions SET direction = 'credit', category_type = 'self_transfer', "
                 "category = 'Card Payment Received', transfer_pair_id = ?, transfer_kind = 'card_payment', "
-                "updated_at = ? WHERE id = ?",
-                (int(b["id"]), now, int(best_c["id"])),
+                "balance_delta = ?, updated_at = ? WHERE id = ?",
+                (int(b["id"]), card_delta, now, int(best_c["id"])),
             )
         pairs.append(
             {

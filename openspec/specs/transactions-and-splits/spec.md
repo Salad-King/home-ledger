@@ -48,7 +48,7 @@ The system SHALL calculate each partner's personal-covered Home Expenses plus jo
 - **THEN** matching visible transactions are returned
 
 ### Requirement: Date Dividers and Local Transaction Times
-The Transactions view SHALL group entries under date dividers showing the day label (`Today`, `Yesterday`, or formatted date), transaction count, and daily genuine expense total, sorted newest date and newest time first. `GET /api/transactions` SHALL derive missing `txn_time` values from `email_logs.received_at` converted to the configured local timezone (`TZ`, defaulting to `Asia/Kolkata`), and the UI SHALL display each row's 12-hour local time.
+The Transactions view SHALL group entries under collapsible date dividers (`<details>`) showing the day label (`Today`, `Yesterday`, or formatted date), transaction count, and daily genuine expense total, sorted newest date and newest time first. Only today's group SHALL be expanded by default (previous days collapsed unless expanded by the user, or while searching / filtering `Needs Review`). `GET /api/transactions` SHALL derive missing `txn_time` values from `email_logs.received_at` converted to the configured local timezone (`TZ`, defaulting to `Asia/Kolkata`), and the UI SHALL display each row's 12-hour local time.
 
 #### Scenario: Email timestamp converted from foreign offset to local time
 - **GIVEN** a transaction has empty `txn_time` and `email_logs.received_at = "2026-12-30T22:02:49+08:00"` with `TZ=Asia/Kolkata`
@@ -70,3 +70,11 @@ The system SHALL allow owners (or either user on joint rows) to delete a transac
 - **GIVEN** User 1 owns a private transaction
 - **WHEN** User 2 sends `DELETE /api/transactions/{id}`
 - **THEN** the server responds with HTTP `404` and leaves the transaction intact
+
+### Requirement: Balance After Transaction Display
+For any account maintaining `current_balance` (`NOT NULL`), `GET /api/transactions` SHALL compute `balance_after` (and `balance_after_source`: `"email"` when anchored by `transactions.available_balance`, else `"computed"`) by walking backward chronologically over that account's full transaction history so filters/searches keep balances accurate. Accounts with `current_balance IS NULL` SHALL return `balance_after: null`. The UI SHALL display `Bal <amount>` (or `Avail <amount>` for credit cards) right beneath the transaction amount.
+
+#### Scenario: Bank balance anchored by email snapshot stays accurate under search
+- **GIVEN** a bank account has `current_balance: 8258.00` with Txn 1 (debit `100.00`), Txn 2 (debit `418.00`, `available_balance: 7258.00`), and Txn 3 (credit `1000.00`)
+- **WHEN** the user requests `GET /api/transactions?q=Txn1`
+- **THEN** Txn 1 reports `balance_after: 7676.00` (`"computed"`), while an unmaintained account returns `balance_after: null`

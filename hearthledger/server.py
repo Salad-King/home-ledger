@@ -14,7 +14,7 @@ from urllib.parse import parse_qs, urlparse
 
 from .analytics import get_dashboard_breakdown, get_dashboard_summary
 from .auth import create_session_token, hash_password, verify_password, verify_session_token
-from .billing import format_money, match_all_pending_bills, match_transaction_to_bills, run_daily_bill_reminders
+from .billing import evaluate_autopay_bill, format_money, match_all_pending_bills, match_transaction_to_bills, run_daily_bill_reminders
 from .bookkeeping import (
     PRESET_TAGS,
     apply_merchant_rules_to_txn,
@@ -43,6 +43,11 @@ from .db import Database, utc_now
 from .demo import seed_demo_data
 from .examples import delete_example, list_examples, upsert_example
 from .imap_sync import (
+    _advance_balance_updated_at,
+    _compute_balance_delta,
+    _date_or_ts_to_utc_iso,
+    _reconcile_txn_balance_change,
+    _revert_txn_balance_delta,
     apply_admin_review_to_email_log,
     preview_mailbox_emails,
     process_email_message,
@@ -398,6 +403,7 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                 sql = f"""
                     SELECT t.*, a.name AS account_name, a.identifier AS account_identifier,
                            a.owner_type AS account_owner_type,
+                           a.current_balance AS account_current_balance,
                            a.account_type, u.display_name AS owner_name,
                            e.received_at AS email_received_at,
                            e.id AS email_log_id,
@@ -436,6 +442,52 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                 anomaly_map = detect_anomalies_for_user(ctx.db, user["id"], month=month)
                 from datetime import datetime as _dt
                 local_tz = get_local_tz()
+                # Compute balance-after-transaction for accounts that maintain a balance/available limit
+                bal_accts: dict[int, float] = {}
+                for r in rows:
+                    if r["account_current_balance"] is not None:
+                        bal_accts[int(r["account_id"])] = float(r["account_current_balance"])
+                bal_map: dict[int, tuple[float, str]] = {}
+                if bal_accts:
+                    ph = ",".join("?" for _ in bal_accts)
+                    with ctx.db.read() as conn:
+                        hist_rows = conn.execute(
+                            f"""
+                            SELECT t.id, t.account_id, t.direction, t.category_type, t.transfer_kind,
+                                   t.amount, t.available_balance, t.balance_delta, a.account_type
+                            FROM transactions t
+                            JOIN accounts a ON a.id = t.account_id
+                            WHERE t.account_id IN ({ph})
+                            ORDER BY t.txn_date DESC, COALESCE(NULLIF(t.txn_ts, ''), '') DESC,
+                                     COALESCE(NULLIF(t.txn_time, ''), '') DESC, t.id DESC
+                            """,
+                            list(bal_accts.keys()),
+                        ).fetchall()
+                    by_acct: dict[int, list[Any]] = {}
+                    for hr in hist_rows:
+                        by_acct.setdefault(int(hr["account_id"]), []).append(hr)
+                    for aid, cur_bal in bal_accts.items():
+                        running = float(cur_bal)
+                        for tr in by_acct.get(aid, []):
+                            if tr["available_balance"] is not None:
+                                bal_after = round(float(tr["available_balance"]), 2)
+                                bal_src = "email"
+                                running = bal_after
+                            else:
+                                bal_after = round(running, 2)
+                                bal_src = "computed"
+                            bal_map[int(tr["id"])] = (bal_after, bal_src)
+                            delta = tr["balance_delta"]
+                            if delta is None:
+                                delta = _compute_balance_delta(
+                                    tr["account_type"],
+                                    tr["direction"],
+                                    tr["category_type"],
+                                    tr["amount"],
+                                    tr["transfer_kind"] or "",
+                                )
+                            running = round(running - float(delta or 0.0), 2)
+
                 for r in rows:
                     d = dict(r)
                     if not (d.get("txn_time") or "").strip() and d.get("email_received_at"):
@@ -447,6 +499,9 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                     d["stories"] = story_links.get(int(d["id"]), [])
                     d["split"] = split_map.get(int(d["id"]))
                     d["anomalies"] = anomaly_map.get(int(d["id"]), [])
+                    bal_entry = bal_map.get(int(d["id"]))
+                    d["balance_after"] = bal_entry[0] if bal_entry else None
+                    d["balance_after_source"] = bal_entry[1] if bal_entry else ""
                     # Strict privacy: never expose partner's Timeline location even on shared/joint txns
                     if d.get("location_visit_user_id") is not None and int(d["location_visit_user_id"]) != int(user["id"]):
                         d["location_lat"] = None
@@ -635,8 +690,65 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                 self._send_json(200, {"stories": out_stories})
                 return
 
+            if path == "/api/card-aliases":
+                uid = user["id"]
+                now = utc_now()
+                # Also backfill unseen 4-digit identifiers already present in visible bills / email_logs
+                with ctx.db.read() as conn:
+                    known_idents = {
+                        (r["identifier"] or "").strip().lower()
+                        for r in conn.execute(
+                            "SELECT identifier FROM accounts WHERE is_active = 1 AND identifier != '' "
+                            "AND (owner_type = 'joint' OR owner_user_id = ?)",
+                            (uid,),
+                        ).fetchall()
+                    }
+                    bill_candidates = conn.execute(
+                        "SELECT account_identifier, biller_name, is_shared, assigned_to_user_id, created_at "
+                        "FROM bills WHERE account_identifier != '' AND (is_shared = 1 OR assigned_to_user_id = ?)",
+                        (uid,),
+                    ).fetchall()
+                with ctx.db.write() as conn:
+                    for bc in bill_candidates:
+                        raw_id = (bc["account_identifier"] or "").strip()
+                        if len(raw_id) < 4 or not raw_id[-4:].isdigit():
+                            continue
+                        id4 = raw_id[-4:]
+                        if id4.lower() in known_idents:
+                            continue
+                        is_sh = 1 if bc["is_shared"] else 0
+                        eff_u = None if is_sh else uid
+                        akey = f"{id4}|{eff_u or 0}|{is_sh}"
+                        ts = bc["created_at"] or now
+                        conn.execute(
+                            "INSERT OR IGNORE INTO card_aliases("
+                            "alias_key, identifier, account_id, institution, sample_merchant, sample_subject, "
+                            "owner_user_id, is_shared, first_seen_at, last_seen_at"
+                            ") VALUES (?, ?, NULL, '', ?, '', ?, ?, ?, ?)",
+                            (akey, id4, (bc["biller_name"] or "")[:80], eff_u, is_sh, ts, ts),
+                        )
+                with ctx.db.read() as conn:
+                    rows = conn.execute(
+                        """
+                        SELECT ca.*, a.name AS account_name, a.identifier AS account_identifier, a.account_type AS account_type
+                        FROM card_aliases ca
+                        LEFT JOIN accounts a ON a.id = ca.account_id
+                        WHERE ca.is_shared = 1 OR ca.owner_user_id = ?
+                        ORDER BY CASE WHEN ca.account_id IS NULL THEN 0 ELSE 1 END, ca.last_seen_at DESC
+                        """,
+                        (uid,),
+                    ).fetchall()
+                aliases = []
+                for r in rows:
+                    d = dict(r)
+                    d["is_shared"] = bool(d["is_shared"])
+                    aliases.append(d)
+                self._send_json(200, {"card_aliases": aliases})
+                return
+
             if path == "/api/bills":
                 status_filter = qs.get("status", "active")  # active | all | paid | silenced
+                include_autopay = qs.get("include_autopay", "").lower() in ("1", "true", "yes")
                 where = ["(b.is_shared = 1 OR b.assigned_to_user_id = ?)"]
                 params = [user["id"]]
                 if status_filter == "active":
@@ -646,7 +758,8 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                 with ctx.db.read() as conn:
                     rows = conn.execute(
                         f"""
-                        SELECT b.*, u.display_name AS assigned_name, a.name AS account_name
+                        SELECT b.*, u.display_name AS assigned_name, a.name AS account_name,
+                               a.current_balance AS account_balance
                         FROM bills b
                         LEFT JOIN users u ON u.id = b.assigned_to_user_id
                         LEFT JOIN accounts a ON a.id = b.account_id
@@ -657,6 +770,7 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                     ).fetchall()
                 today = date.today()
                 out = []
+                hidden_autopay_count = 0
                 for r in rows:
                     d = dict(r)
                     d["is_shared"] = bool(d["is_shared"])
@@ -667,8 +781,16 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                         d["days_until_due"] = None
                     sil = (d.get("silenced_until") or "").strip()
                     d["is_silenced"] = sil == "forever" or (bool(sil) and sil >= today.isoformat())
+                    ap = evaluate_autopay_bill(d, d.get("account_balance"), today=today)
+                    d["is_autopay"] = ap["is_autopay"]
+                    d["autopay_state"] = ap["state"]
+                    d["autopay_reason"] = ap["reason"]
+                    d["autopay_visible"] = ap["actionable"]
+                    if status_filter == "active" and not include_autopay and ap["is_autopay"] and not ap["actionable"]:
+                        hidden_autopay_count += 1
+                        continue
                     out.append(d)
-                self._send_json(200, {"bills": out})
+                self._send_json(200, {"bills": out, "hidden_autopay_count": hidden_autopay_count})
                 return
 
             if path == "/api/alerts":
@@ -739,20 +861,86 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
             if path == "/api/email-logs":
                 if not self._require_admin(user):
                     return
+                q_raw = (qs.get("q") or "").strip()
+                status_filter = (qs.get("status") or "").strip()
+                method_filter = (qs.get("parse_method") or "").strip()
+                user_email_filter = (qs.get("user_email") or "").strip().lower()
+                raw_mb_id = (qs.get("mailbox_id") or "").strip()
+                try:
+                    limit = max(1, min(200, int(qs.get("limit") or 80)))
+                except ValueError:
+                    limit = 80
+                where_parts: list[str] = []
+                params: list[Any] = []
+                if status_filter:
+                    where_parts.append("e.status = ?")
+                    params.append(status_filter)
+                if method_filter:
+                    where_parts.append("e.parse_method = ?")
+                    params.append(method_filter)
+                if user_email_filter:
+                    where_parts.append(
+                        "(LOWER(COALESCE(m.imap_user, '')) = ? OR LOWER(COALESCE(u.email, '')) = ?)"
+                    )
+                    params.extend([user_email_filter, user_email_filter])
+                if raw_mb_id:
+                    try:
+                        where_parts.append("e.mailbox_id = ?")
+                        params.append(int(raw_mb_id))
+                    except ValueError:
+                        pass
+                for term in [t for t in q_raw.split() if t][:8]:
+                    esc_term = term.lower().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+                    pat = f"%{esc_term}%"
+                    where_parts.append(
+                        "("
+                        "LOWER(COALESCE(e.subject, '')) LIKE ? ESCAPE '\\' OR "
+                        "LOWER(COALESCE(e.sender, '')) LIKE ? ESCAPE '\\' OR "
+                        "LOWER(COALESCE(e.body_preview, '')) LIKE ? ESCAPE '\\' OR "
+                        "LOWER(COALESCE(e.raw_body, '')) LIKE ? ESCAPE '\\' OR "
+                        "LOWER(COALESCE(e.status, '')) LIKE ? ESCAPE '\\' OR "
+                        "LOWER(COALESCE(e.parse_method, '')) LIKE ? ESCAPE '\\' OR "
+                        "LOWER(COALESCE(e.parsed_json, '')) LIKE ? ESCAPE '\\' OR "
+                        "LOWER(COALESCE(e.detail, '')) LIKE ? ESCAPE '\\' OR "
+                        "LOWER(COALESCE(m.label, '')) LIKE ? ESCAPE '\\' OR "
+                        "LOWER(COALESCE(m.imap_user, '')) LIKE ? ESCAPE '\\' OR "
+                        "LOWER(COALESCE(u.email, '')) LIKE ? ESCAPE '\\' OR "
+                        "LOWER(COALESCE(u.display_name, '')) LIKE ? ESCAPE '\\'"
+                        ")"
+                    )
+                    params.extend([pat] * 12)
+                where_sql = f"WHERE {' AND '.join(where_parts)}" if where_parts else ""
                 with ctx.db.read() as conn:
                     rows = conn.execute(
-                        """
-                        SELECT e.id, e.mailbox_id, m.label AS mailbox_label, e.sender, e.subject, e.body_preview, e.received_at,
+                        f"""
+                        SELECT e.id, e.mailbox_id, m.label AS mailbox_label, m.imap_user AS mailbox_user,
+                               u.display_name AS owner_name, u.email AS owner_email,
+                               e.sender, e.subject, e.body_preview, e.received_at,
                                e.status, e.parse_method, e.matched_rule_id, e.parsed_json,
                                e.llm_model, e.llm_tokens,
                                e.example_matched_id, e.linked_txn_id, e.linked_bill_id,
                                e.detail, e.created_at
                         FROM email_logs e
                         LEFT JOIN mailboxes m ON m.id = e.mailbox_id
+                        LEFT JOIN users u ON u.id = m.owner_user_id
+                        {where_sql}
                         ORDER BY e.id DESC
-                        LIMIT 80
-                        """
+                        LIMIT ?
+                        """,
+                        (*params, limit),
                     ).fetchall()
+                    total_matched = int(
+                        conn.execute(
+                            f"""
+                            SELECT COUNT(*) AS cnt
+                            FROM email_logs e
+                            LEFT JOIN mailboxes m ON m.id = e.mailbox_id
+                            LEFT JOIN users u ON u.id = m.owner_user_id
+                            {where_sql}
+                            """,
+                            tuple(params),
+                        ).fetchone()["cnt"]
+                    )
                     stats = conn.execute(
                         """
                         SELECT
@@ -763,7 +951,14 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                         FROM email_logs
                         """
                     ).fetchone()
-                self._send_json(200, {"logs": [dict(r) for r in rows], "stats": dict(stats)})
+                self._send_json(
+                    200,
+                    {
+                        "logs": [dict(r) for r in rows],
+                        "stats": dict(stats),
+                        "total_matched": total_matched,
+                    },
+                )
                 return
 
             self._send_error(404, "Not found")
@@ -1042,10 +1237,19 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                     )
                     # Add payment back to credit card available limit if tracked
                     if acct["account_type"] == "credit_card" and acct["current_balance"] is not None:
-                        new_bal = round(float(acct["current_balance"]) + amount, 2)
+                        delta = _compute_balance_delta(acct["account_type"], "debit", "bill_payment", amount)
+                        new_bal = round(float(acct["current_balance"]) + delta, 2)
+                        new_ts = _advance_balance_updated_at(
+                            acct["balance_updated_at"],
+                            _date_or_ts_to_utc_iso(paid_date),
+                        )
                         conn.execute(
                             "UPDATE accounts SET current_balance = ?, balance_updated_at = ? WHERE id = ?",
-                            (new_bal, now, aid),
+                            (new_bal, new_ts, aid),
+                        )
+                        conn.execute(
+                            "UPDATE transactions SET balance_delta = ? WHERE id = ?",
+                            (delta, tid),
                         )
                 self._send_json(201, {"ok": True, "account_id": aid, "transaction_id": tid, "paid_date": paid_date, "amount": amount})
                 return
@@ -1126,14 +1330,14 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                         ),
                     ).lastrowid
                     if acct["current_balance"] is not None:
-                        from .imap_sync import _compute_balance_delta
-
                         delta = _compute_balance_delta(acct["account_type"], direction, cat_type, amount)
                         if abs(delta) > 0.001:
                             new_bal = round(float(acct["current_balance"]) + delta, 2)
+                            cand_ts = _date_or_ts_to_utc_iso(txn_date, txn_time, txn_ts)
+                            new_ts = _advance_balance_updated_at(acct["balance_updated_at"], cand_ts)
                             conn.execute(
                                 "UPDATE accounts SET current_balance = ?, balance_updated_at = ? WHERE id = ?",
-                                (new_bal, now, account_id),
+                                (new_bal, new_ts, account_id),
                             )
                             conn.execute(
                                 "UPDATE transactions SET balance_delta = ? WHERE id = ?",
@@ -1300,6 +1504,10 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
 
             if path == "/api/budgets":
                 try:
+                    raw_cats = body.get("categories")
+                    cat_list = [str(x) for x in raw_cats] if isinstance(raw_cats, list) else None
+                    raw_bid = body.get("id")
+                    bid = int(raw_bid) if raw_bid not in (None, "") else None
                     res = upsert_budget(
                         ctx.db,
                         user["id"],
@@ -1307,9 +1515,13 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                         category=str(body.get("category") or ""),
                         monthly_limit=float(body.get("monthly_limit") or 0),
                         currency=str(body.get("currency") or ctx.settings.default_currency),
+                        categories=cat_list,
+                        budget_id=bid,
                     )
                     budget_alerts = check_budget_alerts(ctx.db, ctx.settings)
                     self._send_json(201, {"ok": True, "budget": res, "budget_alerts_sent": len(budget_alerts)})
+                except LookupError as exc:
+                    self._send_error(404, str(exc))
                 except (TypeError, ValueError) as exc:
                     self._send_error(400, str(exc))
                 return
@@ -1467,7 +1679,8 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                         pair_row = None
                         if row["transfer_pair_id"]:
                             pair_row = conn.execute(
-                                "SELECT id, owner_user_id, direction FROM transactions WHERE id = ?",
+                                "SELECT id, account_id, owner_user_id, direction, amount, available_balance, balance_delta "
+                                "FROM transactions WHERE id = ?",
                                 (int(row["transfer_pair_id"]),),
                             ).fetchone()
                         if not to_uid and pair_row and pair_row["owner_user_id"] and pair_row["owner_user_id"] != row["owner_user_id"]:
@@ -1479,17 +1692,42 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                             ).fetchone()
                             to_uid = int(other_u["id"]) if other_u else None
                         to_uid_val = int(to_uid) if str(to_uid or "").isdigit() else None
+                        new_delta = _reconcile_txn_balance_change(
+                            conn,
+                            int(row["account_id"]),
+                            old_balance_delta=row["balance_delta"],
+                            available_balance=row["available_balance"],
+                            new_direction=new_dir,
+                            new_category_type="settlement",
+                            new_amount=float(row["amount"]),
+                            new_transfer_kind="settlement",
+                            txn_ts=str(row["txn_ts"] or ""),
+                            txn_date=str(row["txn_date"] or ""),
+                            txn_time=str(row["txn_time"] or ""),
+                            allow_initial_apply=(new_dir != str(row["direction"] or "") or "settlement" != str(row["category_type"] or "")),
+                        )
                         conn.execute(
                             "UPDATE transactions SET direction = ?, category_type = 'settlement', category = ?, "
-                            "transfer_kind = 'settlement', settlement_to_user_id = ?, is_shared = 0, updated_at = ? WHERE id = ?",
-                            (new_dir, new_cat, to_uid_val, now, tid),
+                            "transfer_kind = 'settlement', settlement_to_user_id = ?, is_shared = 0, balance_delta = ?, updated_at = ? WHERE id = ?",
+                            (new_dir, new_cat, to_uid_val, new_delta, now, tid),
                         )
                         # Sync paired leg as settlement too (privacy-safe: only updates category_type/settlement_to_user_id)
                         if pair_row:
+                            pair_delta = _reconcile_txn_balance_change(
+                                conn,
+                                int(pair_row["account_id"]),
+                                old_balance_delta=pair_row["balance_delta"],
+                                available_balance=pair_row["available_balance"],
+                                new_direction=str(pair_row["direction"] or "debit"),
+                                new_category_type="settlement",
+                                new_amount=float(pair_row["amount"]),
+                                new_transfer_kind="settlement",
+                                allow_initial_apply=False,
+                            )
                             conn.execute(
                                 "UPDATE transactions SET category_type = 'settlement', category = 'Settlement', "
-                                "transfer_kind = 'settlement', settlement_to_user_id = ?, updated_at = ? WHERE id = ?",
-                                (to_uid_val, now, int(pair_row["id"])),
+                                "transfer_kind = 'settlement', settlement_to_user_id = ?, balance_delta = ?, updated_at = ? WHERE id = ?",
+                                (to_uid_val, pair_delta, now, int(pair_row["id"])),
                             )
                         self._send_json(
                             200,
@@ -1504,25 +1742,71 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                         )
                         return
                     if new_type == "borrowed":
+                        new_delta = _reconcile_txn_balance_change(
+                            conn,
+                            int(row["account_id"]),
+                            old_balance_delta=row["balance_delta"],
+                            available_balance=row["available_balance"],
+                            new_direction=new_dir,
+                            new_category_type="borrowed",
+                            new_amount=float(row["amount"]),
+                            new_transfer_kind="borrowed",
+                            txn_ts=str(row["txn_ts"] or ""),
+                            txn_date=str(row["txn_date"] or ""),
+                            txn_time=str(row["txn_time"] or ""),
+                            allow_initial_apply=(new_dir != str(row["direction"] or "") or "borrowed" != str(row["category_type"] or "")),
+                        )
                         conn.execute(
                             "UPDATE transactions SET direction = ?, category_type = 'borrowed', category = ?, "
-                            "transfer_kind = 'borrowed', is_shared = 0, settlement_to_user_id = NULL, updated_at = ? WHERE id = ?",
-                            (new_dir, new_cat, now, tid),
+                            "transfer_kind = 'borrowed', is_shared = 0, settlement_to_user_id = NULL, balance_delta = ?, updated_at = ? WHERE id = ?",
+                            (new_dir, new_cat, new_delta, now, tid),
                         )
                         if row["transfer_pair_id"]:
-                            conn.execute(
-                                "UPDATE transactions SET category_type = 'borrowed', category = 'Borrowed', "
-                                "transfer_kind = 'borrowed', settlement_to_user_id = NULL, updated_at = ? WHERE id = ?",
-                                (now, int(row["transfer_pair_id"])),
-                            )
+                            pair_b = conn.execute(
+                                "SELECT id, account_id, direction, amount, available_balance, balance_delta "
+                                "FROM transactions WHERE id = ?",
+                                (int(row["transfer_pair_id"]),),
+                            ).fetchone()
+                            if pair_b:
+                                pair_delta = _reconcile_txn_balance_change(
+                                    conn,
+                                    int(pair_b["account_id"]),
+                                    old_balance_delta=pair_b["balance_delta"],
+                                    available_balance=pair_b["available_balance"],
+                                    new_direction=str(pair_b["direction"] or "debit"),
+                                    new_category_type="borrowed",
+                                    new_amount=float(pair_b["amount"]),
+                                    new_transfer_kind="borrowed",
+                                    allow_initial_apply=False,
+                                )
+                                conn.execute(
+                                    "UPDATE transactions SET category_type = 'borrowed', category = 'Borrowed', "
+                                    "transfer_kind = 'borrowed', settlement_to_user_id = NULL, balance_delta = ?, updated_at = ? WHERE id = ?",
+                                    (pair_delta, now, int(pair_b["id"])),
+                                )
                         self._send_json(200, {"ok": True, "id": tid, "direction": new_dir, "category_type": "borrowed", "category": new_cat})
                         return
+                    new_tkind = str(row["transfer_kind"] or "") if new_type == "self_transfer" else ""
+                    new_delta = _reconcile_txn_balance_change(
+                        conn,
+                        int(row["account_id"]),
+                        old_balance_delta=row["balance_delta"],
+                        available_balance=row["available_balance"],
+                        new_direction=new_dir,
+                        new_category_type=new_type,
+                        new_amount=float(row["amount"]),
+                        new_transfer_kind=new_tkind,
+                        txn_ts=str(row["txn_ts"] or ""),
+                        txn_date=str(row["txn_date"] or ""),
+                        txn_time=str(row["txn_time"] or ""),
+                        allow_initial_apply=(new_dir != str(row["direction"] or "") or new_type != str(row["category_type"] or "")),
+                    )
                     conn.execute(
                         "UPDATE transactions SET direction = ?, category_type = ?, category = ?, "
                         "transfer_pair_id = CASE WHEN ? = 'self_transfer' THEN transfer_pair_id ELSE NULL END, "
                         "transfer_kind = CASE WHEN ? = 'self_transfer' THEN transfer_kind ELSE '' END, "
-                        "settlement_to_user_id = NULL, updated_at = ? WHERE id = ?",
-                        (new_dir, new_type, new_cat, new_type, new_type, now, tid),
+                        "settlement_to_user_id = NULL, balance_delta = ?, updated_at = ? WHERE id = ?",
+                        (new_dir, new_type, new_cat, new_type, new_type, new_delta, now, tid),
                     )
                 self._send_json(200, {"ok": True, "id": tid, "direction": new_dir, "category_type": new_type, "category": new_cat})
                 return
@@ -1667,13 +1951,17 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                         if not acct or (acct["owner_type"] == "personal" and acct["owner_user_id"] != user["id"]):
                             acct_id = None
                 now = utc_now()
+                autopay_date = str(body.get("autopay_date") or "").strip()[:10]
+                if autopay_date and not re.match(r"^\d{4}-\d{2}-\d{2}$", autopay_date):
+                    self._send_error(400, "autopay_date must be YYYY-MM-DD")
+                    return
                 dhash = compute_bill_dedup_hash(biller, str(body.get("account_identifier") or ""), due_date, total_due)
                 with ctx.db.write() as conn:
                     bid = conn.execute(
                         "INSERT INTO bills(account_id, biller_name, bill_type, account_identifier, statement_key, "
-                        "total_amount_due, minimum_amount_due, paid_amount, currency, due_date, assigned_to_user_id, "
+                        "total_amount_due, minimum_amount_due, paid_amount, currency, due_date, autopay_date, assigned_to_user_id, "
                         "is_shared, status, source, parse_method, dedup_hash, notes, created_at, updated_at) "
-                        "VALUES (?, ?, ?, ?, ?, ?, ?, 0.0, ?, ?, ?, ?, 'pending', 'manual', 'manual', ?, ?, ?, ?)",
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, 0.0, ?, ?, ?, ?, ?, 'pending', 'manual', 'manual', ?, ?, ?, ?)",
                         (
                             acct_id,
                             biller,
@@ -1684,6 +1972,7 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                             min_due_val,
                             str(body.get("currency") or ctx.settings.default_currency).upper(),
                             due_date,
+                            autopay_date,
                             assigned_id,
                             is_shared,
                             dhash,
@@ -1701,7 +1990,36 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                 self._send_json(200, {"ok": True, "matched": matched})
                 return
 
-            m_bill_action = re.fullmatch(r"/api/bills/(\d+)/(silence|unsilence|mark-paid|assign)", path)
+            m_alias = re.fullmatch(r"/api/card-aliases/(\d+)/link", path)
+            if m_alias:
+                aid = int(m_alias.group(1))
+                with ctx.db.read() as conn:
+                    alias = conn.execute("SELECT * FROM card_aliases WHERE id = ?", (aid,)).fetchone()
+                if not alias or (not alias["is_shared"] and alias["owner_user_id"] != user["id"]):
+                    self._send_error(404, "Card alias not found")
+                    return
+                raw_acct_id = body.get("account_id")
+                target_acct_id = int(raw_acct_id) if raw_acct_id not in (None, "", 0, "0") else None
+                if target_acct_id is not None:
+                    with ctx.db.read() as conn:
+                        acct = conn.execute("SELECT * FROM accounts WHERE id = ? AND is_active = 1", (target_acct_id,)).fetchone()
+                    if not acct or (acct["owner_type"] == "personal" and acct["owner_user_id"] != user["id"]):
+                        self._send_error(404, "Account not found")
+                        return
+                with ctx.db.write() as conn:
+                    conn.execute("UPDATE card_aliases SET account_id = ? WHERE id = ?", (target_acct_id, aid))
+                    reassigned_bills = 0
+                    if target_acct_id is not None and body.get("reassign_existing", True):
+                        cur = conn.execute(
+                            "UPDATE bills SET account_id = ?, updated_at = ? "
+                            "WHERE LOWER(account_identifier) = ? AND (is_shared = 1 OR assigned_to_user_id = ?)",
+                            (target_acct_id, utc_now(), str(alias["identifier"]).lower(), user["id"]),
+                        )
+                        reassigned_bills = int(cur.rowcount or 0)
+                self._send_json(200, {"ok": True, "id": aid, "account_id": target_acct_id, "reassigned_bills": reassigned_bills})
+                return
+
+            m_bill_action = re.fullmatch(r"/api/bills/(\d+)/(silence|unsilence|mark-paid|assign|autopay)", path)
             if m_bill_action:
                 bid = int(m_bill_action.group(1))
                 action = m_bill_action.group(2)
@@ -1762,6 +2080,19 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                             (round(new_paid, 2), status, now if status == "paid" else None, now, bid),
                         )
                     self._send_json(200, {"ok": True, "id": bid, "status": status, "paid_amount": round(new_paid, 2)})
+                    return
+
+                if action == "autopay":
+                    ap_date = str(body.get("autopay_date") or "").strip()[:10]
+                    if ap_date and not re.match(r"^\d{4}-\d{2}-\d{2}$", ap_date):
+                        self._send_error(400, "autopay_date must be YYYY-MM-DD or empty")
+                        return
+                    with ctx.db.write() as conn:
+                        conn.execute(
+                            "UPDATE bills SET autopay_date = ?, last_alerted_date = NULL, updated_at = ? WHERE id = ?",
+                            (ap_date, now, bid),
+                        )
+                    self._send_json(200, {"ok": True, "id": bid, "autopay_date": ap_date})
                     return
 
                 if action == "assign":
@@ -2041,8 +2372,11 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                         bal_updated_at = None
                     else:
                         try:
-                            cur_bal = round(float(raw_bal), 2)
-                            bal_updated_at = utc_now()
+                            parsed_bal = round(float(raw_bal), 2)
+                            old_bal = existing["current_balance"]
+                            if old_bal is None or abs(parsed_bal - float(old_bal)) > 0.001:
+                                bal_updated_at = utc_now()
+                            cur_bal = parsed_bal
                         except (TypeError, ValueError):
                             self._send_error(400, "Invalid current_balance")
                             return
@@ -2182,11 +2516,39 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                         to_uid_val = int(other_u["id"]) if other_u else None
                 else:
                     to_uid_val = None
+                financial_changed = (
+                    abs(new_amt - float(existing["amount"] or 0.0)) > 0.001
+                    or new_dir != str(existing["direction"] or "")
+                    or new_type != str(existing["category_type"] or "")
+                )
+                new_tkind = (
+                    "settlement"
+                    if new_type == "settlement"
+                    else (
+                        "borrowed"
+                        if new_type == "borrowed"
+                        else (str(existing["transfer_kind"] or "") if new_type == "self_transfer" else "")
+                    )
+                )
                 now = utc_now()
                 with ctx.db.write() as conn:
+                    new_delta = _reconcile_txn_balance_change(
+                        conn,
+                        int(existing["account_id"]),
+                        old_balance_delta=existing["balance_delta"],
+                        available_balance=existing["available_balance"],
+                        new_direction=new_dir,
+                        new_category_type=new_type,
+                        new_amount=new_amt,
+                        new_transfer_kind=new_tkind,
+                        txn_ts=new_ts,
+                        txn_date=new_date,
+                        txn_time=new_time,
+                        allow_initial_apply=financial_changed,
+                    )
                     conn.execute(
                         "UPDATE transactions SET txn_date = ?, txn_time = ?, txn_ts = ?, amount = ?, direction = ?, category_type = ?, "
-                        "category = ?, merchant = ?, description = ?, notes = ?, tags = ?, "
+                        "category = ?, merchant = ?, description = ?, notes = ?, tags = ?, balance_delta = ?, "
                         "transfer_pair_id = CASE WHEN ? IN ('self_transfer', 'settlement', 'borrowed') THEN transfer_pair_id ELSE NULL END, "
                         "transfer_kind = CASE WHEN ? = 'settlement' THEN 'settlement' WHEN ? = 'borrowed' THEN 'borrowed' "
                         "WHEN ? = 'self_transfer' THEN transfer_kind ELSE '' END, "
@@ -2194,7 +2556,7 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                         "is_shared = CASE WHEN ? IN ('settlement', 'borrowed') THEN 0 ELSE is_shared END, "
                         "updated_at = ? WHERE id = ?",
                         (
-                            new_date, new_time, new_ts, new_amt, new_dir, new_type, new_cat[:40], new_merchant, new_desc, new_notes, new_tags,
+                            new_date, new_time, new_ts, new_amt, new_dir, new_type, new_cat[:40], new_merchant, new_desc, new_notes, new_tags, new_delta,
                             new_type, new_type, new_type, new_type, to_uid_val, new_type, now, tid,
                         ),
                     )
@@ -2381,13 +2743,20 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                 tid = int(m_txn.group(1))
                 with ctx.db.read() as conn:
                     row = conn.execute(
-                        "SELECT t.id, t.owner_user_id, a.owner_type FROM transactions t JOIN accounts a ON a.id = t.account_id WHERE t.id = ?",
+                        "SELECT t.id, t.account_id, t.owner_user_id, t.available_balance, t.balance_delta, a.owner_type "
+                        "FROM transactions t JOIN accounts a ON a.id = t.account_id WHERE t.id = ?",
                         (tid,),
                     ).fetchone()
                 if not row or (row["owner_type"] == "personal" and row["owner_user_id"] != user["id"]):
                     self._send_error(404, "Transaction not found")
                     return
                 with ctx.db.write() as conn:
+                    _revert_txn_balance_delta(
+                        conn,
+                        int(row["account_id"]),
+                        row["balance_delta"],
+                        row["available_balance"],
+                    )
                     conn.execute("UPDATE transactions SET transfer_pair_id = NULL WHERE transfer_pair_id = ?", (tid,))
                     conn.execute("UPDATE email_logs SET linked_txn_id = NULL WHERE linked_txn_id = ?", (tid,))
                     conn.execute("DELETE FROM transactions WHERE id = ?", (tid,))

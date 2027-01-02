@@ -22,12 +22,17 @@ The system SHALL send at most one automated daily reminder per unpaid or partial
 - **THEN** no reminder alert is created for that bill
 
 ### Requirement: Bidirectional Auto-Matching of Bill Payments
-The system SHALL match debit transactions against pending/partial bills using matching currency, date window (`-45` to `+30` days around `due_date`), ownership compatibility, and a score threshold of `>= 3` (incorporating last-4 identifier hits, biller tokens with simple singular/plural normalization like `clouds`↔`cloud`, `bill_payment` type, and amount match). `match_all_pending_bills()` SHALL run when bills are inserted and via `POST /api/bills/match-payments` to catch reverse-order arrivals.
+The system SHALL match debit transactions against pending/partial bills using matching currency, date window (`-45` to `+30` days around `due_date`), ownership compatibility, and a score threshold of `>= 3` (incorporating last-4 identifier hits only for `bill_payment` or non-source accounts paired with a biller/card-transfer cue, biller tokens with simple singular/plural normalization like `clouds`↔`cloud` ignoring corporate suffixes, `bill_payment` type, and amount match). `match_all_pending_bills()` SHALL run when bills are inserted and via `POST /api/bills/match-payments` to catch reverse-order arrivals.
 
 #### Scenario: Autopay arrives before bill statement
 - **GIVEN** a `₹10.97` debit for `Google Cloud` was already ingested before a `Google Clouds` bill for `₹10.97` is created
 - **WHEN** `match_all_pending_bills()` runs
 - **THEN** the payment is recorded in `bill_payments`, the bill transitions to `paid`, and a `bill_paid` confirmation alert is delivered
+
+#### Scenario: Unrelated source-account debit never pays scheduled bill
+- **GIVEN** a pending `Axis Bank Ltd.` bill has `account_identifier: "4421"` and `bill_type: "other"`
+- **WHEN** ordinary `expense` debits from bank account `XX4421` (e.g. `Amazon India`, `BLINKIT`) are checked by `match_all_pending_bills()`
+- **THEN** none of them match the bill and its status stays `pending` with `paid_amount = 0`
 
 ### Requirement: Monthly Credit Card Settlement Reminders
 The system SHALL trigger `run_monthly_cc_settlement_reminders()` on days `3` and `16` of every month (once per user per scheduled day, listing only that user's own credit cards and joint cards, plus unpaid credit card bills visible to that user).
@@ -44,3 +49,17 @@ The system SHALL deliver alerts via configured `ntfy.sh` topic, Telegram Bot API
 - **GIVEN** a user has an invalid `telegram_chat_id`
 - **WHEN** alert delivery runs
 - **THEN** the system logs the Telegram HTTP status and error body at `WARNING` level, saves the alert with `delivery_status = 'failed'`, and keeps the in-app alert visible
+
+### Requirement: Autopay Execution Date Quiet Window and Low-Balance Surface
+The system SHALL store an optional `autopay_date` on bills (extracted from upcoming autopay / scheduled auto-debit emails or set/cleared via `POST /api/bills/{id}/autopay`) and SHALL clear hallucinated `minimum_amount_due` values when the email text does not explicitly mention minimum due. Unpaid autopay bills SHALL stay hidden from the default `GET /api/bills?status=active` view and skip `bill_new` and daily reminder alerts unless `today > autopay_date + 1 day` (`autopay_overdue`) OR the linked account's known `current_balance` is strictly less than `remaining_due` (`low_balance`). Users SHALL be able to reveal hidden scheduled autopay bills via `include_autopay=1`.
+
+#### Scenario: Scheduled autopay bill stays hidden until overdue or low balance
+- **GIVEN** a pending `Google Clouds` bill for `₹17.88` has `autopay_date: "2027-01-03"` on an account with `current_balance: 500.00`
+- **WHEN** `GET /api/bills?status=active` and `run_daily_bill_reminders()` run on `2027-01-04`
+- **THEN** the bill is omitted with `hidden_autopay_count = 1` and no reminder alert is sent
+- **AND** on `2027-01-05` (beyond 1 day after `autopay_date`) or if `current_balance` drops to `10.00`, the bill surfaces and daily reminders fire
+
+#### Scenario: Max Limit e-mandate notice clears bogus minimum due
+- **GIVEN** an LLM returns `minimum_amount_due: 17.88` for an Axis e-mandate notice that only mentions `"Max Limit: INR 17.88"`
+- **WHEN** `_build_llm_bill_result()` normalizes the bill
+- **THEN** `minimum_amount_due` is cleared to `null` and `autopay_date` defaults to `due_date`

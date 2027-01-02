@@ -6,7 +6,7 @@ Provide personal and household bookkeeping insights, budgets with threshold aler
 ## Requirements
 
 ### Requirement: Cashflow, Budgets, Expandable Breakdown, and Threshold Alerts
-The system SHALL compute monthly cashflow metrics (`refunds`, `other_credits`, `net_spend`, `savings`, `savings_rate_pct`) on `GET /api/dashboard`. Monthly budgets (`budgets` table, `GET/POST/DELETE /api/budgets`) SHALL return `txn_count` and contributing `transactions[]` for expandable rows under **Overview → Monthly Budgets**. When spend crosses `40%`, `60%`, `80%`, or `95%` of a budget, the system SHALL emit a deduplicated alert (`budget_alerts_sent`) to alert channels (`priority="high"` at `>= 80%`).
+The system SHALL compute monthly cashflow metrics (`refunds`, `other_credits`, `net_spend`, `savings`, `savings_rate_pct`) on `GET /api/dashboard`. Monthly budgets (`budgets` table, `GET/POST/DELETE /api/budgets`) SHALL support one or multiple `categories` per budget (with optional custom display name, `id` updates, and combined spend aggregation), return `available_categories` (default categories merged with visible expense and budget categories, strictly scoped per user), `txn_count`, and contributing `transactions[]` (including each transaction's `category`) for expandable rows under **Overview → Monthly Budgets**. The budget modal SHALL provide multi-select category chips plus inline custom category addition and editing. When spend crosses `40%`, `60%`, `80%`, or `95%` of a budget, the system SHALL emit a deduplicated alert (`budget_alerts_sent`) to alert channels (`priority="high"` at `>= 80%`).
 
 #### Scenario: Budget alert fires once per threshold
 - **GIVEN** a household budget has a `₹10,000` monthly limit

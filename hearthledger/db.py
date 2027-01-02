@@ -153,6 +153,7 @@ CREATE TABLE IF NOT EXISTS bills (
     paid_amount REAL NOT NULL DEFAULT 0.0,
     currency TEXT NOT NULL DEFAULT 'INR',
     due_date TEXT NOT NULL,                            -- YYYY-MM-DD
+    autopay_date TEXT DEFAULT '',                      -- YYYY-MM-DD scheduled auto-debit date (empty if manual bill)
     assigned_to_user_id INTEGER,                       -- person who MUST receive daily alerts & pay
     is_shared INTEGER NOT NULL DEFAULT 1,              -- 0 = private personal bill, 1 = visible to both
     status TEXT NOT NULL DEFAULT 'pending',            -- pending | partial | paid | silenced
@@ -340,6 +341,25 @@ CREATE TABLE IF NOT EXISTS llm_examples (
 
 CREATE INDEX IF NOT EXISTS idx_llm_examples_sender ON llm_examples(sender_email);
 
+CREATE TABLE IF NOT EXISTS card_aliases (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    alias_key TEXT NOT NULL UNIQUE,                    -- identifier|owner_user_id|is_shared
+    identifier TEXT NOT NULL,                          -- last 4 digits of unseen/virtual/tokenized card
+    account_id INTEGER,                                -- NULL = unlinked; user maps to an account
+    institution TEXT DEFAULT '',
+    sample_merchant TEXT DEFAULT '',
+    sample_subject TEXT DEFAULT '',
+    owner_user_id INTEGER,                             -- NULL for joint/shared mailbox detections
+    is_shared INTEGER NOT NULL DEFAULT 0,
+    first_seen_at TEXT NOT NULL,
+    last_seen_at TEXT NOT NULL,
+    FOREIGN KEY (account_id) REFERENCES accounts(id) ON DELETE SET NULL,
+    FOREIGN KEY (owner_user_id) REFERENCES users(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_card_aliases_ident ON card_aliases(identifier);
+CREATE INDEX IF NOT EXISTS idx_card_aliases_owner ON card_aliases(owner_user_id, is_shared);
+
 CREATE TABLE IF NOT EXISTS merchant_rules (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     pattern TEXT NOT NULL,
@@ -359,6 +379,7 @@ CREATE TABLE IF NOT EXISTS budgets (
     owner_user_id INTEGER,
     scope TEXT NOT NULL DEFAULT 'home',
     category TEXT NOT NULL,
+    categories TEXT DEFAULT '',
     monthly_limit REAL NOT NULL,
     currency TEXT NOT NULL DEFAULT 'INR',
     created_at TEXT NOT NULL,
@@ -532,6 +553,8 @@ class Database:
             self._ensure_column(conn, "email_logs", "linked_txn_id", "INTEGER")
             self._ensure_column(conn, "email_logs", "linked_bill_id", "INTEGER")
             self._ensure_column(conn, "portfolio_daily_snapshots", "crypto_value_base", "REAL NOT NULL DEFAULT 0")
+            self._ensure_column(conn, "budgets", "categories", "TEXT DEFAULT ''")
+            self._ensure_column(conn, "bills", "autopay_date", "TEXT DEFAULT ''")
             conn.execute(
                 "UPDATE transactions SET merchant = 'Merchant NA' WHERE LOWER(TRIM(merchant)) IN ('unknown', 'unkown')"
             )

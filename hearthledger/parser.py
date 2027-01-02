@@ -253,6 +253,7 @@ class ParsedBill:
     bill_type: str = "credit_card"
     account_identifier: str = ""
     statement_key: str = ""
+    autopay_date: str = ""
     parse_method: str = "regex"
     confidence: float = 0.85
 

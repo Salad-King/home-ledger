@@ -46,9 +46,34 @@ The system SHALL compute `last_payment_date`, `days_since_payment`, and `payment
 - **AND** the dashboard overview surfaces the card in the top `#cc-health-banner` warning
 
 ### Requirement: Per-Account Balance and Credit Limit Correlation
-The system SHALL store optional `current_balance`, `credit_limit`, and `balance_updated_at` on each account, editable via `POST /api/accounts` and `PUT /api/accounts/{id}`. When an email includes an `available_balance`, the system SHALL compare it against the account's previous balance (for chronologically newer/equal non-credit-card transactions) to correct `direction` (`debit` if decreased, `credit` if increased) and update `current_balance`.
+The system SHALL store optional `current_balance`, `credit_limit`, and `balance_updated_at` on each account, editable via `POST /api/accounts` and `PUT /api/accounts/{id}`. `PUT /api/accounts/{id}` SHALL only update `balance_updated_at` when `current_balance` actually changes so renaming an account or editing its limit does not suppress delayed email updates. When an email includes an `available_balance`, the system SHALL compare it against the account's previous balance (for chronologically newer/equal non-credit-card transactions) to correct `direction` (`debit` if decreased, `credit` if increased) and update `current_balance`.
+
+For all transaction mutations on accounts with a tracked `current_balance` and no email-reported `available_balance`, the system SHALL keep `accounts.current_balance` and `transactions.balance_delta` synchronized:
+- `POST /api/transactions` and `POST /api/accounts/{id}/mark-paid` SHALL record `balance_delta` and advance `balance_updated_at` only to the transaction's own timestamp/date (never jumping to wall-clock `now` for backdated entries).
+- `PUT /api/transactions/{id}`, `POST /api/transactions/{id}/category-type`, `apply_admin_review_to_email_log`, and `reconcile_internal_transfers` (card payment flips) SHALL apply the net delta difference (`new_delta - old_balance_delta`) atomically. Note-only edits on rows with `balance_delta = NULL` MUST NOT alter `current_balance`.
+- `DELETE /api/transactions/{id}` SHALL revert `balance_delta` when present (leaving `current_balance` untouched if `balance_delta` is `NULL` or `available_balance` is set).
+- `reprocess_email_log` SHALL revert the previous account's `balance_delta` when a transaction moves to a different `account_id`.
+- `commit_statement_import` SHALL update `current_balance` and `balance_delta` chronologically for newly imported rows without double-counting rows on or before an imported `available_balance` snapshot.
 
 #### Scenario: Balance drop corrects misclassified credit to debit
 - **GIVEN** a bank account has `current_balance: 7676.00`
 - **WHEN** a newer transaction email for `418.00` reports `available_balance: 7258.00` even if initially parsed as `credit`
 - **THEN** the system flips `direction` to `debit` (and `income` to `expense`) and updates `accounts.current_balance` to `7258.00`
+
+#### Scenario: Editing, flipping, and deleting transactions adjust account balance
+- **GIVEN** a bank account with `current_balance: 10000.00` has a manual debit transaction for `1000.00` (`balance_delta: -1000.00`, balance `9000.00`)
+- **WHEN** the user edits the amount to `1500.00`, flips it to `credit`, and then deletes it
+- **THEN** `accounts.current_balance` transitions `9000.00 → 8500.00 → 11500.00 → 10000.00`
+
+### Requirement: Unseen Card Alias Detection and Account Linking
+When ingestion encounters a 4-digit `account_identifier` (e.g. a virtual or tokenized card) that matches no active account's `identifier` or linked `card_aliases` entry, the system SHALL record it in `card_aliases` with `account_id = NULL`, scoped to the owner (or shared when from a joint mailbox). The **Accounts** tab SHALL display detected cards via `GET /api/card-aliases` and allow users to link/unlink them via `POST /api/card-aliases/{id}/link` (optionally reassigning existing visible bills). Partner private aliases and accounts MUST return `404` on direct access and remain excluded from listings.
+
+#### Scenario: Linking unseen card routes future emails and updates bills
+- **GIVEN** an incoming bill for `Google Clouds` uses unseen card last-4 `3171`
+- **WHEN** the owner links `3171` to their `Axis Select` card via `POST /api/card-aliases/{id}/link`
+- **THEN** the existing bill is reassigned to `Axis Select` and future emails mentioning `3171` resolve directly to `Axis Select`
+
+#### Scenario: Partner cannot view or link private unseen card
+- **GIVEN** User 1 has a private unseen card alias `3171`
+- **WHEN** User 2 calls `GET /api/card-aliases` or `POST /api/card-aliases/{id}/link`
+- **THEN** `3171` is excluded from User 2's list and direct linking returns HTTP `404`

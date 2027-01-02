@@ -41,7 +41,7 @@ The Android wrapper (`android/`) targeting API 35 SHALL apply `WindowInsetsCompa
 - **THEN** the card displays `No unread alerts.` and a collapsed `Show alert history (20)` toggle, with the `Mark all read` button hidden
 
 ### Requirement: Overview Layout and Insights Hero Card
-The **Overview** tab SHALL display 5 top stat cards (including a clickable **Net Portfolio** box jumping to **Insights**) and a clean 2-column chart row containing **Monthly Trend** (properly scaled grouped bars with rounded Y-axis ticks and an `All (Combined)` / `Home / Shared` / `Personal` scope selector) and **Home Spending by Category** (labeled donut chart with exact amounts and percentages, without duplicate horizontal bar rows). The **Insights** tab SHALL lead with a large, full-width **Portfolio & Net Worth** hero card (4-column KPI row on desktop, allocation bar across IN/US/MF/FD/RD, and health ticker strip).
+The **Overview** tab SHALL display 5 top stat cards (including a clickable **Net Portfolio** box jumping to **Insights**) and a clean 2-column chart row containing **Monthly Trend** (properly scaled grouped bars with rounded Y-axis ticks and an `All (Combined)` / `Home / Shared` / `Personal` scope selector) and **Home Spending by Category** (labeled donut chart with exact amounts and percentages, without duplicate horizontal bar rows). The **Spends & Investments per Account** summary table SHALL live on the **Accounts** tab rather than **Overview**. The **Insights** tab SHALL lead with a large, full-width **Portfolio & Net Worth** hero card (4-column KPI row on desktop, allocation bar across IN/US/MF/FD/RD, and health ticker strip).
 
 #### Scenario: Clicking Net Portfolio box opens Insights
 - **GIVEN** an authenticated user is on **Overview**
@@ -57,9 +57,14 @@ Whenever frontend files (`web/styles.css` or `web/app.js`) change, the query ver
 - **THEN** older cache keys are deleted and `v=18` assets are served
 
 ### Requirement: Containerized Deployment and Secret Injection
-The application SHALL run in Docker Compose mapping host `${HOST_PORT:-3005}` to container port `8080`, persisting SQLite data under `./data:/data`, setting `TZ=${TZ:-Asia/Kolkata}` with `/etc/localtime` mounted read-only (plus a Python `get_local_tz()` fallback for slim images without `tzdata`), and injecting secrets from `pass` via `secrets.env` into RAM only during `just up`, `just restart`, `just deploy`, and `just dry-run`.
+The application SHALL run in Docker Compose mapping host `${HOST_PORT:-3005}` to container port `8080`, persisting SQLite data under `./data:/data`, setting `TZ=${TZ:-Asia/Kolkata}` with `/etc/localtime` mounted read-only (plus a Python `get_local_tz()` fallback for slim images without `tzdata`), and injecting secrets from `pass` via `secrets.env` into RAM only during `just up`, `just restart`, `just deploy`, and `just dry-run`. Before running the rest of `scripts/deploy.sh`, deployment SHALL take an online WAL-safe SQLite snapshot into `data/backups/` and retain at most `3` snapshots (`MAX_BACKUPS`), removing the oldest when exceeded.
 
 #### Scenario: Health check on container port
 - **GIVEN** the container is running via `just deploy`
 - **WHEN** Docker executes the container health check against `http://127.0.0.1:8080/api/health`
 - **THEN** the endpoint returns HTTP `200` with `{"ok": true, "service": "hearthledger"}`
+
+#### Scenario: Pre-deploy backup rotates at 3 snapshots
+- **GIVEN** `data/backups/` already holds 3 snapshots and `data/hearthledger.db` exists
+- **WHEN** `scripts/deploy.sh` runs
+- **THEN** a new consistent snapshot is created atomically before pull/tests/build/recreate, the oldest snapshot is deleted, and exactly 3 snapshots remain

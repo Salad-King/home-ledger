@@ -7,7 +7,11 @@ import urllib.request
 from typing import Any
 
 from .config import Settings
+import re as _re
+
 from .parser import (
+    AUTOPAY_PRE_DEBIT_RE,
+    AUTOPAY_RE,
     ParseResult,
     ParsedBill,
     ParsedTransaction,
@@ -18,6 +22,67 @@ from .parser import (
     parse_time,
     strip_html,
 )
+
+_MIN_DUE_MENTION_RE = _re.compile(r"\b(?:minimum(?:\s+amount|\s+payment)?\s+due|min\.?\s+(?:amount\s+)?due)\b", _re.IGNORECASE)
+_SCHEDULED_AUTODEBIT_RE = _re.compile(
+    r"\b(?:to\s+be\s+debited|will\s+be\s+debited|scheduled(?:\s+tomorrow|\s+for|\s+on|\s+to\s+be\s+debited)|upcoming\s+(?:auto[- ]?pay|mandate|debit))\b",
+    _re.IGNORECASE,
+)
+
+
+def _build_llm_bill_result(
+    b: dict[str, Any],
+    subject: str,
+    clean_body: str,
+    settings: Settings,
+    model_used: str,
+    tokens: int,
+) -> ParseResult:
+    raw_total = b.get("total_amount_due")
+    total = parse_amount(str(raw_total)) if raw_total is not None else None
+    raw_min = b.get("minimum_amount_due")
+    min_due = parse_amount(str(raw_min)) if raw_min not in (None, "", 0, "0") else None
+    due_date = parse_date(str(b.get("due_date") or ""))
+    if total and due_date:
+        bill_type = str(b.get("bill_type") or "other").lower()
+        if bill_type not in ("credit_card", "utility", "loan", "subscription", "other"):
+            bill_type = "other"
+        full_text = f"{subject}\n{clean_body}"
+        # Guardrail: never keep a hallucinated minimum_amount_due (e.g. e-mandate "Max Limit")
+        # unless the email explicitly mentions minimum due.
+        if min_due is not None and not _MIN_DUE_MENTION_RE.search(full_text):
+            min_due = None
+        autopay_date = parse_date(str(b.get("autopay_date") or "")) or ""
+        if not autopay_date and AUTOPAY_RE.search(full_text) and (
+            AUTOPAY_PRE_DEBIT_RE.search(full_text) or _SCHEDULED_AUTODEBIT_RE.search(full_text)
+        ):
+            autopay_date = due_date
+        return ParseResult(
+            kind="bill",
+            bill=ParsedBill(
+                biller_name=str(b.get("biller_name") or subject[:40] or "Bill").strip()[:80],
+                bill_type=bill_type,
+                account_identifier=str(b.get("account_identifier") or "").strip()[:24],
+                total_amount_due=total,
+                minimum_amount_due=min_due,
+                currency=str(b.get("currency") or settings.default_currency).upper()[:6],
+                due_date=due_date,
+                statement_key=due_date[:7],
+                autopay_date=autopay_date,
+                parse_method="llm",
+                confidence=0.8,
+            ),
+            parse_method="llm",
+            llm_model=model_used,
+            llm_tokens=tokens,
+        )
+    return ParseResult(
+        kind="unknown",
+        reason="llm_incomplete_payload",
+        parse_method="llm",
+        llm_model=model_used,
+        llm_tokens=tokens,
+    )
 
 logger = logging.getLogger(__name__)
 
@@ -71,7 +136,8 @@ JSON schema:
     "total_amount_due": 12345.67,
     "minimum_amount_due": 617.00,
     "currency": "INR",
-    "due_date": "YYYY-MM-DD"
+    "due_date": "YYYY-MM-DD",
+    "autopay_date": "YYYY-MM-DD if auto-debit/e-mandate scheduled, else empty string"
   }
 }"""
 
@@ -127,6 +193,7 @@ NUEXTRACT_TEMPLATE: dict[str, Any] = {
         "minimum_amount_due": "number",
         "currency": "currency",
         "due_date": "date",
+        "autopay_date": "date",
     },
 }
 
@@ -329,34 +396,7 @@ def parse_email_with_openrouter(
         )
 
     if kind == "bill" and isinstance(data.get("bill"), dict):
-        b = data["bill"]
-        raw_total = b.get("total_amount_due")
-        total = parse_amount(str(raw_total)) if raw_total is not None else None
-        raw_min = b.get("minimum_amount_due")
-        min_due = parse_amount(str(raw_min)) if raw_min not in (None, "", 0, "0") else None
-        due_date = parse_date(str(b.get("due_date") or ""))
-        if total and due_date:
-            bill_type = str(b.get("bill_type") or "other").lower()
-            if bill_type not in ("credit_card", "utility", "loan", "subscription", "other"):
-                bill_type = "other"
-            return ParseResult(
-                kind="bill",
-                bill=ParsedBill(
-                    biller_name=str(b.get("biller_name") or subject[:40] or "Bill").strip()[:80],
-                    bill_type=bill_type,
-                    account_identifier=str(b.get("account_identifier") or "").strip()[:24],
-                    total_amount_due=total,
-                    minimum_amount_due=min_due,
-                    currency=str(b.get("currency") or settings.default_currency).upper()[:6],
-                    due_date=due_date,
-                    statement_key=due_date[:7],
-                    parse_method="llm",
-                    confidence=0.8,
-                ),
-                parse_method="llm",
-                llm_model=model_used,
-                llm_tokens=tokens,
-            )
+        return _build_llm_bill_result(data["bill"], subject, clean_body, settings, model_used, tokens)
 
     if kind == "transaction" and isinstance(data.get("transaction"), dict):
         t = data["transaction"]
@@ -546,34 +586,7 @@ def _parse_result_from_llm_dict(
             llm_tokens=tokens,
         )
     if kind == "bill" and isinstance(data.get("bill"), dict):
-        b = data["bill"]
-        raw_total = b.get("total_amount_due")
-        total = parse_amount(str(raw_total)) if raw_total is not None else None
-        raw_min = b.get("minimum_amount_due")
-        min_due = parse_amount(str(raw_min)) if raw_min not in (None, "", 0, "0") else None
-        due_date = parse_date(str(b.get("due_date") or ""))
-        if total and due_date:
-            bill_type = str(b.get("bill_type") or "other").lower()
-            if bill_type not in ("credit_card", "utility", "loan", "subscription", "other"):
-                bill_type = "other"
-            return ParseResult(
-                kind="bill",
-                bill=ParsedBill(
-                    biller_name=str(b.get("biller_name") or subject[:40] or "Bill").strip()[:80],
-                    bill_type=bill_type,
-                    account_identifier=str(b.get("account_identifier") or "").strip()[:24],
-                    total_amount_due=total,
-                    minimum_amount_due=min_due,
-                    currency=str(b.get("currency") or settings.default_currency).upper()[:6],
-                    due_date=due_date,
-                    statement_key=due_date[:7],
-                    parse_method="llm",
-                    confidence=0.8,
-                ),
-                parse_method="llm",
-                llm_model=model_used,
-                llm_tokens=tokens,
-            )
+        return _build_llm_bill_result(data["bill"], subject, clean_body, settings, model_used, tokens)
     if kind == "transaction" and isinstance(data.get("transaction"), dict):
         t = data["transaction"]
         raw_amt = t.get("amount")

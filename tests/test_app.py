@@ -835,6 +835,70 @@ class TestOpenRouterFallbackAndBilling(unittest.TestCase):
             self.assertTrue(any(m["bill_id"] == bid and m["status"] == "paid" for m in matched))
             db.close()
 
+    def test_source_account_debits_do_not_auto_match_scheduled_bill(self):
+        from hearthledger.billing import match_all_pending_bills
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            settings = _make_settings(tmp)
+            settings.openrouter_api_key = ""
+            db = Database(settings.db_path)
+            seed_demo_data(db, settings)
+            with db.write() as conn:
+                u1 = conn.execute("SELECT id FROM users WHERE username = 'user1'").fetchone()["id"]
+                bank_id = conn.execute("SELECT id FROM accounts WHERE identifier = '4421'").fetchone()["id"]
+                # Unrelated expense debits from bank account 4421
+                for i, (merch, amt, desc) in enumerate([
+                    ("Amazon India", 22753.0, "INR 22753.00 was debited from your A/c no. XX4421."),
+                    ("BLINKIT", 372.0, "INR 372.00 was debited from your A/c no. XX4421."),
+                    ("ACME LLP", 4691.68, "INR 4691.68 was debited from Axis Bank A/c no. XX4421."),
+                ]):
+                    conn.execute(
+                        "INSERT INTO transactions(account_id, owner_user_id, txn_date, amount, currency, direction, "
+                        "category_type, category, merchant, description, dedup_hash, is_shared, split_mode, "
+                        "home_share_pct, source, parse_method, created_at, updated_at) "
+                        "VALUES (?, ?, '2026-12-04', ?, 'INR', 'debit', 'expense', 'Shopping', "
+                        "?, ?, ?, 0, 'joint_covered', 100.0, 'email', 'regex', '2026-12-04T00:00:00Z', '2026-12-04T00:00:00Z')",
+                        (bank_id, u1, amt, merch, desc, f"src-acct-{i}"),
+                    )
+                bid = conn.execute(
+                    "INSERT INTO bills(account_id, biller_name, bill_type, account_identifier, total_amount_due, paid_amount, currency, "
+                    "due_date, assigned_to_user_id, is_shared, status, source, parse_method, dedup_hash, created_at, updated_at) "
+                    "VALUES (?, 'Axis Bank Ltd.', 'other', '4421', 40000.0, 0.0, 'INR', '2027-01-03', ?, 0, 'pending', "
+                    "'email', 'llm', 'bill-axis-4421', '2027-01-02T00:00:00Z', '2027-01-02T00:00:00Z')",
+                    (bank_id, u1),
+                ).lastrowid
+                # Unrelated spend on card 3171 should not match a subscription bill on card 3171 either
+                conn.execute(
+                    "INSERT INTO transactions(account_id, owner_user_id, txn_date, amount, currency, direction, "
+                    "category_type, category, merchant, description, dedup_hash, is_shared, split_mode, "
+                    "home_share_pct, source, parse_method, created_at, updated_at) "
+                    "VALUES (?, ?, '2027-01-02', 500.0, 'INR', 'debit', 'expense', 'Dining', "
+                    "'Coffee Shop', 'Spent on card XX3171 at Coffee Shop', 'card-coffee', "
+                    "0, 'joint_covered', 100.0, 'email', 'regex', '2027-01-02T00:00:00Z', '2027-01-02T00:00:00Z')",
+                    (bank_id, u1),
+                )
+                sub_bid = conn.execute(
+                    "INSERT INTO bills(account_id, biller_name, bill_type, account_identifier, total_amount_due, paid_amount, currency, "
+                    "due_date, assigned_to_user_id, is_shared, status, source, parse_method, dedup_hash, created_at, updated_at) "
+                    "VALUES (?, 'Google Clouds', 'subscription', '3171', 17.88, 0.0, 'INR', '2027-01-03', ?, 0, 'pending', "
+                    "'email', 'llm', 'bill-gc-3171', '2027-01-02T00:00:00Z', '2027-01-02T00:00:00Z')",
+                    (bank_id, u1),
+                ).lastrowid
+
+            matched = match_all_pending_bills(db, settings)
+            matched_bill_ids = {m["bill_id"] for m in matched}
+            self.assertNotIn(bid, matched_bill_ids)
+            self.assertNotIn(sub_bid, matched_bill_ids)
+            with db.read() as conn:
+                b1 = conn.execute("SELECT status, paid_amount FROM bills WHERE id = ?", (bid,)).fetchone()
+                b2 = conn.execute("SELECT status, paid_amount FROM bills WHERE id = ?", (sub_bid,)).fetchone()
+                self.assertEqual(b1["status"], "pending")
+                self.assertEqual(b1["paid_amount"], 0.0)
+                self.assertEqual(b2["status"], "pending")
+                self.assertEqual(b2["paid_amount"], 0.0)
+            db.close()
+
 
 class TestEndToEndAPIAndPrivacy(unittest.TestCase):
     def setUp(self) -> None:
@@ -1114,6 +1178,41 @@ class TestEndToEndAPIAndPrivacy(unittest.TestCase):
         self.assertEqual(llm_res["openrouter_model"], "z-ai/glm-5.3-flash")
         _, auth_st = self._req("GET", "/api/auth/status", token=u1_tok)
         self.assertEqual(auth_st["openrouter_model"], "z-ai/glm-5.3-flash")
+
+        # Admin email-logs multi-term search & user_email filtering
+        with self.db.write() as conn:
+            mb1 = conn.execute(
+                "INSERT INTO mailboxes(label, owner_type, owner_user_id, imap_host, imap_user, folder, created_at) "
+                "VALUES ('U1 Bank', 'personal', 1, 'imap.example.com', 'u1@example.com', 'bank', '2027-01-01T00:00:00Z')"
+            ).lastrowid
+            mb2 = conn.execute(
+                "INSERT INTO mailboxes(label, owner_type, owner_user_id, imap_host, imap_user, folder, created_at) "
+                "VALUES ('U2 Bank', 'personal', 2, 'imap.example.com', 'u2@example.com', 'bank', '2027-01-01T00:00:00Z')"
+            ).lastrowid
+            conn.execute(
+                "INSERT INTO email_logs(mailbox_id, message_id, sender, subject, body_preview, raw_body, received_at, status, parse_method, llm_tokens, created_at) "
+                "VALUES (?, '<log-f-1@test>', 'alerts@axis.bank.in', 'Axis Debit Alert', 'Rs 450 debited', 'Rs 450 debited Ref DEEPREF777', '2027-01-01T10:00:00+05:30', 'parsed_txn', 'llm', 120, '2027-01-01T04:30:00Z')",
+                (mb1,),
+            )
+            conn.execute(
+                "INSERT INTO email_logs(mailbox_id, message_id, sender, subject, body_preview, raw_body, received_at, status, parse_method, llm_tokens, created_at) "
+                "VALUES (?, '<log-f-2@test>', 'alerts@hdfc.com', 'HDFC OTP', 'Your OTP is 1234', 'Your OTP is 1234', '2027-01-01T10:05:00+05:30', 'skipped', 'regex', 0, '2027-01-01T04:35:00Z')",
+                (mb2,),
+            )
+        st_q, q_res = self._req("GET", "/api/email-logs?q=axis%20DEEPREF777", token=u1_tok)
+        self.assertEqual(st_q, 200)
+        self.assertEqual(q_res["total_matched"], 1)
+        self.assertEqual(q_res["logs"][0]["subject"], "Axis Debit Alert")
+        self.assertEqual(q_res["logs"][0]["mailbox_user"], "u1@example.com")
+        _, ue_res = self._req("GET", "/api/email-logs?user_email=u2@example.com", token=u1_tok)
+        self.assertEqual(ue_res["total_matched"], 1)
+        self.assertEqual(ue_res["logs"][0]["subject"], "HDFC OTP")
+        _, s_res = self._req("GET", "/api/email-logs?status=skipped&parse_method=regex", token=u1_tok)
+        self.assertEqual(s_res["total_matched"], 1)
+        self.assertEqual(s_res["logs"][0]["subject"], "HDFC OTP")
+        _, empty_res = self._req("GET", "/api/email-logs?q=axis%20OTP", token=u1_tok)
+        self.assertEqual(empty_res["total_matched"], 0)
+        self.assertEqual(empty_res["logs"], [])
 
         # RBAC: non-admin member (user2) is blocked from Sync & Settings API routes (403)
         for method, route in [
@@ -1583,12 +1682,17 @@ class FewShotAndBalanceTests(unittest.TestCase):
             )
             for ex in examples:
                 parsed = validate_and_normalize_example_json(ex["expected_json"])
-                self.assertEqual(parsed["kind"], "transaction")
-                self.assertIn(parsed["transaction"]["direction"], ("debit", "credit"))
-                self.assertIn(
-                    parsed["transaction"]["category_type"],
-                    ("expense", "income", "investment", "self_transfer", "bill_payment"),
-                )
+                self.assertIn(parsed["kind"], ("transaction", "bill"))
+                if parsed["kind"] == "transaction":
+                    self.assertIn(parsed["transaction"]["direction"], ("debit", "credit"))
+                    self.assertIn(
+                        parsed["transaction"]["category_type"],
+                        ("expense", "income", "investment", "self_transfer", "bill_payment"),
+                    )
+                else:
+                    self.assertGreater(parsed["bill"]["total_amount_due"], 0)
+                    self.assertEqual(parsed["bill"]["bill_type"], "subscription")
+                    self.assertIsNone(parsed["bill"]["minimum_amount_due"])
 
             self.assertEqual(extract_sender_email("DBS Bank <DBSBANK@DBS.COM>"), "dbsbank@dbs.com")
             matched = find_matching_examples(
@@ -1596,6 +1700,23 @@ class FewShotAndBalanceTests(unittest.TestCase):
             )
             self.assertEqual(len(matched), 1)
             self.assertEqual(matched[0]["sender_email"], "dbsbank@dbs.com")
+
+            axis_autopay = find_matching_examples(
+                db,
+                "Axis Bank Alerts <alerts@axis.bank.in>",
+                "Upcoming autopay transaction on your Axis Bank Card",
+            )
+            self.assertEqual(axis_autopay[0]["subject_pattern"], "upcoming autopay")
+            self.assertEqual(
+                validate_and_normalize_example_json(axis_autopay[0]["expected_json"])["kind"],
+                "bill",
+            )
+            axis_upi = find_matching_examples(
+                db,
+                "Axis Bank Alerts <alerts@axis.bank.in>",
+                "Alert: UPI debit transaction",
+            )
+            self.assertEqual([e["subject_pattern"] for e in axis_upi], [""])
 
             # Verify common label mixup auto-normalization
             fixed = validate_and_normalize_example_json(
@@ -2451,6 +2572,78 @@ class FewShotAndBalanceTests(unittest.TestCase):
                     self.assertEqual(mock_send.call_count, 3)
                     self.assertTrue(all(x["budget_id"] == b_trip["id"] for x in s1 + s2 + s3))
 
+                # Budget dropdown categories: includes defaults + own visible expense/budget categories, hides partner private
+                u1_cats = set(req_json("GET", "/api/budgets?month=2027-01")["available_categories"])
+                self.assertIn("Groceries", u1_cats)
+                self.assertIn("Coffee", u1_cats)
+                self.assertIn("Travel", u1_cats)
+                login_u2 = urllib.request.Request(
+                    f"{base}/api/auth/login",
+                    data=json.dumps({"username": "user2", "password": "demo1234"}).encode(),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(login_u2) as resp:
+                    u2_tok = json.loads(resp.read().decode())["token"]
+                u2_b_req = urllib.request.Request(
+                    f"{base}/api/budgets?month=2027-01",
+                    headers={"Authorization": f"Bearer {u2_tok}"},
+                )
+                with urllib.request.urlopen(u2_b_req) as resp:
+                    u2_cats = set(json.loads(resp.read().decode())["available_categories"])
+                self.assertIn("Groceries", u2_cats)
+                self.assertNotIn("Coffee", u2_cats)
+                self.assertNotIn("Travel", u2_cats)
+
+                # Multi-category combined budget aggregates spend across categories and supports edit by id
+                multi = req_json(
+                    "POST",
+                    "/api/budgets",
+                    {
+                        "scope": "personal",
+                        "categories": ["Groceries", "Coffee"],
+                        "monthly_limit": 2000.0,
+                    },
+                )["budget"]
+                self.assertEqual(multi["category"], "Groceries + Coffee")
+                self.assertEqual(multi["categories"], ["Groceries", "Coffee"])
+                feb_b = req_json("GET", "/api/budgets?month=2027-02")["budgets"]
+                mb = next(b for b in feb_b if b["id"] == multi["id"])
+                self.assertEqual(mb["spent"], 1400.0)
+                self.assertEqual(mb["txn_count"], 2)
+                self.assertEqual({t["category"] for t in mb["transactions"]}, {"Groceries", "Coffee"})
+                updated = req_json(
+                    "POST",
+                    "/api/budgets",
+                    {
+                        "id": multi["id"],
+                        "scope": "personal",
+                        "category": "Food & Drink",
+                        "categories": ["Coffee"],
+                        "monthly_limit": 500.0,
+                    },
+                )["budget"]
+                self.assertEqual(updated["category"], "Food & Drink")
+                self.assertEqual(updated["categories"], ["Coffee"])
+                feb_b2 = next(b for b in req_json("GET", "/api/budgets?month=2027-02")["budgets"] if b["id"] == multi["id"])
+                self.assertEqual(feb_b2["spent"], 400.0)
+                # User 2 cannot overwrite user 1's personal budget by id
+                u2_hijack = urllib.request.Request(
+                    f"{base}/api/budgets",
+                    data=json.dumps({
+                        "id": multi["id"],
+                        "scope": "personal",
+                        "categories": ["Coffee"],
+                        "monthly_limit": 100.0,
+                    }).encode(),
+                    headers={"Authorization": f"Bearer {u2_tok}", "Content-Type": "application/json"},
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx_err:
+                    urllib.request.urlopen(u2_hijack)
+                self.assertEqual(ctx_err.exception.code, 404)
+                req_json("DELETE", f"/api/budgets/{multi['id']}")
+
                 # INDmoney portfolio sync (IN + US with FX conversion; token never persisted)
                 def fake_ind_get(url, token, timeout=20):
                     if "api.indstocks.com/portfolio/holdings" in url:
@@ -2944,6 +3137,547 @@ class FewShotAndBalanceTests(unittest.TestCase):
                 self.assertFalse(mock_llm_off.called)
                 self.assertEqual(r3["parse_method"], "regex")
             finally:
+                db.close()
+
+    def test_autopay_quiet_window_low_balance_and_min_due_guard(self):
+        from datetime import date
+        from hearthledger.billing import evaluate_autopay_bill, run_daily_bill_reminders
+        from hearthledger.llm import _build_llm_bill_result
+
+        with tempfile.TemporaryDirectory() as td:
+            settings = self._make_settings(td)
+            db = Database(settings.db_path)
+            try:
+                seed_demo_data(db, settings)
+                with db.read() as conn:
+                    u1 = conn.execute("SELECT id FROM users WHERE username = 'user1'").fetchone()["id"]
+                with db.write() as conn:
+                    bank_id = conn.execute("SELECT id FROM accounts WHERE identifier = '4421'").fetchone()["id"]
+                    conn.execute("UPDATE accounts SET current_balance = 500.0 WHERE id = ?", (bank_id,))
+                    ap_bid = conn.execute(
+                        "INSERT INTO bills(account_id, biller_name, bill_type, account_identifier, total_amount_due, paid_amount, "
+                        "currency, due_date, autopay_date, assigned_to_user_id, is_shared, status, source, parse_method, "
+                        "dedup_hash, created_at, updated_at) "
+                        "VALUES (?, 'Google Clouds', 'subscription', '3171', 17.88, 0.0, 'INR', '2027-01-03', '2027-01-03', "
+                        "?, 0, 'pending', 'email', 'llm', 'ap-quiet-test', '2027-01-01T00:00:00Z', '2027-01-01T00:00:00Z')",
+                        (bank_id, u1),
+                    ).lastrowid
+
+                # Hidden on Jan 2, Jan 3, and Jan 4 (within 1 day after autopay_date)
+                for iso in ("2027-01-02", "2027-01-03", "2027-01-04"):
+                    ev = evaluate_autopay_bill(
+                        {"status": "pending", "autopay_date": "2027-01-03", "total_amount_due": 17.88, "paid_amount": 0.0, "currency": "INR"},
+                        500.0,
+                        today=date.fromisoformat(iso),
+                    )
+                    self.assertFalse(ev["actionable"], msg=f"Should be hidden on {iso}")
+                    self.assertEqual(ev["state"], "scheduled")
+                    sent = run_daily_bill_reminders(db, settings, force=True, today_str=iso)
+                    self.assertNotIn(ap_bid, {s["bill_id"] for s in sent})
+
+                # Surfaces beyond 1 day after autopay_date (Jan 5)
+                ev_overdue = evaluate_autopay_bill(
+                    {"status": "pending", "autopay_date": "2027-01-03", "total_amount_due": 17.88, "paid_amount": 0.0, "currency": "INR"},
+                    500.0,
+                    today=date(2027, 1, 5),
+                )
+                self.assertTrue(ev_overdue["actionable"])
+                self.assertEqual(ev_overdue["state"], "autopay_overdue")
+                sent_overdue = run_daily_bill_reminders(db, settings, force=True, today_str="2027-01-05")
+                self.assertIn(ap_bid, {s["bill_id"] for s in sent_overdue})
+
+                # Surfaces immediately when account balance < autopay amount
+                with db.write() as conn:
+                    conn.execute("UPDATE accounts SET current_balance = 10.0 WHERE id = ?", (bank_id,))
+                ev_low = evaluate_autopay_bill(
+                    {"status": "pending", "autopay_date": "2027-01-03", "total_amount_due": 17.88, "paid_amount": 0.0, "currency": "INR"},
+                    10.0,
+                    today=date(2027, 1, 2),
+                )
+                self.assertTrue(ev_low["actionable"])
+                self.assertEqual(ev_low["state"], "low_balance")
+                sent_low = run_daily_bill_reminders(db, settings, force=True, today_str="2027-01-02")
+                self.assertIn(ap_bid, {s["bill_id"] for s in sent_low})
+
+                # Guardrail clears hallucinated minimum_amount_due from Max Limit and populates autopay_date
+                parsed = _build_llm_bill_result(
+                    {
+                        "biller_name": "Google Clouds",
+                        "bill_type": "subscription",
+                        "account_identifier": "3171",
+                        "total_amount_due": 17.88,
+                        "minimum_amount_due": 17.88,
+                        "currency": "INR",
+                        "due_date": "2027-01-03",
+                    },
+                    subject="Upcoming autopay transaction on your Axis Bank Card",
+                    clean_body="Transaction Amount: INR 17.88 To Be Debited By: 03-01-2027 Max Limit: INR 17.88",
+                    settings=settings,
+                    model_used="NuExtract3",
+                    tokens=120,
+                )
+                self.assertEqual(parsed.kind, "bill")
+                self.assertIsNone(parsed.bill.minimum_amount_due)
+                self.assertEqual(parsed.bill.autopay_date, "2027-01-03")
+            finally:
+                db.close()
+
+    def test_unseen_card_alias_detection_linking_and_privacy(self):
+        import urllib.request
+        from hearthledger.imap_sync import _resolve_account_for_email
+        from hearthledger.server import create_server
+
+        with tempfile.TemporaryDirectory() as td:
+            settings = _make_settings(Path(td), port=0)
+            db = Database(settings.db_path)
+            server = create_server(db, settings)
+            t = threading.Thread(target=server.serve_forever, daemon=True)
+            t.start()
+            try:
+                seed_demo_data(db, settings)
+                base = f"http://127.0.0.1:{server.server_port}"
+
+                def _api(method, path, payload=None, token=""):
+                    headers = {"Content-Type": "application/json"}
+                    if token:
+                        headers["Authorization"] = f"Bearer {token}"
+                    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+                    req = urllib.request.Request(f"{base}{path}", data=data, method=method, headers=headers)
+                    with urllib.request.urlopen(req, timeout=5) as resp:
+                        return json.loads(resp.read().decode("utf-8"))
+
+                u1_tok = _api("POST", "/api/auth/login", {"username": "user1", "password": "demo1234"})["token"]
+                u2_tok = _api("POST", "/api/auth/login", {"username": "user2", "password": "demo1234"})["token"]
+                with db.read() as conn:
+                    u1_id = conn.execute("SELECT id FROM users WHERE username = 'user1'").fetchone()["id"]
+                    u1_card = conn.execute("SELECT id FROM accounts WHERE identifier = '1234'").fetchone()["id"]
+                    u2_card = conn.execute("SELECT id FROM accounts WHERE identifier = '2345'").fetchone()["id"]
+
+                # Unseen card 3171 arrives for user1
+                _resolve_account_for_email(
+                    db, None, "3171", "Axis Bank", u1_id, "personal", "INR",
+                    hint_account_type="credit_card", sample_merchant="Google Clouds", sample_subject="Upcoming autopay",
+                )
+
+                # User1 sees 3171; User2 does NOT
+                u1_aliases = _api("GET", "/api/card-aliases", token=u1_tok)["card_aliases"]
+                u2_aliases = _api("GET", "/api/card-aliases", token=u2_tok)["card_aliases"]
+                hit = next(a for a in u1_aliases if a["identifier"] == "3171")
+                self.assertIsNone(hit["account_id"])
+                self.assertFalse(any(a["identifier"] == "3171" for a in u2_aliases))
+
+                # User2 gets 404 trying to link User1's alias
+                with self.assertRaises(urllib.error.HTTPError) as ctx_err:
+                    _api("POST", f"/api/card-aliases/{hit['id']}/link", {"account_id": u2_card}, token=u2_tok)
+                self.assertEqual(ctx_err.exception.code, 404)
+
+                # User1 cannot link to User2's private card
+                with self.assertRaises(urllib.error.HTTPError) as ctx_err2:
+                    _api("POST", f"/api/card-aliases/{hit['id']}/link", {"account_id": u2_card}, token=u1_tok)
+                self.assertEqual(ctx_err2.exception.code, 404)
+
+                # Insert a bill using unseen 3171 with autopay_date tomorrow, link 3171 -> u1_card
+                from datetime import date, timedelta
+                tomorrow = (date.today() + timedelta(days=1)).isoformat()
+                with db.write() as conn:
+                    conn.execute("UPDATE accounts SET current_balance = 5000.0 WHERE id = ?", (u1_card,))
+                    bid = conn.execute(
+                        "INSERT INTO bills(account_id, biller_name, bill_type, account_identifier, total_amount_due, paid_amount, "
+                        "currency, due_date, autopay_date, assigned_to_user_id, is_shared, status, source, parse_method, dedup_hash, created_at, updated_at) "
+                        "VALUES (NULL, 'Google Clouds', 'subscription', '3171', 17.88, 0.0, 'INR', ?, ?, ?, 0, 'pending', "
+                        "'email', 'llm', 'alias-bill-3171', '2027-01-01T00:00:00Z', '2027-01-01T00:00:00Z')",
+                        (tomorrow, tomorrow, u1_id),
+                    ).lastrowid
+
+                link_res = _api(
+                    "POST", f"/api/card-aliases/{hit['id']}/link",
+                    {"account_id": u1_card, "reassign_existing": True}, token=u1_tok,
+                )
+                self.assertEqual(link_res["account_id"], u1_card)
+                self.assertEqual(link_res["reassigned_bills"], 1)
+
+                # Future emails with 3171 resolve straight to u1_card
+                resolved = _resolve_account_for_email(db, None, "3171", "Axis Bank", u1_id, "personal", "INR")
+                self.assertEqual(resolved["id"], u1_card)
+
+                # Scheduled autopay bill is hidden by default and visible with include_autopay=1
+                bills_default = _api("GET", "/api/bills?status=active", token=u1_tok)
+                self.assertFalse(any(b["id"] == bid for b in bills_default["bills"]))
+                self.assertGreaterEqual(bills_default["hidden_autopay_count"], 1)
+                bills_all = _api("GET", "/api/bills?status=active&include_autopay=1", token=u1_tok)
+                self.assertTrue(any(b["id"] == bid and b["autopay_state"] == "scheduled" for b in bills_all["bills"]))
+
+                # Clearing autopay_date via API makes it visible immediately
+                _api("POST", f"/api/bills/{bid}/autopay", {"autopay_date": ""}, token=u1_tok)
+                bills_after = _api("GET", "/api/bills?status=active", token=u1_tok)
+                self.assertTrue(any(b["id"] == bid for b in bills_after["bills"]))
+            finally:
+                server.shutdown()
+                server.server_close()
+                db.close()
+
+    def test_transactions_balance_after_maintained_and_unmaintained(self):
+        import urllib.request
+        from hearthledger.server import create_server
+
+        with tempfile.TemporaryDirectory() as td:
+            settings = _make_settings(Path(td), port=0)
+            db = Database(settings.db_path)
+            server = create_server(db, settings)
+            t = threading.Thread(target=server.serve_forever, daemon=True)
+            t.start()
+            try:
+                seed_demo_data(db, settings)
+                base = f"http://127.0.0.1:{server.server_port}"
+
+                def _api(method, path, payload=None, token=""):
+                    headers = {"Content-Type": "application/json"}
+                    if token:
+                        headers["Authorization"] = f"Bearer {token}"
+                    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+                    req = urllib.request.Request(f"{base}{path}", data=data, method=method, headers=headers)
+                    with urllib.request.urlopen(req, timeout=5) as resp:
+                        return json.loads(resp.read().decode("utf-8"))
+
+                u1_tok = _api("POST", "/api/auth/login", {"username": "user1", "password": "demo1234"})["token"]
+                with db.write() as conn:
+                    u1_id = conn.execute("SELECT id FROM users WHERE username = 'user1'").fetchone()["id"]
+                    bank_id = conn.execute("SELECT id FROM accounts WHERE identifier = '4421'").fetchone()["id"]
+                    card_id = conn.execute("SELECT id FROM accounts WHERE identifier = '1234'").fetchone()["id"]
+                    # Clean slate for bank_id so exact balances are deterministic
+                    conn.execute("DELETE FROM transactions WHERE account_id = ?", (bank_id,))
+                    conn.execute("UPDATE accounts SET current_balance = 8258.0 WHERE id = ?", (bank_id,))
+                    conn.execute("UPDATE accounts SET current_balance = NULL WHERE id = ?", (card_id,))
+                    conn.execute(
+                        "INSERT INTO transactions(account_id, owner_user_id, txn_date, txn_time, txn_ts, amount, currency, "
+                        "direction, category_type, category, merchant, description, dedup_hash, is_shared, split_mode, "
+                        "home_share_pct, source, parse_method, available_balance, balance_delta, created_at, updated_at) "
+                        "VALUES (?, ?, '2026-12-31', '10:00', '2026-12-31T04:30:00+00:00', 100.0, 'INR', 'debit', "
+                        "'expense', 'Dining', 'BalTestOld', 'old', 'bt-1', 0, 'joint_covered', 100.0, 'email', 'llm', NULL, -100.0, '2026-12-31T04:30:00Z', '2026-12-31T04:30:00Z')",
+                        (bank_id, u1_id),
+                    )
+                    conn.execute(
+                        "INSERT INTO transactions(account_id, owner_user_id, txn_date, txn_time, txn_ts, amount, currency, "
+                        "direction, category_type, category, merchant, description, dedup_hash, is_shared, split_mode, "
+                        "home_share_pct, source, parse_method, available_balance, balance_delta, created_at, updated_at) "
+                        "VALUES (?, ?, '2026-12-31', '12:00', '2026-12-31T06:30:00+00:00', 418.0, 'INR', 'debit', "
+                        "'expense', 'Shopping', 'BalTestAnchor', 'anchor', 'bt-2', 0, 'joint_covered', 100.0, 'email', 'llm', 7258.0, -418.0, '2026-12-31T06:30:00Z', '2026-12-31T06:30:00Z')",
+                        (bank_id, u1_id),
+                    )
+                    conn.execute(
+                        "INSERT INTO transactions(account_id, owner_user_id, txn_date, txn_time, txn_ts, amount, currency, "
+                        "direction, category_type, category, merchant, description, dedup_hash, is_shared, split_mode, "
+                        "home_share_pct, source, parse_method, available_balance, balance_delta, created_at, updated_at) "
+                        "VALUES (?, ?, '2027-01-01', '09:00', '2027-01-01T03:30:00+00:00', 1000.0, 'INR', 'credit', "
+                        "'credit', 'Credit', 'BalTestNew', 'new', 'bt-3', 0, 'joint_covered', 100.0, 'email', 'llm', NULL, 1000.0, '2027-01-01T03:30:00Z', '2027-01-01T03:30:00Z')",
+                        (bank_id, u1_id),
+                    )
+                    conn.execute(
+                        "INSERT INTO transactions(account_id, owner_user_id, txn_date, txn_time, amount, currency, "
+                        "direction, category_type, category, merchant, description, dedup_hash, is_shared, split_mode, "
+                        "home_share_pct, source, parse_method, created_at, updated_at) "
+                        "VALUES (?, ?, '2027-01-01', '08:00', 250.0, 'INR', 'debit', 'expense', 'Dining', "
+                        "'NoBalCard', 'card', 'bt-4', 0, 'joint_covered', 100.0, 'email', 'llm', '2027-01-01T02:30:00Z', '2027-01-01T02:30:00Z')",
+                        (card_id, u1_id),
+                    )
+
+                res = _api("GET", "/api/transactions?q=BalTest", token=u1_tok)["transactions"]
+                by_m = {x["merchant"]: x for x in res}
+                self.assertEqual(by_m["BalTestNew"]["balance_after"], 8258.0)
+                self.assertEqual(by_m["BalTestNew"]["balance_after_source"], "computed")
+                self.assertEqual(by_m["BalTestAnchor"]["balance_after"], 7258.0)
+                self.assertEqual(by_m["BalTestAnchor"]["balance_after_source"], "email")
+                self.assertEqual(by_m["BalTestOld"]["balance_after"], 7676.0)
+                self.assertEqual(by_m["BalTestOld"]["balance_after_source"], "computed")
+
+                # Filtered search for just oldest row still computes from full account history
+                only_old = _api("GET", "/api/transactions?q=BalTestOld", token=u1_tok)["transactions"]
+                self.assertEqual(only_old[0]["balance_after"], 7676.0)
+
+                # Unmaintained account returns balance_after = None
+                no_bal = _api("GET", "/api/transactions?q=NoBalCard", token=u1_tok)["transactions"]
+                self.assertIsNone(no_bal[0]["balance_after"])
+            finally:
+                server.shutdown()
+                server.server_close()
+                db.close()
+
+    def test_transactions_edit_delete_flip_mark_paid_and_timestamps_update_balances(self):
+        import urllib.request
+        from hearthledger.bookkeeping import commit_statement_import
+        from hearthledger.imap_sync import (
+            _correlate_balance_and_update_account,
+            apply_admin_review_to_email_log,
+            reprocess_email_log,
+        )
+        from hearthledger.parser import ParseResult, ParsedTransaction
+        from hearthledger.server import create_server
+        from hearthledger.timeline import parse_iso_timestamp
+        from hearthledger.transfers import reconcile_internal_transfers
+
+        with tempfile.TemporaryDirectory() as td:
+            settings = _make_settings(Path(td), port=0)
+            db = Database(settings.db_path)
+            server = create_server(db, settings)
+            t = threading.Thread(target=server.serve_forever, daemon=True)
+            t.start()
+            try:
+                seed_demo_data(db, settings)
+                base = f"http://127.0.0.1:{server.server_port}"
+
+                def _api(method, path, payload=None, token=""):
+                    headers = {"Content-Type": "application/json"}
+                    if token:
+                        headers["Authorization"] = f"Bearer {token}"
+                    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+                    req = urllib.request.Request(f"{base}{path}", data=data, method=method, headers=headers)
+                    with urllib.request.urlopen(req, timeout=5) as resp:
+                        return json.loads(resp.read().decode("utf-8"))
+
+                u1_tok = _api("POST", "/api/auth/login", {"username": "user1", "password": "demo1234"})["token"]
+                with db.write() as conn:
+                    bank_id = conn.execute("SELECT id FROM accounts WHERE identifier = '4421'").fetchone()["id"]
+                    card_id = conn.execute("SELECT id FROM accounts WHERE identifier = '1234'").fetchone()["id"]
+                    conn.execute(
+                        "UPDATE accounts SET current_balance = 10000.0, balance_updated_at = '2026-12-30T10:00:00+00:00' WHERE id = ?",
+                        (bank_id,),
+                    )
+                    conn.execute(
+                        "UPDATE accounts SET current_balance = 50000.0, credit_limit = 100000.0, balance_updated_at = '2026-12-30T10:00:00+00:00' WHERE id = ?",
+                        (card_id,),
+                    )
+                    # Add a historical row with balance_delta=None to ensure note-only edit doesn't alter balance
+                    old_txn_id = conn.execute(
+                        "INSERT INTO transactions(account_id, owner_user_id, txn_date, amount, currency, direction, "
+                        "category_type, category, merchant, description, dedup_hash, is_shared, source, parse_method, "
+                        "available_balance, balance_delta, created_at, updated_at) "
+                        "VALUES (?, (SELECT id FROM users WHERE username='user1'), '2026-12-20', 500.0, 'INR', 'debit', "
+                        "'expense', 'Dining', 'OldMeal', 'old', 'hist-null-1', 0, 'email', 'llm', NULL, NULL, "
+                        "'2026-12-20T00:00:00Z', '2026-12-20T00:00:00Z')",
+                        (bank_id,),
+                    ).lastrowid
+
+                # 1) Renaming an account without changing current_balance MUST NOT bump balance_updated_at
+                _api("PUT", f"/api/accounts/{bank_id}", {"name": "Renamed Bank", "current_balance": 10000.0}, token=u1_tok)
+                with db.read() as conn:
+                    b_ts = conn.execute("SELECT balance_updated_at FROM accounts WHERE id = ?", (bank_id,)).fetchone()["balance_updated_at"]
+                self.assertEqual(b_ts, "2026-12-30T10:00:00+00:00")
+
+                # 2) Note-only edit on a row with balance_delta=None MUST NOT change balance
+                _api("PUT", f"/api/transactions/{old_txn_id}", {"notes": "lunch with team"}, token=u1_tok)
+                with db.read() as conn:
+                    self.assertEqual(conn.execute("SELECT current_balance FROM accounts WHERE id = ?", (bank_id,)).fetchone()["current_balance"], 10000.0)
+
+                # 3) Manual txn on 2026-12-31 updates balance and does NOT jump balance_updated_at to wall-clock now
+                created = _api(
+                    "POST",
+                    "/api/transactions",
+                    {
+                        "account_id": bank_id,
+                        "amount": 1000.0,
+                        "txn_date": "2026-12-31",
+                        "txn_time": "09:00",
+                        "direction": "debit",
+                        "category_type": "expense",
+                        "merchant": "Grocer",
+                    },
+                    token=u1_tok,
+                )
+                tid = created["id"]
+                with db.read() as conn:
+                    acct = conn.execute("SELECT current_balance, balance_updated_at FROM accounts WHERE id = ?", (bank_id,)).fetchone()
+                    txn_row = conn.execute("SELECT balance_delta FROM transactions WHERE id = ?", (tid,)).fetchone()
+                self.assertEqual(acct["current_balance"], 9000.0)
+                self.assertEqual(txn_row["balance_delta"], -1000.0)
+                self.assertEqual(acct["balance_updated_at"], parse_iso_timestamp("2026-12-31T09:00:00")[0])
+
+                # A delayed email later on 2026-12-31 (11:00 IST) MUST still update the balance!
+                with db.read() as conn:
+                    bank_dict = dict(conn.execute("SELECT * FROM accounts WHERE id = ?", (bank_id,)).fetchone())
+                ts_iso, ts_ep = parse_iso_timestamp("2026-12-31T11:00:00+05:30")
+                delayed = ParsedTransaction(txn_date="2026-12-31", amount=200.0, direction="debit", category_type="expense", merchant="Cafe")
+                info_del = _correlate_balance_and_update_account(db, bank_dict, delayed, ts_iso, ts_ep)
+                self.assertTrue(info_del["balance_updated"])
+                self.assertEqual(bank_dict["current_balance"], 8800.0)
+
+                # 4) PUT /api/transactions/{id}: changing amount (1000 -> 1500) updates balance 8800 -> 8300
+                _api("PUT", f"/api/transactions/{tid}", {"amount": 1500.0}, token=u1_tok)
+                with db.read() as conn:
+                    self.assertEqual(conn.execute("SELECT current_balance FROM accounts WHERE id = ?", (bank_id,)).fetchone()["current_balance"], 8300.0)
+                    self.assertEqual(conn.execute("SELECT balance_delta FROM transactions WHERE id = ?", (tid,)).fetchone()["balance_delta"], -1500.0)
+
+                # 5) PUT /api/transactions/{id}: flipping direction (debit -> credit) updates balance 8300 -> 11300
+                _api("PUT", f"/api/transactions/{tid}", {"direction": "credit", "category_type": "credit"}, token=u1_tok)
+                with db.read() as conn:
+                    self.assertEqual(conn.execute("SELECT current_balance FROM accounts WHERE id = ?", (bank_id,)).fetchone()["current_balance"], 11300.0)
+                    self.assertEqual(conn.execute("SELECT balance_delta FROM transactions WHERE id = ?", (tid,)).fetchone()["balance_delta"], 1500.0)
+
+                # 6) POST /api/transactions/{id}/category-type on credit card: expense (-500) -> bill_payment (+500) shifts +1000
+                cc_tx = _api(
+                    "POST",
+                    "/api/transactions",
+                    {
+                        "account_id": card_id,
+                        "amount": 500.0,
+                        "txn_date": "2026-12-31",
+                        "direction": "debit",
+                        "category_type": "expense",
+                        "merchant": "Shop",
+                    },
+                    token=u1_tok,
+                )
+                with db.read() as conn:
+                    self.assertEqual(conn.execute("SELECT current_balance FROM accounts WHERE id = ?", (card_id,)).fetchone()["current_balance"], 49500.0)
+                _api("POST", f"/api/transactions/{cc_tx['id']}/category-type", {"category_type": "bill_payment"}, token=u1_tok)
+                with db.read() as conn:
+                    self.assertEqual(conn.execute("SELECT current_balance FROM accounts WHERE id = ?", (card_id,)).fetchone()["current_balance"], 50500.0)
+                    self.assertEqual(conn.execute("SELECT balance_delta FROM transactions WHERE id = ?", (cc_tx["id"],)).fetchone()["balance_delta"], 500.0)
+
+                # 7) DELETE /api/transactions/{id} reverts balance_delta
+                _api("DELETE", f"/api/transactions/{tid}", token=u1_tok)
+                with db.read() as conn:
+                    self.assertEqual(conn.execute("SELECT current_balance FROM accounts WHERE id = ?", (bank_id,)).fetchone()["current_balance"], 9800.0)
+
+                # Deleting historical row with balance_delta=None leaves balance untouched
+                _api("DELETE", f"/api/transactions/{old_txn_id}", token=u1_tok)
+                with db.read() as conn:
+                    self.assertEqual(conn.execute("SELECT current_balance FROM accounts WHERE id = ?", (bank_id,)).fetchone()["current_balance"], 9800.0)
+
+                # 8) POST /api/accounts/{id}/mark-paid records balance_delta and respects paid_date
+                mp = _api("POST", f"/api/accounts/{card_id}/mark-paid", {"paid_date": "2026-12-31", "amount": 2000.0}, token=u1_tok)
+                with db.read() as conn:
+                    self.assertEqual(conn.execute("SELECT current_balance FROM accounts WHERE id = ?", (card_id,)).fetchone()["current_balance"], 52500.0)
+                    self.assertEqual(conn.execute("SELECT balance_delta FROM transactions WHERE id = ?", (mp["transaction_id"],)).fetchone()["balance_delta"], 2000.0)
+                    self.assertEqual(
+                        conn.execute("SELECT balance_updated_at FROM accounts WHERE id = ?", (card_id,)).fetchone()["balance_updated_at"],
+                        parse_iso_timestamp("2026-12-31T00:00:00")[0],
+                    )
+
+                # 9) reconcile_internal_transfers updates credit card balance when flipping payment ack debit/expense -> credit/card_payment
+                with db.write() as conn:
+                    u1_id = conn.execute("SELECT id FROM users WHERE username = 'user1'").fetchone()["id"]
+                    conn.execute("UPDATE accounts SET current_balance = 9800.0 WHERE id = ?", (bank_id,))
+                    conn.execute("UPDATE accounts SET current_balance = 49500.0 WHERE id = ?", (card_id,))
+                    conn.execute(
+                        "INSERT INTO transactions(account_id, owner_user_id, txn_date, amount, currency, direction, "
+                        "category_type, category, merchant, description, dedup_hash, is_shared, source, parse_method, balance_delta, created_at, updated_at) "
+                        "VALUES (?, ?, '2027-01-01', 3000.0, 'INR', 'debit', 'bill_payment', 'Bill Payment', 'Card Payment', 'CC bill paid', 'rc-b1', 0, 'email', 'llm', -3000.0, '2027-01-01T00:00:00Z', '2027-01-01T00:00:00Z')",
+                        (bank_id, u1_id),
+                    )
+                    rc_card_id = conn.execute(
+                        "INSERT INTO transactions(account_id, owner_user_id, txn_date, amount, currency, direction, "
+                        "category_type, category, merchant, description, dedup_hash, is_shared, source, parse_method, balance_delta, created_at, updated_at) "
+                        "VALUES (?, ?, '2027-01-01', 3000.0, 'INR', 'debit', 'expense', 'General', 'Payment Received', 'Payment received on card', 'rc-c1', 0, 'email', 'llm', -3000.0, '2027-01-01T00:00:00Z', '2027-01-01T00:00:00Z')",
+                        (card_id, u1_id),
+                    ).lastrowid
+                reconcile_internal_transfers(db)
+                with db.read() as conn:
+                    self.assertEqual(conn.execute("SELECT current_balance FROM accounts WHERE id = ?", (card_id,)).fetchone()["current_balance"], 55500.0)
+                    self.assertEqual(conn.execute("SELECT balance_delta FROM transactions WHERE id = ?", (rc_card_id,)).fetchone()["balance_delta"], 3000.0)
+
+                # 10) apply_admin_review_to_email_log adjusts balance when available_balance is None
+                with db.write() as conn:
+                    elog_id = conn.execute(
+                        "INSERT INTO email_logs(message_id, sender, subject, body_preview, raw_body, status, parse_method, received_at, created_at) "
+                        "VALUES ('msg-rev-1', 'alerts@example.com', 'Card Spend', 'Spent 400', 'Spent 400', 'parsed_txn', 'llm', '2027-01-01T10:00:00+05:30', '2027-01-01T04:30:00Z')"
+                    ).lastrowid
+                    rev_txn_id = conn.execute(
+                        "INSERT INTO transactions(account_id, owner_user_id, txn_date, amount, currency, direction, "
+                        "category_type, category, merchant, description, dedup_hash, is_shared, source, parse_method, balance_delta, raw_email_id, created_at, updated_at) "
+                        "VALUES (?, ?, '2027-01-01', 400.0, 'INR', 'debit', 'expense', 'Dining', 'RevShop', 'Spent 400', 'rev-1', 0, 'email', 'llm', -400.0, ?, '2027-01-01T04:30:00Z', '2027-01-01T04:30:00Z')",
+                        (bank_id, u1_id, elog_id),
+                    ).lastrowid
+                    conn.execute("UPDATE email_logs SET linked_txn_id = ? WHERE id = ?", (rev_txn_id, elog_id))
+                    conn.execute("UPDATE accounts SET current_balance = 9400.0 WHERE id = ?", (bank_id,))
+                apply_admin_review_to_email_log(
+                    db,
+                    settings,
+                    int(elog_id),
+                    expected_json={
+                        "kind": "transaction",
+                        "transaction": {
+                            "txn_date": "2027-01-01",
+                            "amount": 400.0,
+                            "currency": "INR",
+                            "direction": "credit",
+                            "category_type": "credit",
+                            "category": "Credit",
+                            "merchant": "RevShop",
+                        },
+                    },
+                    apply_to_ledger=True,
+                    save_as_example=False,
+                )
+                with db.read() as conn:
+                    self.assertEqual(conn.execute("SELECT current_balance FROM accounts WHERE id = ?", (bank_id,)).fetchone()["current_balance"], 10200.0)
+                    self.assertEqual(conn.execute("SELECT balance_delta FROM transactions WHERE id = ?", (rev_txn_id,)).fetchone()["balance_delta"], 400.0)
+
+                # 11) reprocess_email_log reverts old account balance when account_id changes
+                with db.write() as conn:
+                    conn.execute("UPDATE accounts SET current_balance = 10200.0, balance_updated_at = '2027-01-01T00:00:00+00:00' WHERE id = ?", (bank_id,))
+                    conn.execute("UPDATE accounts SET current_balance = 55500.0, balance_updated_at = '2027-01-01T00:00:00+00:00' WHERE id = ?", (card_id,))
+                    mb_id = conn.execute(
+                        "INSERT INTO mailboxes(label, owner_type, owner_user_id, imap_host, imap_port, imap_user, created_at) "
+                        "VALUES ('Joint', 'joint', NULL, 'imap.example.com', 993, 'joint@example.com', '2027-01-01T00:00:00Z')"
+                    ).lastrowid
+                    elog2_id = conn.execute(
+                        "INSERT INTO email_logs(mailbox_id, message_id, sender, subject, body_preview, raw_body, status, parse_method, received_at, created_at) "
+                        "VALUES (?, 'msg-move-1', 'alerts@example.com', 'Reprocess Move', 'Spent 700', 'Spent 700', 'parsed_txn', 'llm', '2027-01-01T12:00:00+05:30', '2027-01-01T06:30:00Z')",
+                        (mb_id,),
+                    ).lastrowid
+                    move_txn_id = conn.execute(
+                        "INSERT INTO transactions(account_id, owner_user_id, txn_date, txn_time, txn_ts, amount, currency, direction, "
+                        "category_type, category, merchant, description, dedup_hash, is_shared, source, parse_method, balance_delta, raw_email_id, created_at, updated_at) "
+                        "VALUES (?, ?, '2027-01-01', '12:00', '2027-01-01T06:30:00+00:00', 700.0, 'INR', 'debit', 'expense', 'Shopping', 'MoveShop', 'Spent 700', 'move-1', 0, 'email', 'llm', -700.0, ?, '2027-01-01T06:30:00Z', '2027-01-01T06:30:00Z')",
+                        (bank_id, u1_id, elog2_id),
+                    ).lastrowid
+                    conn.execute("UPDATE email_logs SET linked_txn_id = ? WHERE id = ?", (move_txn_id, elog2_id))
+                    conn.execute("UPDATE accounts SET current_balance = 9500.0 WHERE id = ?", (bank_id,))
+
+                fake_llm = ParseResult(
+                    kind="transaction",
+                    transaction=ParsedTransaction(
+                        txn_date="2027-01-01",
+                        txn_time="12:00",
+                        amount=700.0,
+                        currency="INR",
+                        direction="debit",
+                        category_type="expense",
+                        category="Shopping",
+                        merchant="MoveShop",
+                        account_identifier="1234",
+                    ),
+                    parse_method="llm",
+                    llm_model="mock-llm",
+                )
+                from unittest.mock import patch
+                with patch("hearthledger.imap_sync.parse_email_with_openrouter", return_value=fake_llm):
+                    reprocess_email_log(db, settings, int(elog2_id))
+                with db.read() as conn:
+                    self.assertEqual(conn.execute("SELECT current_balance FROM accounts WHERE id = ?", (bank_id,)).fetchone()["current_balance"], 10200.0)
+                    self.assertEqual(conn.execute("SELECT current_balance FROM accounts WHERE id = ?", (card_id,)).fetchone()["current_balance"], 54800.0)
+
+                # 12) commit_statement_import updates account balance & records balance_delta
+                with db.write() as conn:
+                    conn.execute("UPDATE accounts SET current_balance = 10000.0, balance_updated_at = '2027-01-01T00:00:00+00:00' WHERE id = ?", (bank_id,))
+                commit_statement_import(
+                    db,
+                    u1_id,
+                    account_id=bank_id,
+                    rows=[
+                        {"txn_date": "2027-01-02", "amount": 250.0, "direction": "debit", "merchant": "CsvCafe", "reference_id": "csv-r1"},
+                        {"txn_date": "2027-01-02", "amount": 1000.0, "direction": "credit", "merchant": "CsvRefund", "reference_id": "csv-r2"},
+                    ],
+                )
+                with db.read() as conn:
+                    self.assertEqual(conn.execute("SELECT current_balance FROM accounts WHERE id = ?", (bank_id,)).fetchone()["current_balance"], 10750.0)
+                    d1 = conn.execute("SELECT balance_delta FROM transactions WHERE reference_id = 'csv-r1'").fetchone()["balance_delta"]
+                    d2 = conn.execute("SELECT balance_delta FROM transactions WHERE reference_id = 'csv-r2'").fetchone()["balance_delta"]
+                self.assertEqual(d1, -250.0)
+                self.assertEqual(d2, 1000.0)
+            finally:
+                server.shutdown()
+                server.server_close()
                 db.close()
 
 

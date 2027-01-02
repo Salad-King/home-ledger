@@ -141,18 +141,21 @@ def validate_and_normalize_example_json(raw: Any) -> dict[str, Any]:
     bill_type = str(b.get("bill_type") or "other").strip().lower()
     if bill_type not in VALID_BILL_TYPES:
         bill_type = "other"
-    return {
-        "kind": "bill",
-        "bill": {
-            "biller_name": str(b.get("biller_name") or "Bill").strip()[:80],
-            "bill_type": bill_type,
-            "account_identifier": str(b.get("account_identifier") or "").strip()[:24],
-            "total_amount_due": total_due,
-            "minimum_amount_due": min_due,
-            "currency": str(b.get("currency") or "INR").strip().upper()[:6],
-            "due_date": due_date,
-        },
+    autopay_date = str(b.get("autopay_date") or "").strip()[:10]
+    if autopay_date and not re.match(r"^\d{4}-\d{2}-\d{2}$", autopay_date):
+        raise ValueError("bill.autopay_date must be YYYY-MM-DD when provided")
+    out_bill: dict[str, Any] = {
+        "biller_name": str(b.get("biller_name") or "Bill").strip()[:80],
+        "bill_type": bill_type,
+        "account_identifier": str(b.get("account_identifier") or "").strip()[:24],
+        "total_amount_due": total_due,
+        "minimum_amount_due": min_due,
+        "currency": str(b.get("currency") or "INR").strip().upper()[:6],
+        "due_date": due_date,
     }
+    if autopay_date:
+        out_bill["autopay_date"] = autopay_date
+    return {"kind": "bill", "bill": out_bill}
 
 
 DEFAULT_SEED_EXAMPLES: list[dict[str, Any]] = [
@@ -223,6 +226,43 @@ DEFAULT_SEED_EXAMPLES: list[dict[str, Any]] = [
                 "reference_id": "000000000101",
                 "account_identifier": "2222",
                 "institution": "Axis Bank",
+            },
+        },
+    },
+    {
+        "sender_email": "alerts@axis.bank.in",
+        "name": "Axis Bank Upcoming Autopay E-Mandate",
+        "subject_pattern": "upcoming autopay",
+        "processing_context": (
+            "Upcoming e-mandate pre-debit notice (not yet charged). "
+            "Treat Max Limit as the mandate cap, NOT minimum_amount_due."
+        ),
+        "sample_email": (
+            "Subject: Upcoming autopay transaction on your Axis Bank Card\n"
+            "From: Axis Bank Alerts <alerts@axis.bank.in>\n\n"
+            "01-01-2027\n"
+            "Dear Customer,\n\n"
+            "Here's a summary of the upcoming autopay transaction as per the e-mandate "
+            "setup by you on your Axis Bank Card:\n"
+            "Transaction Amount:\nINR 199.00\n"
+            "Merchant Name:\nExample Cloud\n"
+            "To Be Debited By:\n03-01-2027\n"
+            "Max Limit:\nINR 199.00\n"
+            "Axis Bank Card No.\nXX4444\n"
+            "Autopay ID:\nDEMO00AUTO\n"
+            "Please keep sufficient limit/balance on the card/account to process the auto debit."
+        ),
+        "expected_json": {
+            "kind": "bill",
+            "bill": {
+                "biller_name": "Example Cloud",
+                "bill_type": "subscription",
+                "account_identifier": "4444",
+                "total_amount_due": 199.0,
+                "minimum_amount_due": None,
+                "currency": "INR",
+                "due_date": "2027-01-03",
+                "autopay_date": "2027-01-03",
             },
         },
     },

@@ -11,6 +11,81 @@ from .notifier import deliver_user_alert
 
 logger = logging.getLogger(__name__)
 PAYMENT_TOLERANCE = 1.0
+AUTOPAY_GRACE_DAYS = 1
+
+
+def evaluate_autopay_bill(
+    bill: dict[str, Any],
+    account_balance: float | None = None,
+    today: date | None = None,
+) -> dict[str, Any]:
+    """Decide whether an autopay bill should surface in Bills and trigger reminders.
+
+    Rules:
+    - Manual bills (no autopay_date) and paid bills are always visible/standard.
+    - Unpaid/partial autopay bills stay hidden while scheduled, EXCEPT when:
+      1. Account balance is known and strictly less than the remaining autopay amount (`low_balance`).
+      2. Today is beyond `autopay_date + AUTOPAY_GRACE_DAYS` (`autopay_overdue`).
+    """
+    autopay_raw = (bill.get("autopay_date") or "").strip()[:10]
+    if not autopay_raw:
+        return {
+            "is_autopay": False,
+            "actionable": True,
+            "state": "paid" if bill.get("status") == "paid" else "manual",
+            "reason": "",
+            "days_since_autopay": None,
+            "account_balance": float(account_balance) if account_balance is not None else None,
+        }
+    if bill.get("status") == "paid":
+        return {
+            "is_autopay": True,
+            "actionable": True,
+            "state": "paid",
+            "reason": f"Autopay {autopay_raw}",
+            "days_since_autopay": None,
+            "account_balance": float(account_balance) if account_balance is not None else None,
+        }
+
+    today_dt = today or date.today()
+    remaining = round(max(0.0, float(bill.get("total_amount_due") or 0.0) - float(bill.get("paid_amount") or 0.0)), 2)
+    bal_f = float(account_balance) if account_balance is not None else None
+    days_since: int | None = None
+    try:
+        ap_dt = date.fromisoformat(autopay_raw)
+        days_since = (today_dt - ap_dt).days
+    except ValueError:
+        ap_dt = None
+
+    if bal_f is not None and bal_f + 1e-6 < remaining:
+        return {
+            "is_autopay": True,
+            "actionable": True,
+            "state": "low_balance",
+            "reason": (
+                f"Low balance ({format_money(bal_f, bill.get('currency') or 'INR')} "
+                f"< {format_money(remaining, bill.get('currency') or 'INR')}) for autopay on {autopay_raw}"
+            ),
+            "days_since_autopay": days_since,
+            "account_balance": bal_f,
+        }
+    if days_since is not None and days_since > AUTOPAY_GRACE_DAYS:
+        return {
+            "is_autopay": True,
+            "actionable": True,
+            "state": "autopay_overdue",
+            "reason": f"Autopay scheduled for {autopay_raw} has not cleared ({days_since}d past)",
+            "days_since_autopay": days_since,
+            "account_balance": bal_f,
+        }
+    return {
+        "is_autopay": True,
+        "actionable": False,
+        "state": "scheduled",
+        "reason": f"Autopay scheduled for {autopay_raw}",
+        "days_since_autopay": days_since,
+        "account_balance": bal_f,
+    }
 
 
 def format_money(amount: float, currency: str = "INR") -> str:
@@ -79,10 +154,17 @@ def match_transaction_to_bills(
             pass
 
         score = 0
+        is_bill_payment = txn["category_type"] == "bill_payment"
+        txn_acct_id = _norm(txn["acct_identifier"])
+        txn_merchant_norm = _norm(txn["merchant"])
         bill_id_tok = _norm(bill["account_identifier"])
         biller_tokens = [tok for tok in re.split(r"[^a-z0-9]+", bill["biller_name"].lower()) if len(tok) >= 3]
-        # Remove generic words and handle simple plurals (e.g. "clouds" <-> "cloud")
-        generic = {"credit", "card", "bill", "bank", "loan", "emi", "payment", "utility", "subscription", "other", "reminder"}
+        # Remove generic/corporate words and handle simple plurals (e.g. "clouds" <-> "cloud")
+        generic = {
+            "credit", "card", "bill", "bank", "loan", "emi", "payment",
+            "utility", "subscription", "other", "reminder",
+            "ltd", "limited", "pvt", "private", "inc", "corp", "llc", "llp",
+        }
         specific_tokens = []
         for t in biller_tokens:
             if t in generic:
@@ -91,11 +173,27 @@ def match_transaction_to_bills(
             if len(t) >= 4 and t.endswith("s"):
                 specific_tokens.append(t[:-1])
 
-        if bill_id_tok and len(bill_id_tok) >= 3 and bill_id_tok in txn_norm:
+        # For ordinary expense debits, match biller tokens against merchant (not bank account boilerplate
+        # in the description like "debited from Axis Bank A/c XX1708").
+        biller_haystack = txn_norm if (is_bill_payment or bill["bill_type"] == "credit_card") else txn_merchant_norm
+        biller_hit = bool(specific_tokens and any(tok in biller_haystack for tok in specific_tokens))
+        raw_bill_id_hit = bool(bill_id_tok and len(bill_id_tok) >= 3 and bill_id_tok in txn_norm)
+        # Never let a debit transaction's OWN source account last-4 satisfy bill matching unless it is
+        # an explicit bill_payment; for non-bill-payment expenses, require biller_hit too so random
+        # card/bank spends don't clear an unrelated scheduled bill on the same card/account.
+        bill_id_hit = raw_bill_id_hit and (
+            is_bill_payment
+            or (
+                bill_id_tok != txn_acct_id
+                and (biller_hit or (txn["category_type"] == "self_transfer" and bill["bill_type"] == "credit_card"))
+            )
+        )
+
+        if bill_id_hit:
             score += 3
-        if specific_tokens and any(tok in txn_norm for tok in specific_tokens):
+        if biller_hit:
             score += 2
-        if txn["category_type"] == "bill_payment":
+        if is_bill_payment:
             score += 1
         # Exact total-amount match on the same account/biller boosts confidence
         if abs(float(txn["amount"]) - float(bill["total_amount_due"])) <= PAYMENT_TOLERANCE:
@@ -103,7 +201,7 @@ def match_transaction_to_bills(
         elif bill["minimum_amount_due"] and abs(float(txn["amount"]) - float(bill["minimum_amount_due"])) <= PAYMENT_TOLERANCE:
             score += 1
 
-        # Require strong match (at least bill_id hit OR specific biller + bill_payment cue)
+        # Require strong match (explicit bill_payment + id/biller, OR biller + amount/other-account-id)
         if score < 3:
             continue
 
@@ -230,8 +328,10 @@ def run_daily_bill_reminders(
     with db.read() as conn:
         rows = conn.execute(
             """
-            SELECT b.*, u.username, u.display_name, u.ntfy_topic, u.telegram_chat_id, u.webhook_url
+            SELECT b.*, a.current_balance AS account_balance,
+                   u.username, u.display_name, u.ntfy_topic, u.telegram_chat_id, u.webhook_url
             FROM bills b
+            LEFT JOIN accounts a ON a.id = b.account_id
             LEFT JOIN users u ON u.id = b.assigned_to_user_id
             WHERE b.status IN ('pending', 'partial')
             ORDER BY b.due_date ASC
@@ -251,6 +351,10 @@ def run_daily_bill_reminders(
             except ValueError:
                 pass
 
+        ap_eval = evaluate_autopay_bill(bill, bill.get("account_balance"), today=today_date)
+        if ap_eval["is_autopay"] and not ap_eval["actionable"]:
+            continue
+
         if not force and bill.get("last_alerted_date") == today:
             continue
 
@@ -263,7 +367,13 @@ def run_daily_bill_reminders(
         total_due = float(bill["total_amount_due"])
         cur = bill["currency"]
 
-        if days_left < 0:
+        if ap_eval["state"] == "low_balance":
+            urgency = f"Low balance for autopay on {bill['autopay_date']}"
+            priority = "urgent"
+        elif ap_eval["state"] == "autopay_overdue":
+            urgency = f"Autopay missed ({bill['autopay_date']})"
+            priority = "urgent"
+        elif days_left < 0:
             urgency = f"OVERDUE by {abs(days_left)} day(s)"
             priority = "urgent"
         elif days_left == 0:
@@ -277,7 +387,9 @@ def run_daily_bill_reminders(
             priority = "default"
 
         title = f"Bill Due: {bill['biller_name']} — {format_money(remaining, cur)}"
-        parts = [f"{urgency}."]
+        if ap_eval["state"] == "low_balance":
+            title = f"Low Balance for Autopay: {bill['biller_name']} — {format_money(remaining, cur)}"
+        parts = [f"{ap_eval['reason']}." if ap_eval["is_autopay"] and ap_eval["reason"] else f"{urgency}."]
         if float(bill["paid_amount"]) > 0:
             parts.append(
                 f"Remaining total balance: {format_money(remaining, cur)} "

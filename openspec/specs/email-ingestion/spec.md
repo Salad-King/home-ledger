@@ -96,3 +96,16 @@ The system SHALL expose `POST /api/email-logs/{id}/reprocess` (admin-only) to re
 - **GIVEN** an email log entry exists with a linked transaction wrongly marked `credit`
 - **WHEN** the admin calls `POST /api/email-logs/{id}/reprocess`
 - **THEN** the email is re-parsed via LLM with matching sender examples and account balance context, and the linked transaction is updated in-place
+
+### Requirement: Email Processing Log Search and Filtering
+The system SHALL support admin-only query parameters on `GET /api/email-logs`: `q` (multi-term case-insensitive AND search across subject, sender, body preview, raw body, status, parse method, parsed JSON, detail, mailbox label/user, and owner email/name), `user_email` (exact case-insensitive match on mailbox `imap_user` or owner `email`), `mailbox_id`, `status`, `parse_method`, and `limit` (clamped to `1–200`, default `80`), returning `total_matched` alongside `logs` and overall `stats`. The **Recent Email Processing Log** UI SHALL expose a search input, user email/status/parser dropdowns, and a `Clear` button.
+
+#### Scenario: Admin searches email logs by multiple terms
+- **GIVEN** email logs exist for multiple banks and amounts
+- **WHEN** the admin queries `GET /api/email-logs?q=axis%20ref999` where `ref999` appears only in `raw_body`
+- **THEN** only matching rows containing both terms are returned with `total_matched` reflecting the filtered count
+
+#### Scenario: Admin filters email logs by user email
+- **GIVEN** mailboxes belong to `u1@example.com` and `u2@example.com`
+- **WHEN** the admin queries `GET /api/email-logs?user_email=u1@example.com`
+- **THEN** only email logs ingested from `u1@example.com` (or owned by that user email) are returned

@@ -12,7 +12,7 @@ from email.message import Message
 from email.utils import parsedate_to_datetime
 from typing import Any
 
-from .billing import format_money, match_all_pending_bills, match_transaction_to_bills
+from .billing import evaluate_autopay_bill, format_money, match_all_pending_bills, match_transaction_to_bills
 from .config import Settings
 from .db import Database, local_today, utc_now
 from .examples import (
@@ -136,6 +136,93 @@ def extract_email_text(msg: Message) -> str:
     return ""
 
 
+def _lookup_card_alias_account(
+    db: Database,
+    ident_low: str,
+    default_owner_type: str,
+    default_owner_user_id: int | None,
+) -> dict[str, Any] | None:
+    if not ident_low:
+        return None
+    with db.read() as conn:
+        if default_owner_type == "joint":
+            row = conn.execute(
+                """
+                SELECT a.*
+                FROM card_aliases ca
+                JOIN accounts a ON a.id = ca.account_id
+                WHERE LOWER(ca.identifier) = ? AND ca.account_id IS NOT NULL AND a.is_active = 1
+                ORDER BY ca.id DESC LIMIT 1
+                """,
+                (ident_low,),
+            ).fetchone()
+        else:
+            row = conn.execute(
+                """
+                SELECT a.*
+                FROM card_aliases ca
+                JOIN accounts a ON a.id = ca.account_id
+                WHERE LOWER(ca.identifier) = ? AND ca.account_id IS NOT NULL AND a.is_active = 1
+                  AND (ca.is_shared = 1 OR ca.owner_user_id = ?)
+                  AND (a.owner_type = 'joint' OR a.owner_user_id = ?)
+                ORDER BY CASE WHEN ca.owner_user_id = ? THEN 0 ELSE 1 END, ca.id DESC LIMIT 1
+                """,
+                (ident_low, default_owner_user_id, default_owner_user_id, default_owner_user_id),
+            ).fetchone()
+    return dict(row) if row else None
+
+
+def _record_unseen_card_alias(
+    db: Database,
+    identifier: str,
+    institution: str,
+    sample_merchant: str,
+    sample_subject: str,
+    owner_user_id: int | None,
+    owner_type: str,
+) -> None:
+    ident = (identifier or "").strip().upper()
+    if len(ident) < 4 or not ident[-4:].isdigit():
+        return
+    ident4 = ident[-4:]
+    is_shared = 1 if owner_type == "joint" else 0
+    eff_uid = None if is_shared else owner_user_id
+    alias_key = f"{ident4}|{eff_uid or 0}|{is_shared}"
+    now = utc_now()
+    with db.write() as conn:
+        existing = conn.execute(
+            "SELECT id FROM card_aliases WHERE alias_key = ?",
+            (alias_key,),
+        ).fetchone()
+        if existing:
+            conn.execute(
+                "UPDATE card_aliases SET last_seen_at = ?, "
+                "institution = CASE WHEN institution = '' THEN ? ELSE institution END, "
+                "sample_merchant = CASE WHEN sample_merchant = '' THEN ? ELSE sample_merchant END, "
+                "sample_subject = CASE WHEN sample_subject = '' THEN ? ELSE sample_subject END "
+                "WHERE id = ?",
+                (now, (institution or "")[:60], (sample_merchant or "")[:80], (sample_subject or "")[:120], existing["id"]),
+            )
+        else:
+            conn.execute(
+                "INSERT OR IGNORE INTO card_aliases("
+                "alias_key, identifier, account_id, institution, sample_merchant, sample_subject, "
+                "owner_user_id, is_shared, first_seen_at, last_seen_at"
+                ") VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    alias_key,
+                    ident4,
+                    (institution or "")[:60],
+                    (sample_merchant or "")[:80],
+                    (sample_subject or "")[:120],
+                    eff_uid,
+                    is_shared,
+                    now,
+                    now,
+                ),
+            )
+
+
 def _resolve_account_for_email(
     db: Database,
     mailbox: dict[str, Any] | None,
@@ -145,12 +232,15 @@ def _resolve_account_for_email(
     default_owner_type: str,
     currency: str,
     hint_account_type: str = "bank",
+    sample_merchant: str = "",
+    sample_subject: str = "",
 ) -> dict[str, Any]:
     """Match an incoming parsed email to an existing account, or auto-create a fallback.
 
     When a mailbox is marked 'joint' (e.g. one shared inbox receiving cards for USER1, USER2,
     and JOINT), exact last-4 identifier matching checks ALL active accounts so `1234` routes
     to Card A (USER1), `2345` to Card B (USER2), and `9012` to Joint automatically.
+    Also checks user-linked `card_aliases` and records unseen 4-digit cards for manual linking.
     """
     with db.read() as conn:
         if default_owner_type == "joint":
@@ -178,6 +268,23 @@ def _resolve_account_for_email(
                 for a in acct_list:
                     if a.get("identifier") and a["identifier"].lower() == ident:
                         return a
+
+    # 1b. Check user-linked card aliases (virtual/tokenized cards mapped to an existing account)
+    if account_identifier:
+        ident_low = account_identifier.strip().lower()
+        aliased = _lookup_card_alias_account(db, ident_low, default_owner_type, default_owner_user_id)
+        if aliased:
+            return aliased
+        # Unseen 4-digit card/account identifier — record for user linking in Accounts tab
+        _record_unseen_card_alias(
+            db,
+            account_identifier,
+            institution,
+            sample_merchant,
+            sample_subject,
+            default_owner_user_id,
+            default_owner_type,
+        )
 
     # 2. Institution name match (prefers personal when personal mailbox)
     if institution:
@@ -252,6 +359,9 @@ def _find_candidate_account(
             a_id = (a.get("identifier") or "").strip().lower()
             if a_id and a_id == ident:
                 return a
+        aliased = _lookup_card_alias_account(db, ident, owner_type, owner_user_id)
+        if aliased:
+            return aliased
     if mailbox and mailbox.get("default_account_id"):
         for a in rows:
             if a["id"] == mailbox["default_account_id"]:
@@ -426,6 +536,123 @@ def _compute_balance_delta(account_type: str, direction: str, category_type: str
             return -amt
         return 0.0
     return amt if direction == "credit" else -amt
+
+
+def _date_or_ts_to_utc_iso(txn_date: str = "", txn_time: str = "", txn_ts: str = "") -> str:
+    """Convert a transaction's explicit timestamp or local date/time into a UTC ISO string."""
+    if txn_ts:
+        parsed = parse_iso_timestamp(txn_ts)
+        if parsed:
+            return parsed[0]
+    d = (txn_date or "").strip()[:10]
+    if not d:
+        return ""
+    hhmm = (txn_time or "").strip()[:5]
+    raw = f"{d}T{hhmm}:00" if hhmm else f"{d}T00:00:00"
+    parsed = parse_iso_timestamp(raw)
+    return parsed[0] if parsed else ""
+
+
+def _advance_balance_updated_at(existing_ts: str | None, candidate_ts: str | None) -> str | None:
+    """Advance balance_updated_at only when candidate_ts is chronologically >= existing_ts."""
+    cand_raw = (candidate_ts or "").strip()
+    ex_raw = (existing_ts or "").strip()
+    if not cand_raw:
+        return ex_raw or None
+    cand = parse_iso_timestamp(cand_raw)
+    if not cand:
+        return ex_raw or None
+    if not ex_raw:
+        return cand[0]
+    ex = parse_iso_timestamp(ex_raw)
+    if not ex or cand[1] >= ex[1]:
+        return cand[0]
+    return ex_raw
+
+
+def _revert_txn_balance_delta(
+    conn: Any,
+    account_id: int,
+    old_balance_delta: float | None,
+    available_balance: float | None = None,
+) -> float | None:
+    """Revert a previously applied transaction delta from accounts.current_balance."""
+    if old_balance_delta is None or available_balance is not None:
+        return None
+    old_d = float(old_balance_delta)
+    if abs(old_d) <= 0.001:
+        return None
+    acct = conn.execute(
+        "SELECT current_balance FROM accounts WHERE id = ?",
+        (int(account_id),),
+    ).fetchone()
+    if not acct or acct["current_balance"] is None:
+        return None
+    new_bal = round(float(acct["current_balance"]) - old_d, 2)
+    conn.execute(
+        "UPDATE accounts SET current_balance = ? WHERE id = ?",
+        (new_bal, int(account_id)),
+    )
+    return new_bal
+
+
+def _reconcile_txn_balance_change(
+    conn: Any,
+    account_id: int,
+    *,
+    old_balance_delta: float | None,
+    available_balance: float | None,
+    new_direction: str,
+    new_category_type: str,
+    new_amount: float,
+    new_transfer_kind: str = "",
+    txn_ts: str = "",
+    txn_date: str = "",
+    txn_time: str = "",
+    allow_initial_apply: bool = False,
+) -> float | None:
+    """Atomically adjust accounts.current_balance when an existing transaction changes.
+
+    Returns the updated balance_delta value to persist on the transaction row.
+    """
+    if available_balance is not None:
+        return old_balance_delta
+    acct = conn.execute(
+        "SELECT account_type, current_balance, balance_updated_at FROM accounts WHERE id = ?",
+        (int(account_id),),
+    ).fetchone()
+    if not acct or acct["current_balance"] is None:
+        return old_balance_delta
+    new_delta = _compute_balance_delta(
+        acct["account_type"] or "bank",
+        new_direction,
+        new_category_type,
+        new_amount,
+        new_transfer_kind,
+    )
+    cur_bal = float(acct["current_balance"])
+    if old_balance_delta is not None:
+        net_change = round(new_delta - float(old_balance_delta), 2)
+        if abs(net_change) > 0.001:
+            conn.execute(
+                "UPDATE accounts SET current_balance = ? WHERE id = ?",
+                (round(cur_bal + net_change, 2), int(account_id)),
+            )
+        return new_delta
+    if not allow_initial_apply or abs(new_delta) <= 0.001:
+        return None
+    cand_iso = _date_or_ts_to_utc_iso(txn_date, txn_time, txn_ts)
+    acct_ts = (acct["balance_updated_at"] or "").strip()
+    acct_ep = parse_iso_timestamp(acct_ts)[1] if acct_ts else None
+    cand_ep = parse_iso_timestamp(cand_iso)[1] if cand_iso else None
+    if acct_ep is not None and (cand_ep is None or cand_ep < acct_ep):
+        return None
+    new_ts = _advance_balance_updated_at(acct_ts, cand_iso)
+    conn.execute(
+        "UPDATE accounts SET current_balance = ?, balance_updated_at = ? WHERE id = ?",
+        (round(cur_bal + new_delta, 2), new_ts, int(account_id)),
+    )
+    return new_delta
 
 
 def _correlate_balance_and_update_account(
@@ -847,7 +1074,8 @@ def process_email_message(
             else ("investment" if t.category_type == "investment" else "bank")
         )
         account = _resolve_account_for_email(
-            db, mailbox, t.account_identifier, t.institution, eff_owner_user_id, eff_owner_type, t.currency, hint_account_type=hint_type
+            db, mailbox, t.account_identifier, t.institution, eff_owner_user_id, eff_owner_type, t.currency,
+            hint_account_type=hint_type, sample_merchant=t.merchant, sample_subject=subject,
         )
         # Ensure available_balance is captured and resolve full UTC timestamp (body -> email Date header -> LLM)
         if t.available_balance is None:
@@ -955,6 +1183,8 @@ def process_email_message(
         eff_owner_type,
         b.currency,
         hint_account_type="credit_card" if b.bill_type == "credit_card" else "bank",
+        sample_merchant=b.biller_name,
+        sample_subject=subject,
     )
     dedup_hash = compute_bill_dedup_hash(b.biller_name, b.account_identifier, b.due_date, b.total_amount_due)
     with db.read() as conn:
@@ -975,13 +1205,13 @@ def process_email_message(
                 assigned_user_id = int(first_u["id"]) if first_u else None
 
     is_shared = 1 if account["owner_type"] == "joint" else 0
-    log_id = _log_email("parsed_bill", f"{b.biller_name} total={b.total_amount_due} due={b.due_date}")
+    log_id = _log_email("parsed_bill", f"{b.biller_name} total={b.total_amount_due} due={b.due_date}" + (f" autopay={b.autopay_date}" if b.autopay_date else ""))
     with db.write() as conn:
         cur = conn.execute(
             "INSERT INTO bills(account_id, biller_name, bill_type, account_identifier, statement_key, "
-            "total_amount_due, minimum_amount_due, paid_amount, currency, due_date, assigned_to_user_id, "
+            "total_amount_due, minimum_amount_due, paid_amount, currency, due_date, autopay_date, assigned_to_user_id, "
             "is_shared, status, source, parse_method, dedup_hash, raw_email_id, created_at, updated_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, 0.0, ?, ?, ?, ?, 'pending', 'email', ?, ?, ?, ?, ?)",
+            "VALUES (?, ?, ?, ?, ?, ?, ?, 0.0, ?, ?, ?, ?, ?, 'pending', 'email', ?, ?, ?, ?, ?)",
             (
                 account["id"],
                 b.biller_name,
@@ -992,6 +1222,7 @@ def process_email_message(
                 b.minimum_amount_due,
                 b.currency,
                 b.due_date,
+                b.autopay_date or "",
                 assigned_user_id,
                 is_shared,
                 b.parse_method,
@@ -1012,7 +1243,7 @@ def process_email_message(
     # Check if an already-ingested autopay/debit transaction already paid this bill!
     pre_matched = match_all_pending_bills(db, settings)
     with db.read() as conn:
-        bill_after = conn.execute("SELECT status FROM bills WHERE id = ?", (bill_id,)).fetchone()
+        bill_after = conn.execute("SELECT status, total_amount_due, paid_amount, currency, autopay_date FROM bills WHERE id = ?", (bill_id,)).fetchone()
     if bill_after and bill_after["status"] == "paid":
         return {
             "status": "parsed_bill",
@@ -1028,17 +1259,33 @@ def process_email_message(
             "email_log_id": log_id,
         }
 
-    if target_user:
-        title = f"New Bill: {b.biller_name} ({format_money(b.total_amount_due, b.currency)})"
-        msg = (
-            f"Total amount due: {format_money(b.total_amount_due, b.currency)}, due on {b.due_date}."
-            + (
-                f" (Minimum due {format_money(b.minimum_amount_due, b.currency)} noted, daily alerts track total due.)"
-                if b.minimum_amount_due is not None
-                else ""
+    ap_eval = evaluate_autopay_bill(
+        dict(bill_after) if bill_after else {
+            "autopay_date": b.autopay_date,
+            "total_amount_due": b.total_amount_due,
+            "paid_amount": 0.0,
+            "currency": b.currency,
+            "status": "pending",
+        },
+        account.get("current_balance"),
+    )
+    if target_user and ap_eval["actionable"]:
+        if ap_eval["state"] == "low_balance":
+            title = f"Low Balance for Autopay: {b.biller_name} ({format_money(b.total_amount_due, b.currency)})"
+            msg = f"{ap_eval['reason']}."
+            prio = "high"
+        else:
+            title = f"New Bill: {b.biller_name} ({format_money(b.total_amount_due, b.currency)})"
+            msg = (
+                f"Total amount due: {format_money(b.total_amount_due, b.currency)}, due on {b.due_date}."
+                + (
+                    f" (Minimum due {format_money(b.minimum_amount_due, b.currency)} noted, daily alerts track total due.)"
+                    if b.minimum_amount_due is not None
+                    else ""
+                )
             )
-        )
-        delivery = deliver_user_alert(target_user, title, msg, settings, priority="default")
+            prio = "default"
+        delivery = deliver_user_alert(target_user, title, msg, settings, priority=prio)
         with db.write() as conn:
             conn.execute(
                 "INSERT INTO alerts(user_id, bill_id, alert_date, alert_type, title, message, delivery_status, created_at) "
@@ -1566,7 +1813,8 @@ def reprocess_email_log(
             else ("investment" if t.category_type == "investment" else "bank")
         )
         account = _resolve_account_for_email(
-            db, mailbox, t.account_identifier, t.institution, eff_owner_user_id, eff_owner_type, t.currency, hint_account_type=hint_type
+            db, mailbox, t.account_identifier, t.institution, eff_owner_user_id, eff_owner_type, t.currency,
+            hint_account_type=hint_type, sample_merchant=t.merchant, sample_subject=subject,
         )
         txn_ts_iso, txn_epoch, txn_time_val, _ts_src = _resolve_txn_timestamp(
             t.txn_date, body_text, received_at, llm_time=t.txn_time or ""
@@ -1577,6 +1825,18 @@ def reprocess_email_log(
             t.txn_date = _dt.fromtimestamp(txn_epoch, tz=get_local_tz()).strftime("%Y-%m-%d")
         t.txn_time = txn_time_val
 
+        old_delta_for_target = existing_txn.get("balance_delta") if existing_txn else None
+        if existing_txn and int(existing_txn["account_id"]) != int(account["id"]):
+            # Reverting the previous account before applying delta/snapshot to the new account
+            with db.write() as conn:
+                _revert_txn_balance_delta(
+                    conn,
+                    int(existing_txn["account_id"]),
+                    existing_txn.get("balance_delta"),
+                    existing_txn.get("available_balance"),
+                )
+            old_delta_for_target = None
+
         bal_info = _correlate_balance_and_update_account(
             db,
             account,
@@ -1584,7 +1844,7 @@ def reprocess_email_log(
             txn_ts_iso,
             txn_epoch,
             exclude_txn_id=int(existing_txn["id"]) if existing_txn else None,
-            old_balance_delta=existing_txn.get("balance_delta") if existing_txn else None,
+            old_balance_delta=old_delta_for_target,
         )
         parsed_payload["transaction"] = t.__dict__
         parsed_json_str = json.dumps(parsed_payload, ensure_ascii=False)
@@ -1717,8 +1977,8 @@ def reprocess_email_log(
             bill_id = int(log_d["linked_bill_id"])
             conn.execute(
                 "UPDATE bills SET biller_name = ?, bill_type = ?, account_identifier = ?, total_amount_due = ?, "
-                "minimum_amount_due = ?, due_date = ?, currency = ?, parse_method = 'llm', updated_at = ? WHERE id = ?",
-                (b.biller_name, b.bill_type, b.account_identifier, b.total_amount_due, b.minimum_amount_due, b.due_date, b.currency, now, bill_id),
+                "minimum_amount_due = ?, due_date = ?, autopay_date = ?, currency = ?, parse_method = 'llm', updated_at = ? WHERE id = ?",
+                (b.biller_name, b.bill_type, b.account_identifier, b.total_amount_due, b.minimum_amount_due, b.due_date, b.autopay_date or "", b.currency, now, bill_id),
             )
         else:
             dhash = compute_bill_dedup_hash(b.biller_name, b.account_identifier, b.due_date, b.total_amount_due)
@@ -1729,12 +1989,12 @@ def reprocess_email_log(
                 bill_id = int(
                     conn.execute(
                         "INSERT INTO bills(account_id, biller_name, bill_type, account_identifier, statement_key, "
-                        "total_amount_due, minimum_amount_due, paid_amount, currency, due_date, assigned_to_user_id, "
+                        "total_amount_due, minimum_amount_due, paid_amount, currency, due_date, autopay_date, assigned_to_user_id, "
                         "is_shared, status, source, parse_method, dedup_hash, raw_email_id, created_at, updated_at) "
-                        "VALUES (?, ?, ?, ?, ?, ?, ?, 0.0, ?, ?, ?, ?, 'pending', 'email', 'llm', ?, ?, ?, ?)",
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, 0.0, ?, ?, ?, ?, ?, 'pending', 'email', 'llm', ?, ?, ?, ?)",
                         (
                             account["id"], b.biller_name, b.bill_type, b.account_identifier, b.statement_key,
-                            b.total_amount_due, b.minimum_amount_due, b.currency, b.due_date,
+                            b.total_amount_due, b.minimum_amount_due, b.currency, b.due_date, b.autopay_date or "",
                             account["owner_user_id"], 1 if account["owner_type"] == "joint" else 0,
                             dhash, int(log_id), now, now,
                         ),
@@ -1806,26 +2066,53 @@ def apply_admin_review_to_email_log(
                 existing_txn = dict(r) if r else None
         if existing_txn:
             updated_txn_id = int(existing_txn["id"])
+            old_amt = float(existing_txn.get("amount") or 0.0)
+            old_dir = str(existing_txn.get("direction") or "")
+            old_type = str(existing_txn.get("category_type") or "")
+            financial_changed = (
+                abs(float(t["amount"]) - old_amt) > 0.001
+                or t["direction"] != old_dir
+                or t["category_type"] != old_type
+            )
             with db.write() as conn:
+                new_avail = t.get("available_balance")
+                if new_avail is not None:
+                    new_delta = existing_txn.get("balance_delta")
+                    cand_iso = _date_or_ts_to_utc_iso(t["txn_date"], t.get("txn_time") or "")
+                    conn.execute(
+                        "UPDATE accounts SET current_balance = ?, balance_updated_at = ? WHERE id = ?",
+                        (round(float(new_avail), 2), cand_iso or utc_now(), int(existing_txn["account_id"])),
+                    )
+                else:
+                    new_avail = existing_txn.get("available_balance")
+                    new_delta = _reconcile_txn_balance_change(
+                        conn,
+                        int(existing_txn["account_id"]),
+                        old_balance_delta=existing_txn.get("balance_delta"),
+                        available_balance=new_avail,
+                        new_direction=t["direction"],
+                        new_category_type=t["category_type"],
+                        new_amount=float(t["amount"]),
+                        new_transfer_kind=str(existing_txn.get("transfer_kind") or ""),
+                        txn_date=t["txn_date"],
+                        txn_time=t.get("txn_time") or "",
+                        allow_initial_apply=financial_changed,
+                    )
                 conn.execute(
                     "UPDATE transactions SET txn_date = ?, txn_time = ?, amount = ?, currency = ?, "
                     "direction = ?, category_type = ?, category = ?, merchant = ?, description = ?, "
-                    "reference_id = ?, "
+                    "reference_id = ?, available_balance = ?, balance_delta = ?, "
                     "transfer_pair_id = CASE WHEN ? = 'self_transfer' THEN transfer_pair_id ELSE NULL END, "
                     "transfer_kind = CASE WHEN ? = 'self_transfer' THEN transfer_kind ELSE '' END, "
                     "updated_at = ? WHERE id = ?",
                     (
                         t["txn_date"], t["txn_time"], t["amount"], t["currency"],
                         t["direction"], t["category_type"], t["category"], t["merchant"],
-                        t["description"], t["reference_id"], t["category_type"], t["category_type"],
+                        t["description"], t["reference_id"], new_avail, new_delta,
+                        t["category_type"], t["category_type"],
                         now, updated_txn_id,
                     ),
                 )
-                if t.get("available_balance") is not None:
-                    conn.execute(
-                        "UPDATE accounts SET current_balance = ?, balance_updated_at = ? WHERE id = ?",
-                        (float(t["available_balance"]), f"{t['txn_date']}T{t['txn_time'] or '00:00'}:00", int(existing_txn["account_id"])),
-                    )
 
     with db.write() as conn:
         conn.execute(
