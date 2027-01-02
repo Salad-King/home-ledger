@@ -42,6 +42,16 @@ from .config import Settings
 from .db import Database, utc_now
 from .demo import seed_demo_data
 from .examples import delete_example, list_examples, upsert_example
+from .gamification import (
+    _count_visible_needs_review,
+    claim_daily_checkin,
+    delete_home_challenge,
+    get_gamification_snapshot,
+    local_today,
+    safe_record_gamification,
+    update_preferences,
+    upsert_home_challenge,
+)
 from .imap_sync import (
     _advance_balance_updated_at,
     _compute_balance_delta,
@@ -113,6 +123,28 @@ class AppContext:
     def __init__(self, db: Database, settings: Settings) -> None:
         self.db = db
         self.settings = settings
+
+
+def _merge_gamification_deltas(deltas: list[dict[str, Any]]) -> dict[str, Any] | None:
+    if not deltas:
+        return None
+    if len(deltas) == 1:
+        return deltas[0]
+    merged: dict[str, Any] = {
+        "xp_gained": 0,
+        "events": [],
+        "new_badges": [],
+        "level_up": None,
+        "quests_completed": [],
+    }
+    for d in deltas:
+        merged["xp_gained"] += int(d.get("xp_gained") or 0)
+        merged["events"].extend(d.get("events") or [])
+        merged["new_badges"].extend(d.get("new_badges") or [])
+        merged["quests_completed"].extend(d.get("quests_completed") or [])
+        if d.get("level_up"):
+            merged["level_up"] = d["level_up"]
+    return merged
 
 
 def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
@@ -340,6 +372,14 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                     self._send_error(400, str(exc))
                 return
 
+            if path == "/api/gamification":
+                try:
+                    snap = get_gamification_snapshot(ctx.db, user["id"], month=qs.get("month"))
+                    self._send_json(200, {"ok": True, **snap})
+                except ValueError as exc:
+                    self._send_error(400, str(exc))
+                return
+
             if path == "/api/accounts":
                 with ctx.db.read() as conn:
                     rows = conn.execute(
@@ -515,22 +555,12 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                         d["location_visit_user_id"] = None
                     items.append(d)
                 with ctx.db.read() as conn:
-                    rev_row = conn.execute(
-                        """
-                        SELECT COUNT(*) AS cnt
-                        FROM transactions t
-                        JOIN accounts a ON a.id = t.account_id
-                        JOIN email_logs e ON e.id = t.raw_email_id
-                        WHERE (a.owner_type = 'joint' OR t.is_shared = 1 OR t.owner_user_id = ?)
-                          AND COALESCE(e.needs_review, 0) = 1
-                        """,
-                        (user["id"],),
-                    ).fetchone()
+                    needs_review_count = _count_visible_needs_review(conn, user["id"])
                 self._send_json(
                     200,
                     {
                         "transactions": items,
-                        "needs_review_count": int(rev_row["cnt"] if rev_row else 0),
+                        "needs_review_count": needs_review_count,
                         "anomaly_count": sum(1 for x in items if x.get("anomalies")),
                         "preset_tags": list(PRESET_TAGS),
                     },
@@ -1138,6 +1168,32 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                 self._send_json(200, {"ok": True, "user_id": target_uid})
                 return
 
+            if path == "/api/gamification/checkin":
+                res = claim_daily_checkin(ctx.db, user["id"])
+                self._send_json(200, {"ok": True, **res})
+                return
+
+            if path == "/api/gamification/preferences":
+                try:
+                    mm = body["motion_mode"] if "motion_mode" in body else None
+                    se = body["sound_enabled"] if "sound_enabled" in body else None
+                    prefs = update_preferences(ctx.db, user["id"], motion_mode=mm, sound_enabled=se)
+                    self._send_json(200, {"ok": True, "preferences": prefs})
+                except ValueError as exc:
+                    self._send_error(400, str(exc))
+                return
+
+            if path == "/api/gamification/challenges":
+                is_update = body.get("id") is not None and str(body.get("id")).strip() != ""
+                try:
+                    ch = upsert_home_challenge(ctx.db, user["id"], body)
+                    self._send_json(200 if is_update else 201, {"ok": True, "challenge": ch})
+                except LookupError as exc:
+                    self._send_error(404, str(exc))
+                except (TypeError, ValueError) as exc:
+                    self._send_error(400, str(exc))
+                return
+
             if path == "/api/accounts":
                 name = str(body.get("name") or "").strip()
                 if not name:
@@ -1229,6 +1285,14 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                         ),
                     ).lastrowid
                     # Also clear any pending/partial bills tied directly to this card
+                    newly_paid_bills = [
+                        dict(r)
+                        for r in conn.execute(
+                            "SELECT id, assigned_to_user_id, due_date FROM bills "
+                            "WHERE account_id = ? AND status IN ('pending', 'partial')",
+                            (aid,),
+                        ).fetchall()
+                    ]
                     conn.execute(
                         "UPDATE bills SET paid_amount = total_amount_due, status = 'paid', paid_at = ?, "
                         "silenced_until = NULL, updated_at = ? "
@@ -1251,7 +1315,30 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                             "UPDATE transactions SET balance_delta = ? WHERE id = ?",
                             (delta, tid),
                         )
-                self._send_json(201, {"ok": True, "account_id": aid, "transaction_id": tid, "paid_date": paid_date, "amount": amount})
+                actor_deltas: list[dict[str, Any]] = []
+                for b in newly_paid_bills:
+                    recipient_uid = int(b["assigned_to_user_id"] or user["id"])
+                    gd = safe_record_gamification(
+                        ctx.db,
+                        recipient_uid,
+                        "bill_paid",
+                        entity_id=int(b["id"]),
+                        bill_due_date=str(b["due_date"] or ""),
+                        paid_date=paid_date,
+                    )
+                    if gd is not None and recipient_uid == int(user["id"]):
+                        actor_deltas.append(gd)
+                self._send_json(
+                    201,
+                    {
+                        "ok": True,
+                        "account_id": aid,
+                        "transaction_id": tid,
+                        "paid_date": paid_date,
+                        "amount": amount,
+                        "gamification": _merge_gamification_deltas(actor_deltas),
+                    },
+                )
                 return
 
             if path == "/api/transactions":
@@ -1428,11 +1515,26 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
             m_split_settle = re.fullmatch(r"/api/transactions/(\d+)/split/settle", path)
             if m_split_settle:
                 tid = int(m_split_settle.group(1))
+                want_settled = bool(body.get("is_settled", True))
+                with ctx.db.read() as conn:
+                    prev_split = conn.execute(
+                        "SELECT id, is_settled FROM splits WHERE transaction_id = ?",
+                        (tid,),
+                    ).fetchone()
                 try:
-                    res = set_split_settled(ctx.db, tid, user["id"], bool(body.get("is_settled", True)))
-                    self._send_json(200, {"ok": True, **res})
+                    res = set_split_settled(ctx.db, tid, user["id"], want_settled)
                 except LookupError as exc:
                     self._send_error(404, str(exc))
+                    return
+                gam_delta = None
+                if want_settled and prev_split is not None and int(prev_split["is_settled"] or 0) == 0:
+                    gam_delta = safe_record_gamification(
+                        ctx.db,
+                        user["id"],
+                        "split_settled",
+                        entity_id=int(prev_split["id"]),
+                    )
+                self._send_json(200, {"ok": True, **res, "gamification": gam_delta})
                 return
 
             m_split_post = re.fullmatch(r"/api/transactions/(\d+)/split", path)
@@ -1535,7 +1637,13 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                         month=str(body.get("month") or date.today().isoformat()[:7]),
                         balance=float(body.get("balance")),
                     )
-                    self._send_json(201, {"ok": True, "snapshot": res})
+                    gam_delta = safe_record_gamification(
+                        ctx.db,
+                        user["id"],
+                        "snapshot",
+                        entity_id=int(res["account_id"]),
+                    )
+                    self._send_json(201, {"ok": True, "snapshot": res, "gamification": gam_delta})
                 except LookupError as exc:
                     self._send_error(404, str(exc))
                 except (TypeError, ValueError) as exc:
@@ -1560,6 +1668,8 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                 if not self._require_admin(user):
                     return
                 res = refresh_fx_rates(ctx.db, ctx.settings.default_currency)
+                if res.get("ok"):
+                    res["gamification"] = safe_record_gamification(ctx.db, user["id"], "market_sync")
                 self._send_json(200 if res.get("ok") else 502, res)
                 return
 
@@ -1597,6 +1707,8 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
 
             if path == "/api/indmoney/refresh-prices":
                 res = refresh_user_market_prices(ctx.db, user["id"], ctx.settings.default_currency)
+                if isinstance(res, dict):
+                    res["gamification"] = safe_record_gamification(ctx.db, user["id"], "market_sync")
                 self._send_json(200, res)
                 return
 
@@ -2060,6 +2172,8 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                     return
 
                 if action == "mark-paid":
+                    prev_status = bill["status"]
+                    paid_date = local_today().isoformat()
                     amt = body.get("amount")
                     total_due = float(bill["total_amount_due"])
                     pay_amt = float(amt) if amt is not None else max(0.0, total_due - float(bill["paid_amount"]))
@@ -2069,7 +2183,7 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                         conn.execute(
                             "INSERT INTO bill_payments(bill_id, transaction_id, amount, paid_date, note, created_at) "
                             "VALUES (?, NULL, ?, ?, ?, ?)",
-                            (bid, round(pay_amt, 2), date.today().isoformat(), str(body.get("note") or "Marked paid manually"), now),
+                            (bid, round(pay_amt, 2), paid_date, str(body.get("note") or "Marked paid manually"), now),
                         )
                         new_paid = float(
                             conn.execute("SELECT COALESCE(SUM(amount), 0) AS s FROM bill_payments WHERE bill_id = ?", (bid,)).fetchone()["s"]
@@ -2079,7 +2193,29 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                             "UPDATE bills SET paid_amount = ?, status = ?, paid_at = ?, silenced_until = NULL, updated_at = ? WHERE id = ?",
                             (round(new_paid, 2), status, now if status == "paid" else None, now, bid),
                         )
-                    self._send_json(200, {"ok": True, "id": bid, "status": status, "paid_amount": round(new_paid, 2)})
+                    gam_delta = None
+                    if prev_status != "paid" and status == "paid":
+                        recipient_uid = int(bill["assigned_to_user_id"] or user["id"])
+                        gd = safe_record_gamification(
+                            ctx.db,
+                            recipient_uid,
+                            "bill_paid",
+                            entity_id=bid,
+                            bill_due_date=str(bill["due_date"] or ""),
+                            paid_date=paid_date,
+                        )
+                        if recipient_uid == int(user["id"]):
+                            gam_delta = gd
+                    self._send_json(
+                        200,
+                        {
+                            "ok": True,
+                            "id": bid,
+                            "status": status,
+                            "paid_amount": round(new_paid, 2),
+                            "gamification": gam_delta,
+                        },
+                    )
                     return
 
                 if action == "autopay":
@@ -2279,6 +2415,9 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                 if not self._require_admin(user):
                     return
                 lid = int(m_log_review.group(1))
+                with ctx.db.read() as conn:
+                    prev_log = conn.execute("SELECT needs_review FROM email_logs WHERE id = ?", (lid,)).fetchone()
+                    prev_review_count = _count_visible_needs_review(conn, user["id"])
                 try:
                     res = apply_admin_review_to_email_log(
                         ctx.db,
@@ -2291,6 +2430,16 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                         subject_pattern=str(body.get("subject_pattern") or ""),
                         processing_context=str(body.get("processing_context") or ""),
                     )
+                    gam_delta = None
+                    if prev_log and int(prev_log["needs_review"] or 0) == 1:
+                        gam_delta = safe_record_gamification(
+                            ctx.db,
+                            user["id"],
+                            "review_item",
+                            entity_id=lid,
+                            prev_review_count=prev_review_count,
+                        )
+                    res["gamification"] = gam_delta
                     self._send_json(200, res)
                 except LookupError as exc:
                     self._send_error(404, str(exc))
@@ -2531,6 +2680,8 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                     )
                 )
                 now = utc_now()
+                cleared_review_email_id: int | None = None
+                prev_review_count: int | None = None
                 with ctx.db.write() as conn:
                     new_delta = _reconcile_txn_balance_change(
                         conn,
@@ -2561,9 +2712,17 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                         ),
                     )
                     if body.get("clear_review", True) and existing["raw_email_id"]:
+                        email_id = int(existing["raw_email_id"])
+                        rev_row = conn.execute(
+                            "SELECT needs_review FROM email_logs WHERE id = ?",
+                            (email_id,),
+                        ).fetchone()
+                        if rev_row and int(rev_row["needs_review"] or 0) == 1:
+                            prev_review_count = _count_visible_needs_review(conn, user["id"])
+                            cleared_review_email_id = email_id
                         conn.execute(
                             "UPDATE email_logs SET needs_review = 0, review_reason = '' WHERE id = ?",
-                            (int(existing["raw_email_id"]),),
+                            (email_id,),
                         )
                 saved_rule = None
                 if body.get("create_merchant_rule") and new_merchant and new_merchant.lower() not in ("merchant na", "manual entry"):
@@ -2610,6 +2769,15 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                     except Exception as exc:
                         logger.warning("save_as_example_from_txn_failed txn=%s err=%s", tid, exc)
                 budget_alerts = check_budget_alerts(ctx.db, ctx.settings, month=new_date[:7])
+                gam_delta = None
+                if cleared_review_email_id is not None:
+                    gam_delta = safe_record_gamification(
+                        ctx.db,
+                        user["id"],
+                        "review_item",
+                        entity_id=cleared_review_email_id,
+                        prev_review_count=prev_review_count,
+                    )
                 self._send_json(
                     200,
                     {
@@ -2627,6 +2795,7 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                         "saved_rule": saved_rule,
                         "saved_example": saved_example,
                         "budget_alerts_sent": len(budget_alerts),
+                        "gamification": gam_delta,
                     },
                 )
                 return
@@ -2865,6 +3034,15 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                     self._send_error(404, "Budget not found")
                     return
                 self._send_json(200, {"ok": True})
+                return
+
+            m_ch_del = re.fullmatch(r"/api/gamification/challenges/(\d+)", path)
+            if m_ch_del:
+                ok = delete_home_challenge(ctx.db, int(m_ch_del.group(1)))
+                if not ok:
+                    self._send_error(404, "Challenge not found")
+                    return
+                self._send_json(200, {"ok": True, "id": int(m_ch_del.group(1))})
                 return
 
             m_rule_del = re.fullmatch(r"/api/regex-rules/(\d+)", path)

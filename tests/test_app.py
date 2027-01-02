@@ -3992,6 +3992,351 @@ class GamificationTests(unittest.TestCase):
             finally:
                 db.close()
 
+    def test_gamification_api_hooks_and_strict_privacy(self):
+        from http.cookiejar import CookieJar
+        from hearthledger.auth import hash_password
+        from hearthledger.billing import match_transaction_to_bills
+        from hearthledger.gamification import local_today, record_action
+
+        today_dt = local_today()
+        today_iso = today_dt.isoformat()
+        month_iso = today_iso[:7]
+        future_due = (today_dt + timedelta(days=5)).isoformat()
+
+        with tempfile.TemporaryDirectory() as td:
+            settings = _make_settings(Path(td))
+            db = Database(settings.db_path)
+            pw_hash = hash_password("demo1234")
+            with db.write() as conn:
+                u1_id = int(conn.execute(
+                    "INSERT INTO users(username, display_name, email, password_hash, role, created_at) "
+                    "VALUES ('user1', 'User One', 'user1@example.com', ?, 'admin', '2027-01-01T00:00:00Z')",
+                    (pw_hash,),
+                ).lastrowid)
+                u2_id = int(conn.execute(
+                    "INSERT INTO users(username, display_name, email, password_hash, role, created_at) "
+                    "VALUES ('user2', 'User Two', 'user2@example.com', ?, 'member', '2027-01-01T00:00:00Z')",
+                    (pw_hash,),
+                ).lastrowid)
+                joint_acct = int(conn.execute(
+                    "INSERT INTO accounts(name, institution, account_type, owner_type, owner_user_id, identifier, currency, is_active, created_at) "
+                    "VALUES ('Joint Bank', 'BankA', 'bank', 'joint', NULL, '1111', 'INR', 1, '2027-01-01T00:00:00Z')"
+                ).lastrowid)
+                u1_acct = int(conn.execute(
+                    "INSERT INTO accounts(name, institution, account_type, owner_type, owner_user_id, identifier, currency, is_active, created_at) "
+                    "VALUES ('U1 Bank', 'BankA', 'bank', 'personal', ?, '2222', 'INR', 1, '2027-01-01T00:00:00Z')",
+                    (u1_id,),
+                ).lastrowid)
+                u2_acct = int(conn.execute(
+                    "INSERT INTO accounts(name, institution, account_type, owner_type, owner_user_id, identifier, currency, is_active, created_at) "
+                    "VALUES ('U2 Bank', 'BankA', 'bank', 'personal', ?, '3333', 'INR', 1, '2027-01-01T00:00:00Z')",
+                    (u2_id,),
+                ).lastrowid)
+            server = create_server(db, settings)
+            port = server.server_address[1]
+            t = threading.Thread(target=server.serve_forever, daemon=True)
+            t.start()
+            try:
+                def make_client():
+                    jar = CookieJar()
+                    opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
+
+                    def req_json(method, path, payload=None):
+                        data = json.dumps(payload).encode() if payload is not None else None
+                        req = urllib.request.Request(
+                            f"http://127.0.0.1:{port}{path}",
+                            data=data,
+                            method=method,
+                            headers={"Content-Type": "application/json"} if data is not None else {},
+                        )
+                        try:
+                            with opener.open(req) as resp:
+                                return resp.status, json.loads(resp.read().decode())
+                        except urllib.error.HTTPError as e:
+                            return e.code, json.loads(e.read().decode() or "{}")
+
+                    return req_json
+
+                anon = make_client()
+                u1 = make_client()
+                u2 = make_client()
+
+                # Unauthenticated GET /api/gamification -> 401
+                self.assertEqual(anon("GET", "/api/gamification")[0], 401)
+                self.assertEqual(anon("POST", "/api/gamification/checkin", {})[0], 401)
+
+                self.assertEqual(u1("POST", "/api/auth/login", {"username": "user1", "password": "demo1234"})[0], 200)
+                self.assertEqual(u2("POST", "/api/auth/login", {"username": "user2", "password": "demo1234"})[0], 200)
+
+                # Invalid month query -> 400
+                self.assertEqual(u1("GET", "/api/gamification?month=bad-month")[0], 400)
+
+                # Invalid preference -> 400
+                self.assertEqual(u1("POST", "/api/gamification/preferences", {"motion_mode": "turbo"})[0], 400)
+
+                # user1 claims daily check-in, repeats idempotently, updates preferences
+                st, ci1 = u1("POST", "/api/gamification/checkin", {})
+                self.assertEqual(st, 200)
+                self.assertTrue(ci1["ok"])
+                self.assertFalse(ci1["already_checked_in"])
+                self.assertGreater(ci1["delta"]["xp_gained"], 0)
+                xp_after_ci = ci1["gamification"]["state"]["total_xp"]
+
+                st, ci2 = u1("POST", "/api/gamification/checkin", {})
+                self.assertEqual(st, 200)
+                self.assertTrue(ci2["already_checked_in"])
+                self.assertEqual(ci2["delta"]["xp_gained"], 0)
+                self.assertEqual(ci2["gamification"]["state"]["total_xp"], xp_after_ci)
+
+                st, pref = u1("POST", "/api/gamification/preferences", {"motion_mode": "reduced", "sound_enabled": True})
+                self.assertEqual(st, 200)
+                self.assertEqual(pref["preferences"]["motion_mode"], "reduced")
+                self.assertTrue(pref["preferences"]["sound_enabled"])
+
+                # user1 creates a private unshared transaction + private unpaid bill
+                st, p_tx = u1("POST", "/api/transactions", {
+                    "account_id": u1_acct,
+                    "amount": 12345.0,
+                    "txn_date": today_iso,
+                    "category_type": "expense",
+                    "direction": "debit",
+                    "merchant": "PrivateGadget",
+                })
+                self.assertEqual(st, 201)
+
+                st, bill_res = u1("POST", "/api/bills", {
+                    "biller_name": "Private Club Bill",
+                    "total_amount_due": 1000.0,
+                    "due_date": future_due,
+                    "account_id": u1_acct,
+                    "is_shared": False,
+                    "assigned_to_user_id": u1_id,
+                })
+                self.assertEqual(st, 201)
+                bill_id = int(bill_res["id"])
+
+                # Partial payment must NOT award bill_paid XP
+                st, mp_partial = u1("POST", f"/api/bills/{bill_id}/mark-paid", {"amount": 400.0})
+                self.assertEqual(st, 200)
+                self.assertEqual(mp_partial["status"], "partial")
+                self.assertIsNone(mp_partial["gamification"])
+
+                # Full remaining payment transitions partial -> paid and awards XP
+                st, mp_full = u1("POST", f"/api/bills/{bill_id}/mark-paid", {"amount": 600.0})
+                self.assertEqual(st, 200)
+                self.assertEqual(mp_full["status"], "paid")
+                self.assertIsNotNone(mp_full["gamification"])
+                self.assertGreater(mp_full["gamification"]["xp_gained"], 0)
+                self.assertTrue(any(e["event_type"] == "bill_paid" for e in mp_full["gamification"]["events"]))
+
+                # Calling mark-paid again on an already-paid bill must NOT re-award XP
+                st, mp_dup = u1("POST", f"/api/bills/{bill_id}/mark-paid", {"amount": 10.0})
+                self.assertEqual(st, 200)
+                self.assertIsNone(mp_dup["gamification"])
+
+                # Shared Home Challenge CRUD + validation + privacy-safe aggregation
+                self.assertEqual(u1("POST", "/api/gamification/challenges", {"month": "2027-01", "title": "", "metric": "home_spend_cap", "target_value": 100})[0], 400)
+                self.assertEqual(u1("POST", "/api/gamification/challenges", {"month": month_iso, "title": "Bad", "metric": "home_spend_cap", "target_value": -5})[0], 400)
+                self.assertEqual(u1("POST", "/api/gamification/challenges", {"id": "not-an-int", "month": month_iso, "title": "Bad", "metric": "home_spend_cap", "target_value": 100})[0], 400)
+                self.assertEqual(u1("DELETE", "/api/gamification/challenges/999999")[0], 404)
+
+                st, ch_create = u1("POST", "/api/gamification/challenges", {
+                    "month": month_iso,
+                    "title": "Home Cap",
+                    "metric": "home_spend_cap",
+                    "target_value": 50000,
+                    "reward_xp": 9999,
+                })
+                self.assertEqual(st, 201)
+                ch_id = int(ch_create["challenge"]["id"])
+                self.assertEqual(ch_create["challenge"]["reward_xp"], 75)
+
+                # Update returns 200
+                st, ch_upd = u1("POST", "/api/gamification/challenges", {
+                    "id": ch_id,
+                    "month": month_iso,
+                    "title": "Home Cap Tight",
+                    "metric": "home_spend_cap",
+                    "target_value": 40000,
+                })
+                self.assertEqual(st, 200)
+                self.assertEqual(ch_upd["challenge"]["title"], "Home Cap Tight")
+
+                # Strict privacy: user2 has 0 XP, empty events, default prefs, and challenge excludes user1's private 12345 expense
+                st, u2_gam = u2("GET", f"/api/gamification?month={month_iso}")
+                self.assertEqual(st, 200)
+                self.assertTrue(u2_gam["ok"])
+                self.assertEqual(u2_gam["state"]["total_xp"], 0)
+                self.assertEqual(u2_gam["recent_events"], [])
+                self.assertEqual(u2_gam["preferences"]["motion_mode"], "full")
+                self.assertFalse(u2_gam["preferences"]["sound_enabled"])
+                u2_ch = next(c for c in u2_gam["challenges"] if int(c["id"]) == ch_id)
+                self.assertLess(u2_ch["current_value"], 12345.0)
+
+                # Both users see the challenge; user1 can delete it
+                st, u1_gam = u1("GET", f"/api/gamification?month={month_iso}")
+                self.assertEqual(st, 200)
+                self.assertTrue(any(int(c["id"]) == ch_id for c in u1_gam["challenges"]))
+                self.assertEqual(u1("DELETE", f"/api/gamification/challenges/{ch_id}")[0], 200)
+                self.assertEqual(u1("DELETE", f"/api/gamification/challenges/{ch_id}")[0], 404)
+
+                # Split settled transition rules (0->1 awards +20, un-settle + re-settle does NOT double-award, invalid id returns empty)
+                st, jtx = u1("POST", "/api/transactions", {
+                    "account_id": joint_acct,
+                    "amount": 500.0,
+                    "txn_date": today_iso,
+                    "category_type": "expense",
+                    "direction": "debit",
+                    "merchant": "SplitDinner",
+                })
+                self.assertEqual(st, 201)
+                st, sp = u1("POST", f"/api/transactions/{jtx['id']}/split", {
+                    "split_type": "equal_50_50",
+                    "paid_by_user_id": u1_id,
+                    "participants": [{"user_id": u1_id, "value": 50}, {"user_id": u2_id, "value": 50}],
+                })
+                self.assertEqual(st, 200)
+
+                st, set1 = u1("POST", f"/api/transactions/{jtx['id']}/split/settle", {"is_settled": True})
+                self.assertEqual(st, 200)
+                self.assertIsNotNone(set1["gamification"])
+                split_events = [e for e in set1["gamification"]["events"] if e["event_type"] == "split_settled"]
+                self.assertEqual(len(split_events), 1)
+                self.assertEqual(split_events[0]["xp"], 20)
+
+                # Un-settle (1 -> 0) and re-settle (0 -> 1) must NOT double-award XP
+                st, unset1 = u1("POST", f"/api/transactions/{jtx['id']}/split/settle", {"is_settled": False})
+                self.assertEqual(st, 200)
+                self.assertIsNone(unset1["gamification"])
+                st, set2 = u1("POST", f"/api/transactions/{jtx['id']}/split/settle", {"is_settled": True})
+                self.assertEqual(st, 200)
+                self.assertIsNotNone(set2["gamification"])
+                self.assertEqual(set2["gamification"]["xp_gained"], 0)
+
+                # Non-existent split_id returns empty delta
+                empty_sp = record_action(db, u1_id, "split_settled", entity_id=999999)
+                self.assertEqual(empty_sp["xp_gained"], 0)
+
+                # Non-admin member (user2) clearing clear_review via PUT /api/transactions/{id} awards review_item + review_zero
+                with db.write() as conn:
+                    u2_log_id = int(conn.execute(
+                        "INSERT INTO email_logs(message_id, sender, subject, body_preview, status, needs_review, review_reason, created_at) "
+                        "VALUES ('msg-u2-rev-1', 'alerts@bank.example', 'U2 Txn', 'body', 'transaction', 1, 'Low confidence', '2027-01-01T00:00:00Z')"
+                    ).lastrowid)
+                    u2_rev_txn = int(conn.execute(
+                        "INSERT INTO transactions(account_id, owner_user_id, txn_date, amount, currency, direction, "
+                        "category_type, category, merchant, dedup_hash, raw_email_id, created_at, updated_at) "
+                        "VALUES (?, ?, ?, 300.0, 'INR', 'debit', 'expense', 'Misc', 'RevMerchant', 'rev-u2-1', ?, '2027-01-01T00:00:00Z', '2027-01-01T00:00:00Z')",
+                        (u2_acct, u2_id, today_iso, u2_log_id),
+                    ).lastrowid)
+                    conn.execute("UPDATE email_logs SET linked_txn_id = ? WHERE id = ?", (u2_rev_txn, u2_log_id))
+
+                st, u2_put = u2("PUT", f"/api/transactions/{u2_rev_txn}", {"clear_review": True, "notes": "Checked"})
+                self.assertEqual(st, 200)
+                self.assertIsNotNone(u2_put["gamification"])
+                ev_types = {e["event_type"] for e in u2_put["gamification"]["events"]}
+                self.assertIn("review_item", ev_types)
+                self.assertIn("review_zero", ev_types)
+
+                # Editing the already-cleared txn does NOT re-award review_item XP
+                st, u2_put2 = u2("PUT", f"/api/transactions/{u2_rev_txn}", {"clear_review": True, "notes": "Checked again"})
+                self.assertEqual(st, 200)
+                self.assertIsNone(u2_put2["gamification"])
+
+                # Member POST /api/account-snapshots and POST /api/indmoney/refresh-prices award XP
+                st, snap_res = u2("POST", "/api/account-snapshots", {"account_id": u2_acct, "month": month_iso, "balance": 15000.0})
+                self.assertEqual(st, 201)
+                self.assertIsNotNone(snap_res["gamification"])
+                self.assertTrue(any(e["event_type"] == "snapshot" for e in snap_res["gamification"]["events"]))
+
+                with patch("hearthledger.server.refresh_user_market_prices", return_value={"ok": True, "updated": 0}):
+                    st, rp_res = u2("POST", "/api/indmoney/refresh-prices", {})
+                self.assertEqual(st, 200)
+                self.assertIsNotNone(rp_res["gamification"])
+                self.assertTrue(any(e["event_type"] == "market_sync" for e in rp_res["gamification"]["events"]))
+
+                # Admin POST /api/fx-rates/refresh awards market_sync XP
+                with patch("hearthledger.server.refresh_fx_rates", return_value={"ok": True, "updated": {}}):
+                    st, fx_res = u1("POST", "/api/fx-rates/refresh", {})
+                self.assertEqual(st, 200)
+                self.assertIsNotNone(fx_res["gamification"])
+                self.assertTrue(any(e["event_type"] == "market_sync" for e in fx_res["gamification"]["events"]))
+
+                # Account mark-paid transitions pending bill tied to account -> awards bill_paid
+                st, card_res = u1("POST", "/api/accounts", {
+                    "name": "Gamify Card",
+                    "institution": "BankZ",
+                    "account_type": "credit_card",
+                    "owner_type": "personal",
+                    "identifier": "4455",
+                    "currency": "INR",
+                })
+                self.assertEqual(st, 201)
+                card_id = int(card_res["id"])
+                st, cb_res = u1("POST", "/api/bills", {
+                    "biller_name": "Gamify Card Bill",
+                    "total_amount_due": 2000.0,
+                    "due_date": future_due,
+                    "account_id": card_id,
+                    "bill_type": "credit_card",
+                    "is_shared": False,
+                    "assigned_to_user_id": u1_id,
+                })
+                self.assertEqual(st, 201)
+                st, amp = u1("POST", f"/api/accounts/{card_id}/mark-paid", {"paid_date": today_iso, "amount": 2000.0})
+                self.assertEqual(st, 201)
+                self.assertIsNotNone(amp["gamification"])
+                self.assertTrue(any(e["event_type"] == "bill_paid" for e in amp["gamification"]["events"]))
+
+                # Auto-match in billing.py match_transaction_to_bills triggers safe_record_gamification
+                with db.write() as conn:
+                    am_bill_id = int(conn.execute(
+                        "INSERT INTO bills(account_id, biller_name, account_identifier, bill_type, total_amount_due, "
+                        "paid_amount, due_date, assigned_to_user_id, is_shared, status, dedup_hash, created_at, updated_at) "
+                        "VALUES (?, 'AcmeFiber', '7788', 'utility', 999.0, 0.0, ?, ?, 0, 'pending', 'am-bill-1', '2027-01-01T00:00:00Z', '2027-01-01T00:00:00Z')",
+                        (u2_acct, future_due, u2_id),
+                    ).lastrowid)
+                    am_txn_id = int(conn.execute(
+                        "INSERT INTO transactions(account_id, owner_user_id, txn_date, amount, currency, direction, "
+                        "category_type, category, merchant, description, dedup_hash, created_at, updated_at) "
+                        "VALUES (?, ?, ?, 999.0, 'INR', 'debit', 'bill_payment', 'Bill Payment', 'AcmeFiber Broadband', 'Bill paid AcmeFiber 7788', 'am-tx-1', '2027-01-01T00:00:00Z', '2027-01-01T00:00:00Z')",
+                        (u2_acct, u2_id, today_iso),
+                    ).lastrowid)
+                matched = match_transaction_to_bills(db, am_txn_id, settings)
+                self.assertTrue(any(m["bill_id"] == am_bill_id and m["status"] == "paid" for m in matched))
+                u2_after_am = u2("GET", "/api/gamification")[1]
+                self.assertTrue(any(e["event_type"] == "bill_paid" for e in u2_after_am["recent_events"]))
+
+                # Admin POST /api/email-logs/{id}/review awards review_item
+                with db.write() as conn:
+                    adm_log_id = int(conn.execute(
+                        "INSERT INTO email_logs(message_id, sender, subject, body_preview, status, needs_review, review_reason, created_at) "
+                        "VALUES ('msg-adm-rev-1', 'alerts@bank.example', 'Adm Alert', 'body', 'transaction', 1, 'Check', '2027-01-01T00:00:00Z')"
+                    ).lastrowid)
+                st, rev_res = u1("POST", f"/api/email-logs/{adm_log_id}/review", {
+                    "expected_json": {
+                        "kind": "transaction",
+                        "transaction": {
+                            "txn_date": today_iso,
+                            "amount": 100.0,
+                            "currency": "INR",
+                            "direction": "debit",
+                            "category_type": "expense",
+                            "category": "Misc",
+                            "merchant": "CheckShop",
+                            "description": "Checked",
+                        },
+                    },
+                    "apply_to_ledger": False,
+                })
+                self.assertEqual(st, 200)
+                self.assertIsNotNone(rev_res["gamification"])
+                self.assertTrue(any(e["event_type"] == "review_item" for e in rev_res["gamification"]["events"]))
+            finally:
+                server.shutdown()
+                server.server_close()
+                db.close()
+
 
 if __name__ == "__main__":
     unittest.main()

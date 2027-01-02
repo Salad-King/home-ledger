@@ -206,6 +206,7 @@ def match_transaction_to_bills(
             continue
 
         # Apply payment to bill
+        prev_status = bill["status"]
         with db.write() as conn:
             existing = conn.execute(
                 "SELECT id FROM bill_payments WHERE bill_id = ? AND transaction_id = ?",
@@ -241,6 +242,20 @@ def match_transaction_to_bills(
             if bill["assigned_to_user_id"]:
                 u = conn.execute("SELECT * FROM users WHERE id = ?", (bill["assigned_to_user_id"],)).fetchone()
                 target_user = dict(u) if u else None
+
+        if new_status == "paid" and prev_status != "paid":
+            recipient_uid = bill["assigned_to_user_id"] or txn["owner_user_id"]
+            if recipient_uid:
+                from .gamification import safe_record_gamification
+
+                safe_record_gamification(
+                    db,
+                    int(recipient_uid),
+                    "bill_paid",
+                    entity_id=int(bill["id"]),
+                    bill_due_date=str(bill["due_date"] or ""),
+                    paid_date=str(txn["txn_date"] or ""),
+                )
 
         if target_user:
             remaining = max(0.0, total_due - float(new_paid))
